@@ -43,8 +43,8 @@ def test_load_bars_caches_dedupes_and_never_refetches(tmp_path):
     )
     assert second == first
     assert len(calls) == 1
-    assert (tmp_path / "HK.00700_K_DAY_QFQ.jsonl").exists()
-    assert (tmp_path / "HK.00700_K_DAY_QFQ.coverage.json").exists()
+    assert (tmp_path / "HK.00700_K_DAY_qfq.jsonl").exists()
+    assert (tmp_path / "HK.00700_K_DAY_qfq.coverage.json").exists()
     assert not list(tmp_path.glob("*.tmp"))
 
 
@@ -65,9 +65,9 @@ def test_load_bars_fetches_only_uncovered_gaps(tmp_path):
 
 
 def test_load_bars_rebuilds_damaged_cache(tmp_path):
-    stale = tmp_path / "HK.00700_K_DAY_QFQ.coverage.json"
+    stale = tmp_path / "HK.00700_K_DAY_qfq.coverage.json"
     stale.write_text('["not", "valid"', encoding="utf-8")
-    bars = tmp_path / "HK.00700_K_DAY_QFQ.jsonl"
+    bars = tmp_path / "HK.00700_K_DAY_qfq.jsonl"
     bars.write_text("{broken json\n", encoding="utf-8")
     calls: list[dict] = []
 
@@ -128,7 +128,7 @@ def test_load_bars_surfaces_classified_errors_and_bad_dates(tmp_path):
     with pytest.raises(FutuAdapterError) as err:
         history_store.load_bars("HK.00700", _d(35), _d(40), client=api, root=tmp_path)
     assert err.value.code == "invalid_argument"
-    assert not (tmp_path / "HK.00700_K_DAY_QFQ.jsonl").exists()
+    assert not (tmp_path / "HK.00700_K_DAY_qfq.jsonl").exists()
 
 
 @pytest.mark.parametrize(
