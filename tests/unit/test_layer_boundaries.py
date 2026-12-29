@@ -133,6 +133,7 @@ FINANCE_PATHS = (
     "server/app/news.py",
     "server/app/orders.py",
     "server/app/portfolio.py",
+    "server/app/rotation.py",
     "server/app/sec_proxy.py",
     "server/app/strategy_trials.py",
     "server/app/thread_market_watch.py",
