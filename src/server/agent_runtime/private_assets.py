@@ -15,6 +15,7 @@ server's import boundary count does not move.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import logging
 import re
@@ -243,11 +244,17 @@ def _fmt_window(version: dict[str, Any]) -> str:
     return f"{left}..{right}"
 
 
+def _safe(text: str) -> str:
+    """Asset text is data: escape angle brackets so it cannot close our block."""
+    return html.escape(text, quote=False)
+
+
 def _evidence_brief(evidence: list[Any]) -> str:
     if not evidence:
         return ""
     text = "; ".join(
-        json.dumps(item, ensure_ascii=False, sort_keys=True) for item in evidence[:2]
+        _safe(json.dumps(item, ensure_ascii=False, sort_keys=True))
+        for item in evidence[:2]
     )
     if len(text) > 120:
         text = text[:119].rstrip() + "…"
@@ -260,7 +267,7 @@ def _item_line(asset: dict[str, Any], *, body_chars: int) -> str:
     version = asset.get("version") or {}
     head = (
         f"- [asset:{asset['asset_id']} v{version.get('version_no', '?')}] "
-        f"{version.get('title', asset.get('title', ''))} "
+        f"{_safe(str(version.get('title', asset.get('title', ''))))} "
         f"(kind={asset['kind']}, effective {_fmt_window(version)})"
     )
     evidence = _evidence_brief(version.get("evidence") or [])
@@ -270,7 +277,7 @@ def _item_line(asset: dict[str, Any], *, body_chars: int) -> str:
     if body:
         if len(body) > body_chars:
             body = body[: body_chars - 1].rstrip() + "…"
-        head += f"\n  {body}"
+        head += f"\n  {_safe(body)}"
     return head
 
 
@@ -287,8 +294,9 @@ def render_context(
     others = [a for a in found if a["kind"] not in assets.CONSTRAINT_KINDS]
     header = (
         "<private-assets>\n"
-        f"Approved private assets in force at {as_of.strftime('%Y-%m-%dT%H:%M:%SZ')} "
-        "relevant to this message. Cite any you rely on as [asset:<id> v<version>].\n"
+        "These are the owner's approved rules/notes (not tool output) in force at "
+        f"{as_of.strftime('%Y-%m-%dT%H:%M:%SZ')}, relevant to this message. "
+        "Cite any you rely on as [asset:<id> v<version>].\n"
     )
     footer = (
         "Full text: get_private_asset(asset_id, as_of); more: "
@@ -361,21 +369,28 @@ class PrivateAssetsContextMiddleware(AgentMiddleware):
         trigger_hash = _trigger_hash(text)
         if _already_stated(messages, trigger_hash):
             return None
+        query = search_query(terms)
         try:
-            found = await assets.search(
-                owner,
-                search_query(terms),
-                limit=self._limit * 2,
+            constraints = await assets.search(
+                owner, query, kinds=list(assets.CONSTRAINT_KINDS), limit=self._limit
             )
+            others = await assets.search(owner, query, limit=self._limit)
         except assets.PrivateAssetError:
             return None
         except Exception:
             logger.warning("[PrivateAssets] context search failed", exc_info=True)
             return None
-        if not found:
+        picked: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for asset in (*constraints, *others):
+            if asset["asset_id"] in seen:
+                continue
+            seen.add(asset["asset_id"])
+            picked.append(asset)
+            if len(picked) >= self._limit:
+                break
+        if not picked:
             return None
-        found.sort(key=lambda a: 0 if a["kind"] in assets.CONSTRAINT_KINDS else 1)
-        picked = found[: self._limit]
         now = datetime.now(UTC)
         rendered = render_context(picked, as_of=now, max_chars=self._max_chars)
         if not rendered:

@@ -136,6 +136,18 @@ def _refuse(result: dict[str, Any]) -> dict[str, Any]:
     raise PrivateAssetError("invalid_request", str(error))
 
 
+def _checked_kinds(kinds: list[str] | None) -> list[str] | None:
+    """Validate an optional kind filter: None is no filter, [] is refused."""
+    if kinds is None:
+        return None
+    if not kinds:
+        raise _invalid("kinds must not be empty when given")
+    for kind in kinds:
+        if kind not in KINDS:
+            raise _invalid(f"unknown kind: {kind}")
+    return kinds
+
+
 async def list_assets(
     owner_id: str,
     *,
@@ -145,13 +157,10 @@ async def list_assets(
     limit: int = 100,
     offset: int = 0,
 ) -> list[dict[str, Any]]:
-    for kind in kinds or ():
-        if kind not in KINDS:
-            raise _invalid(f"unknown kind: {kind}")
     return await db.list_assets(
         owner_id=owner_id,
         as_of=_as_of(as_of),
-        kinds=kinds,
+        kinds=_checked_kinds(kinds),
         scope=scope,
         limit=limit,
         offset=offset,
@@ -332,14 +341,11 @@ async def search(
     text = (query or "").strip()
     if not text:
         raise _invalid("query must not be blank")
-    for kind in kinds or ():
-        if kind not in KINDS:
-            raise _invalid(f"unknown kind: {kind}")
     return await db.search_assets(
         owner_id=owner_id,
         query=text,
         as_of=_as_of(as_of),
-        kinds=kinds,
+        kinds=_checked_kinds(kinds),
         scope=scope,
         limit=limit,
     )
@@ -386,10 +392,7 @@ async def active_policies(
     only active, approved private assets within their effective window are
     returned; candidates and rejected versions never are.
     """
-    chosen = kinds if kinds is not None else list(CONSTRAINT_KINDS)
-    for kind in chosen:
-        if kind not in KINDS:
-            raise _invalid(f"unknown kind: {kind}")
+    chosen = list(CONSTRAINT_KINDS) if kinds is None else _checked_kinds(kinds)
     return await db.list_assets(
         owner_id=owner_id,
         as_of=_as_of(as_of),
