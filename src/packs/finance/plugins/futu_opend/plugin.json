@@ -1,0 +1,42 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "futu-opend",
+  "version": "1.0.0",
+  "description": "Futu OpenD (the local OpenAPI gateway) as one server: accounts, funds, positions, orders and deals, and market snapshots. Reads only: order placement is withheld until it runs on the governed direct path.",
+  "author": {
+    "name": "LangAlpha",
+    "url": "https://langalpha.ai"
+  },
+  "homepage": "https://langalpha.ai",
+  "license": "Apache-2.0",
+  "keywords": [
+    "futu",
+    "moomoo",
+    "opend",
+    "brokerage",
+    "trading"
+  ],
+  "extensions": {
+    "ai.langalpha": {
+      "servers": {
+        "futu_opend": {
+          "description": "Local Futu OpenD account, positions, orders, deals and market snapshots",
+          "instruction": "trd_env (REAL or SIMULATE) and account_id are passed to OpenD verbatim; call futu_list_accounts first for ids.",
+          "tool_exposure_mode": "compact",
+          "relay": true,
+          "readiness": "optional",
+          "tools": [
+            "futu_list_accounts",
+            "futu_account_info",
+            "futu_positions",
+            "futu_orders",
+            "futu_order_history",
+            "futu_deals",
+            "futu_deal_history",
+            "futu_market_snapshot"
+          ]
+        }
+      }
+    }
+  }
+}
