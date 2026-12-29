@@ -282,9 +282,11 @@ services:
         restart: true
     environment:
       FUTU_OPEND_ADAPTER_LISTEN: 127.0.0.1:7783
-      # Order tools stay unregistered unless this is set to 1 (see the bundle
-      # README: they need the governed direct path first).
+      # Order tools stay unregistered unless this is set to 1 and a token is
+      # set (see the bundle README). The backend sends the same token as a
+      # bearer on every relay call; the adapter refuses calls without it.
       FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS: ${FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS:-0}
+      FUTU_OPEND_ADAPTER_TOKEN: ${FUTU_OPEND_ADAPTER_TOKEN:-}
       FUTU_OPEND_HOST: ${FUTU_OPEND_HOST:-host.docker.internal}
       FUTU_OPEND_PORT: ${FUTU_OPEND_PORT:-11111}
       # Trade password MD5 for unlock before real-money order writes; empty

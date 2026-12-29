@@ -400,7 +400,12 @@ async def prepare_relay(
         # joins a group between two syncs of the workspace holding it. No
         # consent on record, or no connection to hold one, grants no group.
         policy = connector_families.curated(member)
-        denied = policy.denied_tools(grant.get("granted_capabilities") or ())
+        granted = grant.get("granted_capabilities") or ()
+        if platform is not None:
+            # A built-in is operator-shipped: every group of its vendor is
+            # granted, with no consent screen in between.
+            granted = connector_families.group_keys_for(member)
+        denied = policy.denied_tools(granted)
         if not policy.permits(canonical.tool_name or "", denied):
             refused(
                 logger, "relay.tool_blocked",
@@ -420,6 +425,12 @@ async def prepare_relay(
         # carry the claim that lifts this refusal; a token without one is the
         # sandbox, whatever minted it.
         direct_only = grant.get("tool_direct_only")
+        if direct_only is None and platform is not None and member is not None:
+            # A platform grant stores no direct-only list: a governed tool of
+            # its family is bound directly to the model the same way a user
+            # connection's is, and the sandbox may not call it around that.
+            if connector_families.governed_action(member, canonical.tool_name or ""):
+                direct_only = [canonical.tool_name or ""]
         if (
             direct_only
             and claims.caller != CALLER_HOST

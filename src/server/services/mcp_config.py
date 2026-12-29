@@ -495,14 +495,30 @@ async def resolve_mcp_config(
     user_disabled_builtins = access.disabled
     builtin_name_set = {s.name for s in access.enabled}
 
+    def _builtin_entry(cfg: MCPServerConfig, **extra) -> ResolvedServer:
+        """A built-in, given a binding plan when a connector family claims its
+        address. Unlike a user row, there is no consent screen: the operator
+        shipped it, so every group the family offers is granted."""
+        plan = denied = None
+        vendor = connector_families.member_for_url(cfg.url)
+        granted = connector_families.group_keys_for(vendor) if vendor else ()
+        if vendor and granted:
+            plan = resolve_plan(vendor, granted, inputs_from_row(None))
+            denied = connector_families.denied_tools(vendor, granted)
+        return ResolvedServer(
+            config=cfg,
+            origin=Origin.BUILTIN,
+            state=extra.pop("state", State.ACTIVE),
+            binding_plan=plan,
+            denied_tools=denied,
+            **extra,
+        )
+
     # Short-circuit: nothing user-level and no workspace rows ⇒ the effective
     # set IS the built-in list (same objects, no copies).
     if not rows and not user_rows and not user_disabled_builtins and not connectors:
         return ResolvedMCP(
-            entries=tuple(
-                ResolvedServer(config=s, origin=Origin.BUILTIN, state=State.ACTIVE)
-                for s in builtin_servers
-            ),
+            entries=tuple(_builtin_entry(s) for s in builtin_servers),
             version=version,
             withheld_builtin_names=withheld.names,
             _audience_unknown=withheld.unknown,
@@ -743,7 +759,7 @@ async def resolve_mcp_config(
     active_builtins = access.available - disabled_builtins
     entries: list[ResolvedServer] = [
         *(
-            ResolvedServer(config=s, origin=Origin.BUILTIN, state=State.ACTIVE)
+            _builtin_entry(s)
             for s in builtin_servers
             if s.name in active_builtins
         ),

@@ -532,6 +532,27 @@ CURATION: dict[str, dict[str, tuple[str, ...]]] = {
             "revoke_instruction",
         ),
     },
+    # Local Futu OpenD through the built-in ``futu_opend`` bundle: one tool
+    # carries REAL and SIMULATE, decided by the ``trd_env`` argument.
+    "futu": {
+        "market_data": (
+            "futu_market_snapshot",
+        ),
+        "account": (
+            "futu_list_accounts",
+            "futu_account_info",
+            "futu_positions",
+            "futu_orders",
+            "futu_order_history",
+            "futu_deals",
+            "futu_deal_history",
+        ),
+        "trading": (
+            "futu_place_order",
+            "futu_modify_order",
+            "futu_cancel_order",
+        ),
+    },
 }
 
 # Named so a reader can see it was a decision, not an omission. ``denied_tools``

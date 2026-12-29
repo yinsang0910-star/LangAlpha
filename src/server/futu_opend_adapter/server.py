@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import sys
@@ -10,6 +11,7 @@ import sys
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from starlette.applications import Starlette
+from starlette.responses import JSONResponse
 
 from src.config.logging_config import configure_logging
 
@@ -39,13 +41,60 @@ READ_TOOLS = (
 )
 ORDER_TOOLS = ("futu_place_order", "futu_modify_order", "futu_cancel_order")
 
+#: Shared secret beside the backend's relay (the finance pack's
+#: ``futu_adapter`` credential kind reads the same variable). When set, every
+#: request to the loopback server must carry it as a bearer token, so a local
+#: process cannot call the order tools around the approval flow.
+TOKEN_ENV = "FUTU_OPEND_ADAPTER_TOKEN"
+
+
+def _adapter_token() -> str | None:
+    raw = os.environ.get(TOKEN_ENV, "").strip()
+    return raw or None
+
 
 def _order_tools_enabled() -> bool:
-    """Order tools are off unless the operator opts in: this loopback server
-    has no credential of its own, so a local process could call them directly
-    around the approval flow."""
+    """Order tools are off unless both the opt-in and a bearer token are set:
+    this loopback server has no caller identity, so a local process could
+    otherwise call the writes directly around the approval flow."""
     raw = os.environ.get("FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS", "")
-    return raw.strip().lower() in ("1", "true", "yes")
+    if raw.strip().lower() not in ("1", "true", "yes"):
+        return False
+    if _adapter_token() is None:
+        logger.warning(
+            "[futu-opend-adapter] FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS needs %s; "
+            "order tools stay off",
+            TOKEN_ENV,
+        )
+        return False
+    return True
+
+
+class _RequireBearer:
+    """ASGI middleware: refuse any request without the adapter's bearer token."""
+
+    def __init__(self, app, token: str) -> None:
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        supplied = ""
+        for name, value in scope.get("headers") or ():
+            if name.lower() == b"authorization":
+                supplied = value.decode("latin-1").strip()
+                break
+        scheme, _, presented = supplied.partition(" ")
+        if scheme.lower() == "bearer" and hmac.compare_digest(
+            presented.strip(), self.token
+        ):
+            await self.app(scope, receive, send)
+            return
+        await JSONResponse({"error": "unauthorized"}, status_code=401)(
+            scope, receive, send
+        )
 
 
 def _server(*, order_tools: bool) -> MCPServer:
@@ -67,13 +116,22 @@ def _server(*, order_tools: bool) -> MCPServer:
 def build_app(
     host: str = "127.0.0.1", *, order_tools: bool | None = None
 ) -> Starlette:
-    enabled = _order_tools_enabled() if order_tools is None else order_tools
-    return _server(order_tools=enabled).streamable_http_app(
+    token = _adapter_token()
+    if order_tools is None:
+        enabled = _order_tools_enabled()
+    else:
+        if order_tools and token is None:
+            raise ValueError(f"order tools need {TOKEN_ENV}")
+        enabled = order_tools
+    app = _server(order_tools=enabled).streamable_http_app(
         streamable_http_path=MCP_PATH,
         stateless_http=True,
         json_response=True,
         host=host,
     )
+    if token is not None:
+        app.add_middleware(_RequireBearer, token=token)
+    return app
 
 
 def _loopback(host: str | None) -> bool:

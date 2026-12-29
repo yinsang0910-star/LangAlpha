@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "futu-opend",
   "version": "1.0.0",
-  "description": "Futu OpenD (the local OpenAPI gateway) as one server: accounts, funds, positions, orders and deals, market snapshots, history K-lines (disk-cached) and quota, option chains and quotes, market state and stock screening. Reads only: order placement is withheld until it runs on the governed direct path.",
+  "description": "Futu OpenD (the local OpenAPI gateway) as one server: accounts, funds, positions, orders and deals, market snapshots, history K-lines (disk-cached) and quota, option chains and quotes, market state and stock screening, and order placement through the user's approval.",
   "author": {
     "name": "LangAlpha",
     "url": "https://langalpha.ai"
@@ -24,6 +24,7 @@
           "instruction": "trd_env (REAL or SIMULATE) and account_id are passed to OpenD verbatim; call futu_list_accounts first for ids.",
           "tool_exposure_mode": "compact",
           "relay": true,
+          "auth": "futu_adapter",
           "readiness": "optional",
           "tools": [
             "futu_list_accounts",
@@ -41,7 +42,10 @@
             "futu_option_chain",
             "futu_option_quote",
             "futu_market_state",
-            "futu_stock_filter"
+            "futu_stock_filter",
+            "futu_place_order",
+            "futu_modify_order",
+            "futu_cancel_order"
           ]
         }
       }

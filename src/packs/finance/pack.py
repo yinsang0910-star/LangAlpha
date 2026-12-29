@@ -362,12 +362,20 @@ class _Brokerages:
     policy_rule = "trading"
 
     def __init__(self) -> None:
-        from src.server.services.brokerages import brokerage_for_url
+        from src.server.services.brokerages import (
+            FUTU_ADAPTER_MEMBER,
+            brokerage_for_url,
+            is_futu_adapter_url,
+        )
 
         self._for_url = brokerage_for_url
+        self._is_futu_url = is_futu_adapter_url
+        self._futu_member = FUTU_ADAPTER_MEMBER
         self.approvals: ApprovalScheme = _OrderApprovals()
 
     def member_for_url(self, url: str | None) -> str | None:
+        if self._is_futu_url(url):
+            return self._futu_member
         brokerage = self._for_url(url)
         return brokerage.name if brokerage is not None else None
 
@@ -411,6 +419,38 @@ class _Brokerages:
         return await authorize_order_frame(
             member, tool=tool, arguments=arguments, user_id=user_id, headers=headers
         )
+
+
+def _credential_kinds() -> Mapping[str, Any]:
+    """The local Futu OpenD adapter's bearer token, when the deployment sets
+    ``FUTU_OPEND_ADAPTER_TOKEN``.
+
+    Reads only the environment when the relay calls it, so a deployment that
+    never sets the variable keeps its read-only futu connection; one that
+    enables the adapter's order tools sets the same value beside the adapter
+    (``src.server.futu_opend_adapter.server``).
+    """
+    import os
+
+    from src.server.services.egress.builtin_parts import Credential, CredentialKind
+
+    async def bearer() -> Credential:
+        token = os.environ.get("FUTU_OPEND_ADAPTER_TOKEN", "").strip()
+        return Credential(
+            headers={"authorization": f"Bearer {token}"} if token else {}
+        )
+
+    async def credential_for(caller: Any) -> Credential:
+        return await bearer()
+
+    return {
+        "futu_adapter": CredentialKind(
+            sets=frozenset({"authorization"}),
+            credential_for=credential_for,
+            discovery_headers=bearer,
+            per_person=False,
+        )
+    }
 
 
 def _wakeup_handlers() -> Mapping[str, WakeupKind]:
@@ -614,6 +654,7 @@ PACK = Pack(
         wakeup_handlers=_wakeup_handlers,
         automation_triggers=("price",),
         connector_families=_connector_families,
+        credential_kinds=_credential_kinds,
         outbox_alerts=_outbox_alerts,
         pending_work=_OrdersInFlight,
         turn_profile=_turn_profile,

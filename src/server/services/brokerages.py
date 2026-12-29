@@ -17,8 +17,10 @@ them is translated, so the wire carries the fact and the client owns the words.
 
 from __future__ import annotations
 
+import posixpath
+import re
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from src.utils.hosts import canonical_host
 
@@ -124,6 +126,52 @@ BROKERAGES: tuple[Brokerage, ...] = (
 )
 
 _BY_NAME: dict[str, Brokerage] = {b.name: b for b in BROKERAGES}
+
+
+#: The built-in Futu OpenD adapter's loopback endpoint (finance's
+#: ``futu_opend`` bundle). It is not a shipped catalog brokerage -- no OAuth
+#: row is created for it -- but it is the ``futu`` member of the brokerage
+#: family, so its order tools are governed the same way.
+FUTU_ADAPTER_MEMBER = "futu"
+FUTU_ADAPTER_URL = "http://127.0.0.1:7783/mcp"
+
+
+def _endpoint(url: str) -> tuple[str, str, int, str] | None:
+    """``url`` as (scheme, host, port, path), normalized for identity checks.
+
+    Scheme and host are case-folded, loopback names collapse to ``127.0.0.1``,
+    the default port is filled in, dot segments and repeated slashes resolve,
+    and the trailing slash, query and fragment do not change the endpoint.
+    Credentials in the userinfo are refused: they never belong to the adapter.
+    """
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or parts.username or parts.password:
+        return None
+    host = (parts.hostname or "").rstrip(".").lower()
+    if host in ("localhost", "::1"):
+        host = "127.0.0.1"
+    if not host:
+        return None
+    path = posixpath.normpath(unquote(parts.path or "/"))
+    path = "/" + re.sub(r"/+", "/", path).lstrip("/")
+    path = path.lower()
+    return scheme, host, port or (443 if scheme == "https" else 80), path
+
+
+_FUTU_ENDPOINT = _endpoint(FUTU_ADAPTER_URL)
+
+
+def is_futu_adapter_url(url: str | None) -> bool:
+    """Whether ``url`` names the local Futu OpenD adapter's endpoint."""
+    if not isinstance(url, str):
+        return False
+    endpoint = _endpoint(url)
+    return endpoint is not None and endpoint == _FUTU_ENDPOINT
 
 
 def brokerage_by_name(name: str) -> Brokerage | None:

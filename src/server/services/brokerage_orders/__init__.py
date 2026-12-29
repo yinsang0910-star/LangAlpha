@@ -19,6 +19,7 @@ from src.server.services.brokerage_orders.base import (
     body_parts,
     pre_vendor_outcome,
 )
+from src.server.services.brokerage_orders.futu import FutuOrderAdapter
 from src.server.services.brokerage_orders.ibkr import IbkrOrderAdapter
 from src.server.services.brokerage_orders.models import (
     OPEN_STATUSES,
@@ -60,6 +61,7 @@ __all__ = [
     "EquityRef",
     "Failure",
     "FutureRef",
+    "FutuOrderAdapter",
     "IbkrOrderAdapter",
     "InstrumentRef",
     "ListingIncomplete",
