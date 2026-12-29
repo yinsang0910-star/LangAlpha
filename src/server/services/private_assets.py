@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone, UTC
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -44,6 +44,15 @@ def _invalid(message: str) -> PrivateAssetError:
     return PrivateAssetError("invalid_request", message)
 
 
+def _utc(value: datetime | None) -> datetime | None:
+    """A datetime as UTC-aware: naive inputs are read as UTC, aware converted."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 def content_hash(title: str, body: str, structured: dict) -> str:
     """SHA-256 of the canonical content (title, body, structured)."""
     payload = json.dumps(
@@ -56,14 +65,16 @@ def content_hash(title: str, body: str, structured: dict) -> str:
 
 
 def _as_of(value: datetime | None) -> datetime:
-    return value or datetime.now(UTC)
+    return _utc(value) or datetime.now(UTC)
 
 
 def _window(
     effective_from: datetime | None, effective_to: datetime | None
-) -> None:
-    if effective_from and effective_to and effective_to <= effective_from:
+) -> tuple[datetime | None, datetime | None]:
+    start, end = _utc(effective_from), _utc(effective_to)
+    if start and end and end <= start:
         raise _invalid("effective_to must be after effective_from")
+    return start, end
 
 
 def _asset_id(value: str) -> str:
@@ -98,6 +109,8 @@ def _refuse(result: dict[str, Any]) -> dict[str, Any]:
         return result
     if error in ("not_found", "not_found_target"):
         raise PrivateAssetError("not_found", "No such private asset or version")
+    if error == "not_approved":
+        raise _invalid("Usage can only be recorded against an approved version")
     if error == "no_candidate":
         raise PrivateAssetError("conflict", "No candidate version to decide")
     if error == "invalid_window":
@@ -181,9 +194,11 @@ async def create_proposal(
     evidence = evidence or []
     scope = scope or {}
     _validate_text(title=title, structured=structured, evidence=evidence, scope=scope)
-    _window(effective_from, effective_to)
+    start, end = _window(effective_from, effective_to)
     digest = content_hash(title, body, structured)
     if asset_id is not None:
+        if scope:
+            raise _invalid("scope is set when the asset is created, not by a revision")
         row = await db.add_candidate_version(
             asset_id=_asset_id(asset_id),
             owner_id=owner_id,
@@ -194,8 +209,8 @@ async def create_proposal(
             evidence=evidence,
             change_reason=change_reason,
             changed_by=created_by,
-            effective_from=effective_from,
-            effective_to=effective_to,
+            effective_from=start,
+            effective_to=end,
         )
         if row is None:
             raise PrivateAssetError("not_found", "No such private asset")
@@ -213,8 +228,8 @@ async def create_proposal(
         change_reason=change_reason,
         created_by=created_by,
         scope=scope,
-        effective_from=effective_from,
-        effective_to=effective_to,
+        effective_from=start,
+        effective_to=end,
     )
 
 
@@ -228,15 +243,15 @@ async def approve(
     effective_to: datetime | None = None,
 ) -> dict[str, Any]:
     """Owner decision: the candidate becomes a new active version."""
-    _window(effective_from, effective_to)
+    start, end = _window(effective_from, effective_to)
     result = await db.approve_candidate(
         asset_id=_asset_id(asset_id),
         owner_id=owner_id,
         version_no=version_no,
         approved_by=approved_by,
         actor="owner",
-        effective_from=effective_from,
-        effective_to=effective_to,
+        effective_from=start,
+        effective_to=end,
     )
     return _refuse(result)
 
@@ -270,7 +285,7 @@ async def rollback(
     reason: str | None = None,
 ) -> dict[str, Any]:
     """Owner decision: reactivate historical content under a new version number."""
-    _window(effective_from, effective_to)
+    start, end = _window(effective_from, effective_to)
     if to_version_no < 1:
         raise _invalid("to_version_no must be positive")
     result = await db.rollback_asset(
@@ -279,8 +294,8 @@ async def rollback(
         to_version_no=to_version_no,
         approved_by=approved_by,
         actor="owner",
-        effective_from=effective_from,
-        effective_to=effective_to,
+        effective_from=start,
+        effective_to=end,
         reason=reason,
     )
     return _refuse(result)
@@ -322,20 +337,18 @@ async def record_usage(
     outcome: dict | None = None,
     used_at: datetime | None = None,
 ) -> dict[str, Any]:
-    """Record that a decision/answer/backtest used a version of this asset."""
+    """Record that a decision/answer/backtest used an approved version."""
     if not _USED_BY.match((used_by or "").strip()):
         raise _invalid("used_by must be 'kind:id'")
     if version_no is not None and version_no < 1:
         raise _invalid("version_no must be positive")
-    row = await db.record_usage(
+    result = await db.record_usage(
         asset_id=_asset_id(asset_id),
         owner_id=owner_id,
         version_no=version_no,
         used_by=used_by.strip(),
         context=context or {},
         outcome=outcome or {},
-        used_at=used_at,
+        used_at=_utc(used_at),
     )
-    if row is None:
-        raise PrivateAssetError("not_found", "No such private asset or version")
-    return row
+    return _refuse(result)

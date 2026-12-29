@@ -68,26 +68,35 @@ def _role(principal: Principal) -> str:
     return "agent"
 
 
+def _bad_scope() -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail={"message": "scope must be a JSON object", "type": "invalid_request"},
+    )
+
+
 def _scope(raw: str | None) -> dict[str, Any] | None:
     if raw is None or not raw.strip():
         return None
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
-        raise HTTPException(status_code=422, detail="scope must be a JSON object") from None
+        raise _bad_scope() from None
     if not isinstance(parsed, dict):
-        raise HTTPException(status_code=422, detail="scope must be a JSON object")
+        raise _bad_scope()
     return parsed
 
 
 @router.get("", response_model=AssetListOut)
 async def list_assets(
     principal: CurrentPrincipal,
-    kind: list[str] | None = Query(default=None),
-    scope: str | None = Query(default=None, description="JSON object the asset scope must contain"),
-    as_of: datetime | None = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    kind: Annotated[list[str] | None, Query()] = None,
+    scope: Annotated[
+        str | None, Query(description="JSON object the asset scope must contain")
+    ] = None,
+    as_of: Annotated[datetime | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> AssetListOut:
     """Active assets in force at ``as_of`` (now by default)."""
     try:
@@ -107,11 +116,13 @@ async def list_assets(
 @router.get("/search", response_model=AssetListOut)
 async def search_assets(
     principal: CurrentPrincipal,
-    q: str = Query(min_length=1, max_length=500),
-    kind: list[str] | None = Query(default=None),
-    scope: str | None = Query(default=None, description="JSON object the asset scope must contain"),
-    as_of: datetime | None = Query(default=None),
-    limit: int = Query(default=50, ge=1, le=200),
+    q: Annotated[str, Query(min_length=1, max_length=500)],
+    kind: Annotated[list[str] | None, Query()] = None,
+    scope: Annotated[
+        str | None, Query(description="JSON object the asset scope must contain")
+    ] = None,
+    as_of: Annotated[datetime | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> AssetListOut:
     """Full-text search over active assets in force at ``as_of``."""
     try:
@@ -154,8 +165,8 @@ async def propose_asset(body: ProposalIn, principal: CurrentPrincipal) -> AssetO
 async def get_asset(
     asset_id: str,
     principal: CurrentPrincipal,
-    as_of: datetime | None = Query(default=None),
-    include_inactive: bool = Query(default=False),
+    as_of: Annotated[datetime | None, Query()] = None,
+    include_inactive: Annotated[bool, Query()] = False,
 ) -> AssetOut:
     """One asset's version in force at ``as_of``; ``include_inactive`` reads the head as stored."""
     try:
@@ -212,9 +223,7 @@ async def propose_revision(
 
 
 @router.post("/{asset_id}/approve", response_model=AssetOut)
-async def approve(
-    asset_id: str, body: ApproveIn, principal: Owner
-) -> AssetOut:
+async def approve(asset_id: str, body: ApproveIn, principal: Owner) -> AssetOut:
     """Owner only: promote the candidate into a new active version; the old head is superseded."""
     try:
         row = await assets.approve(

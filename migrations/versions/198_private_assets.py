@@ -56,7 +56,7 @@ def upgrade() -> None:
         CREATE TABLE IF NOT EXISTS private_asset (
             asset_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             owner_id VARCHAR(255) NOT NULL
-                REFERENCES users(user_id) ON DELETE CASCADE,
+                REFERENCES users(user_id) ON DELETE CASCADE ON UPDATE CASCADE,
             kind TEXT NOT NULL CHECK (kind IN (
                 'principle', 'framework_rule', 'parameter_threshold',
                 'strategy_version', 'hypothesis', 'review_case', 'private_note'
@@ -120,7 +120,7 @@ def upgrade() -> None:
             PRIMARY KEY (asset_id, version_no),
             CONSTRAINT ck_private_asset_version_window CHECK (
                 effective_to IS NULL OR effective_from IS NULL
-                OR effective_to > effective_from
+                OR effective_to >= effective_from
             )
         )
     """)
