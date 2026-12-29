@@ -3,7 +3,9 @@
 
 Exposes the local Futu OpenAPI (OpenD) through one small tool surface: accounts
 and funds, positions, orders and deals (current and historical), market
-snapshots, and order placement / modification / cancellation. Business rules
+snapshots, history K-lines (cached on disk) and quota, option chains and
+quotes, market state and stock filtering, and order placement / modification /
+cancellation. Business rules
 (whether a real order is allowed, limits, approvals) are deliberately not here:
 every call passes ``trd_env`` and account selection through verbatim.
 
@@ -16,7 +18,10 @@ caller verifies the order before trying again.
 
 Tools: futu_list_accounts, futu_account_info, futu_positions, futu_orders,
 futu_order_history, futu_deals, futu_deal_history, futu_market_snapshot,
-futu_place_order, futu_modify_order, futu_cancel_order.
+futu_history_kl_quota, futu_history_kline, futu_cur_kline,
+futu_option_expiration_date, futu_option_chain, futu_option_quote,
+futu_market_state, futu_stock_filter, futu_place_order, futu_modify_order,
+futu_cancel_order.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ except ModuleNotFoundError:  # script launch: put the repository root on sys.pat
     from mcp_servers._bootstrap import MCPServer
 
 from mcp_servers._inputs import READ_ONLY
+from mcp_servers.futu_opend import history_store
 from mcp_servers.futu_opend.adapter import (
     FutuAdapterError,
     FutuOpenD,
@@ -226,6 +232,158 @@ def futu_market_snapshot(
 ) -> dict[str, Any]:
     """Real-time quote snapshot rows (OpenD get_market_snapshot)."""
     return _run(lambda: _client().market_snapshot(codes))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def futu_history_kl_quota(
+    detail: bool = Field(
+        default=True,
+        description="Include the per-symbol list of requests already counted.",
+    ),
+) -> dict[str, Any]:
+    """History-K-line quota for the OpenD account: used and remaining slots."""
+    return _run(lambda: _client().history_kl_quota(detail=detail))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def futu_history_kline(
+    code: Annotated[str, Field(description="Security code, e.g. HK.00700 or US.AAPL.")],
+    start: Annotated[str, Field(description="Start date, YYYY-MM-DD.")],
+    end: Annotated[str, Field(description="End date, YYYY-MM-DD.")],
+    ktype: str = Field(
+        default="K_DAY",
+        description="OpenD KLType, e.g. K_DAY, K_WEEK, K_MON, K_60M, K_5M.",
+    ),
+    autype: str = Field(default="QFQ", description="OpenD AuType: QFQ, HFQ or NONE."),
+) -> dict[str, Any]:
+    """Historical K-line bars in [start, end], cached on disk.
+
+    Bars already in the local cache are read from disk; only missing date
+    ranges are requested from OpenD, so re-runs spend no quota.
+    """
+    return _run(
+        lambda: history_store.load_bars(
+            code, start, end, ktype=ktype, autype=autype, client=_client()
+        )
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def futu_cur_kline(
+    code: Annotated[str, Field(description="Security code, e.g. HK.00700 or US.AAPL.")],
+    num: int = Field(default=100, description="Number of most recent bars, max 1000."),
+    ktype: str = Field(default="K_DAY", description="OpenD KLType, e.g. K_DAY, K_5M."),
+    autype: str = Field(default="QFQ", description="OpenD AuType: QFQ, HFQ or NONE."),
+) -> dict[str, Any]:
+    """Most recent K-line bars for a symbol (OpenD get_cur_kline, max 1000)."""
+    return _run(lambda: _client().cur_kline(code, num, ktype=ktype, autype=autype))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def futu_option_expiration_date(
+    code: Annotated[
+        str, Field(description="Underlying code, e.g. US.AAPL or HK.00700.")
+    ],
+    start: Optional[str] = Field(
+        default=None, description="Optional earliest expiry date, YYYY-MM-DD."
+    ),
+    end: Optional[str] = Field(
+        default=None, description="Optional latest expiry date, YYYY-MM-DD."
+    ),
+    index_option_type: str = Field(
+        default="NORMAL", description="OpenD IndexOptionType, normally NORMAL."
+    ),
+) -> dict[str, Any]:
+    """Option expiry dates for an underlying (OpenD get_option_expiration_date)."""
+    return _run(
+        lambda: _client().option_expiration_date(
+            code, start, end, index_option_type=index_option_type
+        )
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def futu_option_chain(
+    code: Annotated[
+        str, Field(description="Underlying code, e.g. US.AAPL or HK.00700.")
+    ],
+    start: Optional[str] = Field(
+        default=None,
+        description="Earliest expiry date, YYYY-MM-DD (not a past date).",
+    ),
+    end: Optional[str] = Field(
+        default=None,
+        description="Latest expiry date, YYYY-MM-DD; window at most 30 days.",
+    ),
+    option_type: str = Field(
+        default="ALL", description="ALL, CALL or PUT (OpenD option_type)."
+    ),
+    index_option_type: str = Field(
+        default="NORMAL", description="OpenD IndexOptionType, normally NORMAL."
+    ),
+) -> dict[str, Any]:
+    """Option chain contracts for an underlying (OpenD get_option_chain).
+
+    start and end are expiry dates, not quote dates; expired chains cannot be
+    queried and the span is limited to 30 days by OpenD.
+    """
+    return _run(
+        lambda: _client().option_chain(
+            code,
+            start,
+            end,
+            option_type,
+            index_option_type=index_option_type,
+        )
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def futu_option_quote(
+    legs: Annotated[
+        list[dict[str, Any]],
+        Field(
+            description="Option legs: [{'code': 'US.AAPL270104C265000', "
+            "'action': 'BUY', 'quantity': 1}]."
+        ),
+    ],
+) -> dict[str, Any]:
+    """Quotes with Greeks for option legs (OpenD get_option_quote)."""
+    return _run(lambda: _client().option_quote(legs))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def futu_market_state(
+    codes: Annotated[
+        list[str], Field(description="Security codes, e.g. ['HK.00700', 'US.AAPL'].")
+    ],
+) -> dict[str, Any]:
+    """Current market state of each security's market (OpenD get_market_state)."""
+    return _run(lambda: _client().market_state(codes))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def futu_stock_filter(
+    market: Annotated[str, Field(description="Market code, e.g. HK or US.")],
+    filter_list: Optional[list[Any]] = Field(
+        default=None, description="OpenD StockField filter list, passed through."
+    ),
+    plate_code: Optional[str] = Field(
+        default=None, description="Optional plate code, e.g. HK.BK1001."
+    ),
+    begin: int = Field(default=0, description="Start offset into the result."),
+    num: int = Field(default=200, description="Page size."),
+) -> dict[str, Any]:
+    """Stock screener rows for a market or plate (OpenD get_stock_filter)."""
+    return _run(
+        lambda: _client().stock_filter(
+            market,
+            filter_list=filter_list,
+            plate_code=plate_code,
+            begin=begin,
+            num=num,
+        )
+    )
 
 
 @mcp.tool()

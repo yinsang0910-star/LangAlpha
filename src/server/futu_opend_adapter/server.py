@@ -28,6 +28,14 @@ READ_TOOLS = (
     "futu_deals",
     "futu_deal_history",
     "futu_market_snapshot",
+    "futu_history_kl_quota",
+    "futu_history_kline",
+    "futu_cur_kline",
+    "futu_option_expiration_date",
+    "futu_option_chain",
+    "futu_option_quote",
+    "futu_market_state",
+    "futu_stock_filter",
 )
 ORDER_TOOLS = ("futu_place_order", "futu_modify_order", "futu_cancel_order")
 
