@@ -630,11 +630,6 @@ async def sync_ledger(
     db = db_module or _db()
     started_at = now or datetime.now(UTC)
     observed_at = started_at
-    tolerances = (
-        policy
-        if policy is not None
-        else await load_recon_policy(owner_id, as_of=started_at)
-    )
     async with db.sync_lock(owner_id) as acquired:
         if not acquired:
             raise SyncInProgress(owner_id)
@@ -650,6 +645,11 @@ async def sync_ledger(
             "findings": 0,
         }
         try:
+            tolerances = (
+                policy
+                if policy is not None
+                else await load_recon_policy(owner_id, as_of=started_at)
+            )
             try:
                 raw_accounts = await asyncio.to_thread(adapter.list_accounts)
             except Exception as exc:  # noqa: BLE001 - recorded on the run
