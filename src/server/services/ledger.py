@@ -99,9 +99,11 @@ async def load_recon_policy(
             if value is None:
                 continue
             try:
-                policy[key] = Decimal(str(value))
+                parsed = Decimal(str(value))
             except InvalidOperation:
                 continue
+            if parsed.is_finite():
+                policy[key] = parsed
     return policy
 
 
@@ -345,7 +347,7 @@ def reconcile_account(
                             "previous_cash": float(prev_cash),
                             "cash": float(cash),
                             "delta": float(delta),
-                            "threshold": float(cash_swing),
+                            "tolerance": float(cash_swing),
                         },
                     )
                 )
@@ -445,11 +447,14 @@ def reconcile_account(
 # --- sync ------------------------------------------------------------------
 
 
+# Futu's TrdMarket.NONE: one trade context with no market filter.
+NO_MARKET_FILTER = "N/A"
+
+
 def _markets_for(account: dict[str, Any]) -> list[str]:
-    """Markets OpenD reports as authorized for the account; no local whitelist."""
+    """Markets OpenD reports as authorized; none means one unfiltered query."""
     markets = [str(m) for m in account.get("markets") or [] if str(m).strip()]
-    # OpenD's all-market selector when an account reports none.
-    return markets or ["N/A"]
+    return markets or [NO_MARKET_FILTER]
 
 
 def _error(acc: dict[str, Any] | None, scope: str, exc: Exception) -> dict[str, Any]:
@@ -475,11 +480,15 @@ async def _sync_account(
     counts: dict[str, int],
 ) -> dict[str, Any]:
     acc_id, trd_env = acc["acc_id"], acc["trd_env"]
+    reported_markets = [str(m) for m in acc.get("markets") or [] if str(m).strip()]
     markets = _markets_for(acc)
     error_start = len(errors)
 
     funds_raw: dict[str, Any] | None = None
     for market in markets:
+        info_scope = (
+            "account_info" if market == NO_MARKET_FILTER else f"account_info:{market}"
+        )
         try:
             row = await asyncio.to_thread(
                 adapter.account_info,
@@ -489,24 +498,20 @@ async def _sync_account(
                 refresh_cache=True,
             )
         except Exception as exc:  # noqa: BLE001 - classified into run errors
-            errors.append(_error(acc, f"account_info:{market}", exc))
+            errors.append(_error(acc, info_scope, exc))
             continue
         if row:
             funds_raw = row
             break
         errors.append(
-            _error(
-                acc,
-                f"account_info:{market}",
-                RuntimeError("OpenD returned no funds row"),
-            )
+            _error(acc, info_scope, RuntimeError("OpenD returned no funds row"))
         )
     if funds_raw is None:
         return {
             "acc_id": acc_id,
             "trd_env": trd_env,
             "status": "failed",
-            "markets": markets,
+            "markets": reported_markets,
         }
 
     start = (seen_at - timedelta(days=history_days)).strftime("%Y-%m-%d")
@@ -537,7 +542,8 @@ async def _sync_account(
             try:
                 rows = await asyncio.to_thread(call)
             except Exception as exc:  # noqa: BLE001 - classified into run errors
-                errors.append(_error(acc, f"{scope}:{market}", exc))
+                label = scope if market == NO_MARKET_FILTER else f"{scope}:{market}"
+                errors.append(_error(acc, label, exc))
                 continue
             for row in rows or []:
                 if scope == "positions":
@@ -560,7 +566,7 @@ async def _sync_account(
 
     previous = await db.latest_snapshot(owner_id, acc_id, trd_env)
     previous_positions = (
-        await db.list_snapshot_positions(previous["snapshot_id"])
+        await db.list_snapshot_positions(owner_id, previous["snapshot_id"])
         if previous is not None
         else []
     )
@@ -599,7 +605,7 @@ async def _sync_account(
         "acc_id": acc_id,
         "trd_env": trd_env,
         "status": "partial" if len(errors) > error_start else "ok",
-        "markets": markets,
+        "markets": reported_markets,
         "snapshot_id": recorded.get("snapshot_id"),
         "positions": len(positions),
         "orders": len(orders),
@@ -766,7 +772,7 @@ async def latest_positions(
     if snapshot is None:
         return None, []
     return snapshot["snapshot_id"], await db.list_snapshot_positions(
-        snapshot["snapshot_id"]
+        owner_id, snapshot["snapshot_id"]
     )
 
 

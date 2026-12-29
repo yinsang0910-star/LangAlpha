@@ -8,8 +8,6 @@ contract as ``database/ledger.py``; the OpenD adapter is a fake too.
 
 from __future__ import annotations
 
-import sys
-import types
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -138,15 +136,21 @@ class FakeDb:
         return max(rows, key=lambda s: (s["observed_at"], s["snapshot_id"]))
 
     async def account_belongs_to_other_owner(self, owner_id, acc_id, trd_env=None):
-        matching = [
+        other = [a for a in self.accounts.values() if a["acc_id"] == acc_id]
+        own = [
             a
-            for a in self.accounts.values()
-            if a["acc_id"] == acc_id and (trd_env is None or a["trd_env"] == trd_env)
+            for a in other
+            if a["owner_id"] == owner_id
+            and (trd_env is None or a["trd_env"] == trd_env)
         ]
-        return bool(matching) and not any(a["owner_id"] == owner_id for a in matching)
+        return bool(other) and not own
 
-    async def list_snapshot_positions(self, snapshot_id):
-        return [p for p in self.positions if p["snapshot_id"] == snapshot_id]
+    async def list_snapshot_positions(self, owner_id, snapshot_id):
+        return [
+            p
+            for p in self.positions
+            if p["owner_id"] == owner_id and p["snapshot_id"] == snapshot_id
+        ]
 
     async def previous_order_fills(self, owner_id, acc_id, trd_env):
         return {
@@ -373,6 +377,7 @@ async def test_load_recon_policy_reads_active_private_assets(monkeypatch):
             "version_no": 2,
             "structured": {
                 "snapshot_abs_tolerance": 2.5,
+                "snapshot_rel_tolerance": "NaN",
                 "cash_swing_abs": "500",
                 "order_qty_epsilon": "not-a-number",
             },
@@ -388,8 +393,7 @@ async def test_load_recon_policy_reads_active_private_assets(monkeypatch):
         },
     }
     active = AsyncMock(return_value=[newest, older])
-    fake_module = types.SimpleNamespace(active_policies=active)
-    monkeypatch.setitem(sys.modules, "src.server.services.private_assets", fake_module)
+    monkeypatch.setattr("src.server.services.private_assets.active_policies", active)
 
     policy = await service.load_recon_policy(OWNER, as_of=NOW)
 
@@ -504,7 +508,7 @@ def test_previous_snapshot_cash_swing_and_position_change():
         "previous_cash": 100000.0,
         "cash": 80000.0,
         "delta": -20000.0,
-        "threshold": 10000.0,
+        "tolerance": 10000.0,
     }
     change = by_kind["position_change"]["detail"]
     assert change["added"] == [{"code": "US.C", "qty": 5.0}]
@@ -681,6 +685,23 @@ async def test_sync_upserts_accounts_orders_and_is_idempotent():
 
 
 @pytest.mark.asyncio
+async def test_account_without_reported_markets_queries_unfiltered_and_reports_none():
+    accounts = [acc(90000006, "SIMULATE", [])]
+    adapter = FakeAdapter(
+        accounts,
+        funds={(90000006, "SIMULATE"): funds(1000, 5000, 6000)},
+        positions={(90000006, "SIMULATE"): [pos("US.A", 1, 5000)]},
+    )
+    db = FakeDb()
+    result = await service.sync_ledger(OWNER, adapter, now=NOW, db_module=db, policy={})
+    assert result["status"] == "succeeded"
+    assert result["accounts"][0]["markets"] == []
+    assert {c[3] for c in adapter.calls if c[0] == "account_info"} == {
+        service.NO_MARKET_FILTER
+    }
+
+
+@pytest.mark.asyncio
 async def test_sync_records_account_and_scope_errors_without_aborting_others():
     accounts = [acc(90000001, "SIMULATE", ["US"]), acc(90000004, "SIMULATE", ["HK"])]
     adapter = FakeAdapter(
@@ -846,6 +867,11 @@ async def test_accounts_and_reads_are_scoped_to_owner():
         await service.latest_positions(OTHER, 90000001, db_module=db)
     with pytest.raises(service.LedgerForbidden):
         await service.list_orders(OTHER, 90000001, db_module=db)
+    # A mismatched trd_env on another owner's account is still forbidden.
+    with pytest.raises(service.LedgerForbidden):
+        await service.latest_snapshot(OTHER, 90000001, "REAL", db_module=db)
+    with pytest.raises(service.LedgerForbidden):
+        await service.list_orders(OTHER, 90000001, "REAL", db_module=db)
     # Unknown account is not-found (None / empty), not forbidden.
     assert await service.latest_snapshot(OTHER, 123, db_module=db) is None
     assert await service.list_orders(OTHER, 123, db_module=db) == []

@@ -157,15 +157,17 @@ async def latest_snapshot(
 async def account_belongs_to_other_owner(
     owner_id: str, acc_id: int, trd_env: str | None = None
 ) -> bool:
-    """Whether ``acc_id`` is recorded by another owner and not by this one."""
+    """Whether ``acc_id`` is recorded by another owner and not by this one.
+
+    The other-owner check ignores ``trd_env`` so a mismatched environment is
+    still forbidden rather than looking like an unknown (404) account.
+    """
     async with get_db_connection() as conn, conn.cursor() as cur:
         await cur.execute(
             """
             SELECT EXISTS(
                 SELECT 1 FROM broker_account
-                WHERE acc_id = %s
-                  AND (%s::text IS NULL OR trd_env = %s)
-                  AND owner_id <> %s
+                WHERE acc_id = %s AND owner_id <> %s
             ) AND NOT EXISTS(
                 SELECT 1 FROM broker_account
                 WHERE acc_id = %s
@@ -175,8 +177,6 @@ async def account_belongs_to_other_owner(
             """,
             (
                 acc_id,
-                trd_env,
-                trd_env,
                 owner_id,
                 acc_id,
                 trd_env,
@@ -188,7 +188,9 @@ async def account_belongs_to_other_owner(
         return bool(row and row[0])
 
 
-async def list_snapshot_positions(snapshot_id: int) -> list[dict[str, Any]]:
+async def list_snapshot_positions(
+    owner_id: str, snapshot_id: int
+) -> list[dict[str, Any]]:
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
@@ -196,10 +198,10 @@ async def list_snapshot_positions(snapshot_id: int) -> list[dict[str, Any]]:
                    qty, can_sell_qty, cost_price, market_val, nominal_price,
                    currency, as_of, raw
             FROM broker_position
-            WHERE snapshot_id = %s
+            WHERE owner_id = %s AND snapshot_id = %s
             ORDER BY code
             """,
-            (snapshot_id,),
+            (owner_id, snapshot_id),
         )
         return await cur.fetchall()
 
