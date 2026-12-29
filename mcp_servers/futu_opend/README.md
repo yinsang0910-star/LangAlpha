@@ -39,6 +39,7 @@ Environment variables (all optional):
 | `FUTU_OPEND_TIMEOUT` | `30` | Per-call timeout in seconds (outer thread bound) |
 | `FUTU_OPEND_LOGIN_RETRIES` | `2` | Backoff retries for `login_required` on reads (mutations never auto-retry) |
 | `FUTU_HISTORY_DIR` | `./data/futu_history` | Local history K-line cache directory (`futu_history_kline`) |
+| `FUTU_HISTORY_MAX_BYTES` | `268435456` (256 MiB) | Cache size cap; oldest series are evicted first (`0` disables eviction) |
 
 Run the server with a Python environment that has both `futu-api` and `mcp`:
 
@@ -127,20 +128,30 @@ Error codes: `sdk_missing`, `timeout`, `connection`, `login_required`,
   (OpenD's cap), and returns `list[dict]`.
 - **`cur_kline(code, num, ktype, autype)`** subscribes the symbol on the
   call's quote context (OpenD requires a subscription for `get_cur_kline`) and
-  clamps `num` to 1..1000.
+  clamps `num` to 1..1000; a failed subscribe is reported as its classified
+  error instead of the later unsubscribed read error.
 - **`option_expiration_date(code, start, end)`** — OpenD has no date parameter
   here; `start`/`end` filter `strike_time` inclusively. **`option_chain`**
   takes expiry dates as `start`/`end` (expired chains cannot be queried; the
   window is at most 30 days, enforced by OpenD). **`option_quote(legs)`** takes
   `{"code", "action", "quantity"}` per leg.
 - **Local cache** (`history_store.py`): one JSONL file per
-  `(code, ktype, autype)` in `FUTU_HISTORY_DIR`, deduplicated on
+  `(code, ktype, autype)` in `FUTU_HISTORY_DIR`, keyed with normalized parts
+  (`code`/`ktype` upper, `autype` lower; only `[A-Za-z0-9._-]` allowed and no
+  `..`, so a name can never escape the cache directory), deduplicated on
   `(code, ktype, time_key)` and sorted by `time_key`; a `*.coverage.json`
-  records fetched date ranges so `load_bars` requests only the gaps. A cached
-  symbol is never requested again. Files are rewritten atomically
-  (`.tmp` + rename). `futu_history_kline` uses this cache; a symbol already
-  `used` in OpenD's weekly quota costs nothing to re-request, and a cached
-  range costs no request at all.
+  records fetched date ranges so `load_bars` requests only the gaps.
+  - Only completed past ranges that returned data become coverage: today,
+    future dates and empty answers are never marked covered and are requested
+    again next time.
+  - A damaged JSONL/coverage file is treated as absent and rebuilt from OpenD
+    instead of raising.
+  - Writes use a unique temp name (`mkstemp`) then atomic replace.
+  - Files are evicted oldest-first once total bytes exceed
+    `FUTU_HISTORY_MAX_BYTES` (default 256 MiB; `0` disables).
+  - `futu_history_kline` uses this cache; a symbol already `used` in OpenD's
+    weekly quota costs nothing to re-request, and a cached range costs no
+    request at all.
 
 ## Not in this version
 

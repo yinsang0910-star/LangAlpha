@@ -259,7 +259,8 @@ def futu_history_kline(
     """Historical K-line bars in [start, end], cached on disk.
 
     Bars already in the local cache are read from disk; only missing date
-    ranges are requested from OpenD, so re-runs spend no quota.
+    ranges are requested from OpenD, so re-runs spend no quota. Today's,
+    future and empty ranges are never cached as complete.
     """
     return _run(
         lambda: history_store.load_bars(

@@ -634,6 +634,20 @@ def test_cur_kline_subscribes_first_and_clamps_num():
     assert quote_calls[1][2]["num"] == 1000
 
 
+def test_cur_kline_reports_a_failed_subscription():
+    fake, calls, _ = make_fake_futu(
+        {
+            "subscribe": (-1, "没有权限订阅该行情"),
+            "get_cur_kline": (0, FakeDF([{"code": "HK.00700"}])),
+        }
+    )
+    api, _ = client(fake)
+    with pytest.raises(FutuAdapterError) as err:
+        api.cur_kline("HK.00700", 5)
+    assert err.value.code == "no_rights"
+    assert [c[0] for c in calls if c[1] == "quote"] == ["init", "subscribe"]
+
+
 def test_option_expiration_date_filters_by_strike_time():
     rows = [
         {"strike_time": "2027-01-04", "option_expiry_date_distance": 5},
@@ -735,7 +749,7 @@ def test_mcp_history_kline_tool_uses_the_cache(monkeypatch, tmp_path):
                     "code": "HK.00700",
                     "time_key": "2026-12-01 00:00:00",
                     "ktype": "K_DAY",
-                    "autype": "QFQ",
+                    "autype": "qfq",
                 }
             ],
         }

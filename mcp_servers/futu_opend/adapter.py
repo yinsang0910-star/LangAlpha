@@ -711,12 +711,21 @@ class FutuOpenD:
         ktype: str = "K_DAY",
         autype: str = "QFQ",
     ) -> list[dict[str, Any]]:
-        """Most recent ``num`` bars (max 1000); subscribes for this call only."""
+        """Most recent ``num`` bars (max 1000); subscribes for this call only.
+
+        A failed subscription is reported as its classified error, not hidden
+        behind the later unsubscribed read error.
+        """
         code = self._require(code, "code")
         count = max(1, min(self._int(num, "num"), 1000))
 
         def fetch(ctx: Any) -> Any:
-            ctx.subscribe([code], [str(ktype)])
+            sub = ctx.subscribe([code], [str(ktype)])
+            if isinstance(sub, tuple) and len(sub) >= 2 and sub[0] != 0:
+                raise classify_error(
+                    str(sub[1]),
+                    ret_code=int(sub[0]) if isinstance(sub[0], int) else None,
+                )
             return ctx.get_cur_kline(
                 code=code,
                 num=count,
