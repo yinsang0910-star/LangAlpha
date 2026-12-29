@@ -234,9 +234,9 @@ def _cond(spec: dict) -> Condition:
 
 def test_when_all_any_not_and_leaf_operator_boundaries():
     facts = {"x": 10, "position": {"pnl_pct": -0.06}, "flag": True, "tag": "DEMO"}
-    leaf = lambda indicator, op, value: _cond(
-        {"indicator": indicator, "op": op, "value": value}
-    )
+    def leaf(indicator, op, value):
+        return _cond({"indicator": indicator, "op": op, "value": value})
+
     assert evaluate_condition(leaf("x", "<=", 10), facts) is True
     assert evaluate_condition(leaf("x", "<", 10), facts) is False
     assert evaluate_condition(leaf("x", ">=", 10), facts) is True

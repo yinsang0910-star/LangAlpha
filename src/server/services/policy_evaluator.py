@@ -50,6 +50,7 @@ from pydantic import ValidationError
 from src.server.models.policy import (
     Condition,
     Effect,
+    Verdict,
     MatchedPolicy,
     PolicyEvaluation,
     PolicySpec,
@@ -219,7 +220,7 @@ def _parse_policy(asset: dict[str, Any]) -> PolicySpec:
         return PolicySpec.model_validate(structured)
     except ValidationError as exc:
         raise PolicyEvaluationError(
-            f"invalid policy asset {asset.get('asset_id')}: {exc}"
+            f"invalid policy asset {asset.get('asset_id')}: {type(exc).__name__}"
         ) from exc
 
 
@@ -285,14 +286,14 @@ async def evaluate(
 
     matched.sort(key=lambda m: (-m.priority, -_EFFECT_RANK[m.effect], m.asset_id))
     deciding = [m for m in matched if m.effect != "notify"]
-    verdict: Effect = "allow"
+    verdict: Verdict = "allow"
     if deciding:
         top_priority = deciding[0].priority
         same_priority = [m for m in deciding if m.priority == top_priority]
         verdict = max(same_priority, key=lambda m: _EFFECT_RANK[m.effect]).effect
     reasons = [f"{m.effect}: {m.reason}" if m.reason else m.effect for m in matched]
     return PolicyEvaluation(
-        verdict=verdict,  # type: ignore[arg-type]
+        verdict=verdict,
         matched=matched,
         reasons=reasons,
         input_digest=digest,
