@@ -17,7 +17,6 @@ from pydantic import Field
 
 from src.server.services import private_assets as assets
 
-_MAX_BODY = 1200
 _MAX_EVIDENCE_CHARS = 240
 _KINDS = (
     "principle, framework, parameter, strategy_version, hypothesis, review, "
@@ -185,8 +184,7 @@ async def get_private_asset(
         lines.append(
             f"structured: {json.dumps(structured, ensure_ascii=False, sort_keys=True)}"
         )
-    body = version.get("body") or ""
-    lines.append(f"body:\n{body[:_MAX_BODY]}{'…' if len(body) > _MAX_BODY else ''}")
+    lines.append(f"body:\n{version.get('body') or ''}")
     return "\n".join(lines)
 
 

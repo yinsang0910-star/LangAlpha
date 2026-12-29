@@ -165,3 +165,27 @@ async def test_propose_creates_a_candidate_that_is_not_effective(fake):
         {"kind": "not-a-kind", "title": "x"}, config=_config()
     )
     assert "kind must be one of" in bad_kind
+
+    empty_kinds = await search_private_assets.ainvoke(
+        {"query": "position", "kinds": []}, config=_config()
+    )
+    assert "kinds must not be empty" in empty_kinds
+
+
+@pytest.mark.asyncio
+async def test_get_returns_the_full_body_past_the_old_1200_cap(fake):
+    body = "prefix " + "x" * 1500 + " tail-marker"
+    created = await service.create_proposal(
+        USER, created_by="owner", kind="note", title="Long note", body=body
+    )
+    await service.approve(
+        USER,
+        created["asset_id"],
+        approved_by=USER,
+        effective_from=datetime.now(UTC) - timedelta(days=1),
+    )
+    full = await get_private_asset.ainvoke(
+        {"asset_id": created["asset_id"]}, config=_config()
+    )
+    assert "tail-marker" in full
+    assert body in full
