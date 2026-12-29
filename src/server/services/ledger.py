@@ -1,4 +1,4 @@
-"""Account ledger: sync one OpenD snapshot per account, then reconcile it.
+"""Account ledger: sync one OpenD snapshot per owner/account, then reconcile.
 
 The sync reads accounts from the local Futu OpenD adapter (including REAL and
 SIMULATE; it filters none), fetches funds, positions, today's orders and a
@@ -6,34 +6,67 @@ recent order-history window per account, upserts the ledger tables and writes
 one snapshot bundle. A failed scope is recorded in the run's ``errors`` and
 does not abort the other accounts or scopes.
 
-Reconciliation only records findings; it never changes or blocks an order:
-same-snapshot arithmetic (positions value vs snapshot market value; cash plus
-market value vs total assets) within configurable tolerances, changes since
-the previous snapshot (large cash swing, position quantity changes), and
-clearly contradictory filled orders versus the observed position change.
+Reconciliation only records findings; it never changes or blocks an order.
+Whether a check alerts at all, and with which thresholds, comes from the owner's
+active private assets (scope ``{"ledger": "recon"}``, structured fields below),
+read through ``private_assets.active_policies``. No threshold is hardcoded here:
+when a policy value is absent that check does not run.
 
-Tolerances are constants (overridable by environment variables) and the values
-applied are recorded inside each finding's ``detail.tolerance``.
+- ``snapshot_abs_tolerance`` + ``snapshot_rel_tolerance``: positions market value
+  vs snapshot market value, and cash + market value vs total assets
+- ``cash_swing_abs``: absolute cash change since the previous snapshot
+- ``order_qty_epsilon``: filled-order delta vs observed position change
+
+The values applied are recorded in each finding's ``detail.tolerance``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
-import os
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-# Configurable reconciliation thresholds (see ``recon_tolerances``).
-RECON_ABS_TOLERANCE = Decimal("1.0")
-RECON_REL_TOLERANCE = Decimal("0.005")
-CASH_SWING_ABS = Decimal("10000")
-ORDER_QTY_EPSILON = Decimal("0.000001")
+# Which private-asset scope and structured fields configure ledger reconciliation.
+RECON_POLICY_SCOPE = {"ledger": "recon"}
+RECON_POLICY_KEYS = (
+    "snapshot_abs_tolerance",
+    "snapshot_rel_tolerance",
+    "cash_swing_abs",
+    "order_qty_epsilon",
+)
+# Operational fetch window for history_order_list_query; not a judgment threshold.
 DEFAULT_HISTORY_DAYS = 30
 
-_TRADE_MARKETS = ("HK", "US", "CN", "SG", "JP", "AU", "CA", "MY")
-_FUND_SUFFIX = "FUND"
+logger = logging.getLogger(__name__)
+
+
+class LedgerError(Exception):
+    """A refused ledger operation; ``code`` picks the HTTP status."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class LedgerForbidden(LedgerError):
+    def __init__(self, message: str = "Account belongs to another owner"):
+        super().__init__("forbidden", message)
+
+
+class SyncInProgress(LedgerError):
+    def __init__(self, owner_id: str):
+        super().__init__(
+            "sync_in_progress", f"A ledger sync is already running for {owner_id}"
+        )
+
+
+class LedgerNotFound(LedgerError):
+    def __init__(self, message: str):
+        super().__init__("not_found", message)
 
 
 def _db():
@@ -42,23 +75,34 @@ def _db():
     return db
 
 
-def _env_decimal(name: str, default: Decimal) -> Decimal:
-    raw = os.environ.get(name)
-    if not raw:
-        return default
-    try:
-        return Decimal(raw)
-    except InvalidOperation:
-        return default
+async def load_recon_policy(
+    owner_id: str, *, as_of: datetime | None = None
+) -> dict[str, Decimal]:
+    """Thresholds from the owner's active private assets for ledger recon.
 
+    Absent fields mean that check is not configured and does not run. Newer
+    effective assets override older ones (``active_policies`` lists newest
+    first). Malformed values are ignored rather than defaulted.
+    """
+    from src.server.services import private_assets
 
-def recon_tolerances() -> dict[str, Decimal]:
-    """Tolerances used by the checks, overridable by environment."""
-    return {
-        "abs": _env_decimal("LEDGER_RECON_ABS_TOLERANCE", RECON_ABS_TOLERANCE),
-        "rel": _env_decimal("LEDGER_RECON_REL_TOLERANCE", RECON_REL_TOLERANCE),
-        "cash_swing_abs": _env_decimal("LEDGER_RECON_CASH_SWING_ABS", CASH_SWING_ABS),
-    }
+    assets = await private_assets.active_policies(
+        owner_id, as_of=as_of, scope=RECON_POLICY_SCOPE
+    )
+    policy: dict[str, Decimal] = {}
+    for asset in reversed(assets):
+        structured = asset.get("structured")
+        if not isinstance(structured, dict):
+            structured = (asset.get("version") or {}).get("structured") or {}
+        for key in RECON_POLICY_KEYS:
+            value = structured.get(key)
+            if value is None:
+                continue
+            try:
+                policy[key] = Decimal(str(value))
+            except InvalidOperation:
+                continue
+    return policy
 
 
 # --- normalization ---------------------------------------------------------
@@ -94,6 +138,13 @@ def _text(value: Any) -> str | None:
 
 
 def _dt(value: Any) -> datetime | None:
+    """Parse an OpenD timestamp for storage.
+
+    OpenD returns exchange-local naive timestamps. They are stored UTC-marked
+    for ordering only and are never compared against sync time in
+    reconciliation (order deltas come from previously stored filled quantities),
+    so the market's timezone cannot turn into a false finding.
+    """
     if value is None or value == "N/A" or value == "":
         return None
     if isinstance(value, datetime):
@@ -103,10 +154,6 @@ def _dt(value: Any) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-
-
-def _iso(value: datetime | None) -> str | None:
-    return value.isoformat() if value is not None else None
 
 
 def normalize_account(row: dict[str, Any]) -> dict[str, Any]:
@@ -185,21 +232,25 @@ def reconcile_account(
     previous: dict[str, Any] | None,
     previous_positions: list[dict[str, Any]],
     *,
+    previous_filled: dict[str, Decimal] | None = None,
     tolerances: dict[str, Decimal] | None = None,
 ) -> list[dict[str, Any]]:
-    """Findings for one account snapshot. Pure; never raises on missing fields."""
-    tol = tolerances or recon_tolerances()
-    abs_tol = Decimal(str(tol["abs"]))
-    rel_tol = Decimal(str(tol["rel"]))
-    cash_swing = Decimal(str(tol["cash_swing_abs"]))
-    tol_detail = {"abs": float(abs_tol), "rel": float(rel_tol)}
+    """Findings for one account snapshot. Pure; never raises on missing fields.
+
+    A threshold that is absent from ``tolerances`` turns its check off.
+    """
+    tol = tolerances or {}
+    abs_tol = _dec(tol.get("snapshot_abs_tolerance"))
+    rel_tol = _dec(tol.get("snapshot_rel_tolerance"))
+    cash_swing = _dec(tol.get("cash_swing_abs"))
+    qty_epsilon = _dec(tol.get("order_qty_epsilon"))
     findings: list[dict[str, Any]] = []
 
     cash = _dec(funds.get("cash"))
     reported_mv = _dec(funds.get("market_val"))
     total_assets = _dec(funds.get("total_assets"))
 
-    # 1. Same-snapshot consistency.
+    # 1. Same-snapshot consistency (only where the owner configured tolerances).
     positions_mv = sum(
         (_dec(p.get("market_val")) or Decimal("0") for p in positions),
         Decimal("0"),
@@ -225,7 +276,7 @@ def reconcile_account(
                 },
             )
         )
-    elif reported_mv is not None:
+    elif abs_tol is not None and rel_tol is not None and reported_mv is not None:
         diff = positions_mv - reported_mv
         limit = abs_tol + rel_tol * abs(reported_mv)
         if abs(diff) > limit:
@@ -237,11 +288,21 @@ def reconcile_account(
                         "positions_market_val": float(positions_mv),
                         "snapshot_market_val": float(reported_mv),
                         "diff": float(diff),
-                        "tolerance": {**tol_detail, "limit": float(limit)},
+                        "tolerance": {
+                            "abs": float(abs_tol),
+                            "rel": float(rel_tol),
+                            "limit": float(limit),
+                        },
                     },
                 )
             )
-    if cash is not None and reported_mv is not None and total_assets is not None:
+    if (
+        abs_tol is not None
+        and rel_tol is not None
+        and cash is not None
+        and reported_mv is not None
+        and total_assets is not None
+    ):
         expected_total = cash + reported_mv
         diff = expected_total - total_assets
         limit = abs_tol + rel_tol * abs(total_assets)
@@ -256,7 +317,11 @@ def reconcile_account(
                         "expected_total_assets": float(expected_total),
                         "snapshot_total_assets": float(total_assets),
                         "diff": float(diff),
-                        "tolerance": {**tol_detail, "limit": float(limit)},
+                        "tolerance": {
+                            "abs": float(abs_tol),
+                            "rel": float(rel_tol),
+                            "limit": float(limit),
+                        },
                     },
                 )
             )
@@ -269,7 +334,7 @@ def reconcile_account(
     }
     if previous is not None:
         prev_cash = _dec(previous.get("cash"))
-        if prev_cash is not None and cash is not None:
+        if cash_swing is not None and prev_cash is not None and cash is not None:
             delta = cash - prev_cash
             if abs(delta) > cash_swing:
                 findings.append(
@@ -318,56 +383,62 @@ def reconcile_account(
                 )
             )
 
-        # 3. Filled orders since the previous snapshot vs observed position change.
-        prev_at = _dt(previous.get("observed_at"))
-        expected: dict[str, Decimal] = {}
-        evidence: dict[str, list[dict[str, Any]]] = {}
-        for order in orders:
-            filled = _dec(order.get("filled_qty")) or Decimal("0")
-            if filled <= 0:
-                continue
-            side = (order.get("side") or "").upper()
-            if side in ("BUY", "BUY_BACK"):
-                sign = Decimal("1")
-            elif side in ("SELL", "SELL_SHORT"):
-                sign = Decimal("-1")
-            else:
-                continue
-            code = order.get("code")
-            when = order.get("updated_at") or order.get("created_at")
-            if not code:
-                continue
-            if prev_at is not None and when is not None and when < prev_at:
-                continue
-            expected[code] = expected.get(code, Decimal("0")) + sign * filled
-            evidence.setdefault(code, []).append(
-                {
-                    "order_id": order.get("order_id"),
-                    "side": side,
-                    "filled_qty": float(filled),
-                    "updated_at": _iso(when),
-                }
-            )
-        for code, exp in expected.items():
-            if exp == 0:
-                continue
-            observed = cur_by_code.get(code, Decimal("0")) - prev_by_code.get(
-                code, Decimal("0")
-            )
-            if abs(exp - observed) > ORDER_QTY_EPSILON:
-                findings.append(
-                    _finding(
-                        "order_position_mismatch",
-                        "warning",
-                        {
-                            "code": code,
-                            "expected_delta": float(exp),
-                            "observed_delta": float(observed),
-                            "orders": evidence.get(code, []),
-                            "tolerance": {"qty_epsilon": float(ORDER_QTY_EPSILON)},
-                        },
-                    )
+        # 3. Incremental filled orders since the previous sync vs observed
+        # position change. Order timestamps are exchange-local and are not used:
+        # the delta is the growth of stored filled_qty per order.
+        if qty_epsilon is not None:
+            stored_fills = previous_filled or {}
+            expected: dict[str, Decimal] = {}
+            evidence: dict[str, list[dict[str, Any]]] = {}
+            for order in orders:
+                filled = _dec(order.get("filled_qty")) or Decimal("0")
+                if filled <= 0:
+                    continue
+                side = (order.get("side") or "").upper()
+                if side in ("BUY", "BUY_BACK"):
+                    sign = Decimal("1")
+                elif side in ("SELL", "SELL_SHORT"):
+                    sign = Decimal("-1")
+                else:
+                    continue
+                code = order.get("code")
+                if not code:
+                    continue
+                order_id = str(order.get("order_id") or "")
+                prev_filled = _dec(stored_fills.get(order_id)) or Decimal("0")
+                delta_filled = filled - prev_filled
+                if delta_filled <= 0:
+                    continue
+                expected[code] = expected.get(code, Decimal("0")) + sign * delta_filled
+                evidence.setdefault(code, []).append(
+                    {
+                        "order_id": order_id,
+                        "side": side,
+                        "filled_qty": float(filled),
+                        "previous_filled_qty": float(prev_filled),
+                        "filled_qty_delta": float(delta_filled),
+                    }
                 )
+            for code, exp in expected.items():
+                if exp == 0:
+                    continue
+                observed = cur_by_code.get(code, Decimal("0")) - prev_by_code.get(
+                    code, Decimal("0")
+                )
+                if abs(exp - observed) > qty_epsilon:
+                    findings.append(
+                        _finding(
+                            "order_position_mismatch",
+                            "warning",
+                            {
+                                "code": code,
+                                "expected_delta": float(exp),
+                                "observed_delta": float(observed),
+                                "orders": evidence.get(code, []),
+                                "tolerance": {"qty_epsilon": float(qty_epsilon)},
+                            },
+                        )
+                    )
     return findings
 
 
@@ -375,9 +446,10 @@ def reconcile_account(
 
 
 def _markets_for(account: dict[str, Any]) -> list[str]:
-    markets = [str(m).upper() for m in account.get("markets") or []]
-    trade = [m for m in markets if m in _TRADE_MARKETS and not m.endswith(_FUND_SUFFIX)]
-    return trade or markets[:1] or ["US"]
+    """Markets OpenD reports as authorized for the account; no local whitelist."""
+    markets = [str(m) for m in account.get("markets") or [] if str(m).strip()]
+    # OpenD's all-market selector when an account reports none.
+    return markets or ["N/A"]
 
 
 def _error(acc: dict[str, Any] | None, scope: str, exc: Exception) -> dict[str, Any]:
@@ -393,6 +465,7 @@ def _error(acc: dict[str, Any] | None, scope: str, exc: Exception) -> dict[str, 
 async def _sync_account(
     adapter: Any,
     db: Any,
+    owner_id: str,
     run_id: int,
     acc: dict[str, Any],
     seen_at: datetime,
@@ -485,11 +558,16 @@ async def _sync_account(
         normalize_order(acc_id, trd_env, row, seen_at) for row in merged_orders.values()
     ]
 
-    previous = await db.latest_snapshot(acc_id, trd_env)
+    previous = await db.latest_snapshot(owner_id, acc_id, trd_env)
     previous_positions = (
         await db.list_snapshot_positions(previous["snapshot_id"])
         if previous is not None
         else []
+    )
+    previous_filled = (
+        await db.previous_order_fills(owner_id, acc_id, trd_env)
+        if previous is not None
+        else {}
     )
     findings = reconcile_account(
         acc_id,
@@ -499,9 +577,11 @@ async def _sync_account(
         orders,
         previous,
         previous_positions,
+        previous_filled=previous_filled,
         tolerances=tolerances,
     )
     recorded = await db.record_account_sync(
+        owner_id=owner_id,
         run_id=run_id,
         acc_id=acc_id,
         trd_env=trd_env,
@@ -528,13 +608,21 @@ async def _sync_account(
 
 
 async def sync_ledger(
+    owner_id: str,
     adapter: Any | None = None,
     *,
     now: datetime | None = None,
     db_module: Any | None = None,
     history_days: int = DEFAULT_HISTORY_DAYS,
+    policy: dict[str, Decimal] | None = None,
 ) -> dict[str, Any]:
-    """Run one sync pass over every account OpenD exposes and return its result."""
+    """Run one sync pass for ``owner_id`` and return its result.
+
+    One pass per owner at a time (session advisory lock). A concurrent caller
+    gets ``SyncInProgress``. A run whose process died while ``running`` is
+    marked failed before the next pass starts. An unexpected exception marks
+    the run failed with the error before propagating.
+    """
     if adapter is None:
         from mcp_servers.futu_opend.adapter import FutuOpenD, OpenDConfig
 
@@ -542,94 +630,139 @@ async def sync_ledger(
     db = db_module or _db()
     started_at = now or datetime.now(UTC)
     observed_at = started_at
-    run_id = await db.start_sync_run(started_at)
-    errors: list[dict[str, Any]] = []
-    accounts_summary: list[dict[str, Any]] = []
-    counts = {
-        "accounts": 0,
-        "snapshots": 0,
-        "positions": 0,
-        "orders": 0,
-        "findings": 0,
-    }
-    tolerances = recon_tolerances()
-    try:
-        raw_accounts = await asyncio.to_thread(adapter.list_accounts)
-    except Exception as exc:  # noqa: BLE001 - recorded on the run
-        errors.append(_error(None, "accounts", exc))
-        await db.finish_sync_run(
-            run_id,
-            finished_at=datetime.now(UTC),
-            status="failed",
-            accounts=[],
-            counts=counts,
-            errors=errors,
-        )
-        return {
-            "run_id": run_id,
-            "status": "failed",
-            "counts": counts,
-            "errors": errors,
-            "accounts": [],
-        }
-
-    accounts = [normalize_account(row) for row in raw_accounts or []]
-    counts["accounts"] = len(accounts)
-    await db.upsert_accounts(accounts, seen_at=observed_at)
-    for acc in accounts:
-        summary = await _sync_account(
-            adapter,
-            db,
-            run_id,
-            acc,
-            observed_at,
-            history_days,
-            errors,
-            tolerances,
-            counts,
-        )
-        accounts_summary.append(summary)
-    if not errors:
-        status = "succeeded"
-    elif counts["snapshots"]:
-        status = "partial"
-    else:
-        status = "failed"
-    await db.finish_sync_run(
-        run_id,
-        finished_at=datetime.now(UTC),
-        status=status,
-        accounts=accounts_summary,
-        counts=counts,
-        errors=errors,
+    tolerances = (
+        policy
+        if policy is not None
+        else await load_recon_policy(owner_id, as_of=started_at)
     )
-    return {
-        "run_id": run_id,
-        "status": status,
-        "counts": counts,
-        "errors": errors,
-        "accounts": accounts_summary,
-    }
+    async with db.sync_lock(owner_id) as acquired:
+        if not acquired:
+            raise SyncInProgress(owner_id)
+        await db.recover_orphaned_runs(owner_id, at=started_at)
+        run_id = await db.start_sync_run(owner_id, started_at)
+        errors: list[dict[str, Any]] = []
+        accounts_summary: list[dict[str, Any]] = []
+        counts = {
+            "accounts": 0,
+            "snapshots": 0,
+            "positions": 0,
+            "orders": 0,
+            "findings": 0,
+        }
+        try:
+            try:
+                raw_accounts = await asyncio.to_thread(adapter.list_accounts)
+            except Exception as exc:  # noqa: BLE001 - recorded on the run
+                errors.append(_error(None, "accounts", exc))
+                await db.finish_sync_run(
+                    owner_id,
+                    run_id,
+                    finished_at=datetime.now(UTC),
+                    status="failed",
+                    accounts=[],
+                    counts=counts,
+                    errors=errors,
+                )
+                return {
+                    "run_id": run_id,
+                    "status": "failed",
+                    "counts": counts,
+                    "errors": errors,
+                    "accounts": [],
+                }
+            accounts = [normalize_account(row) for row in raw_accounts or []]
+            counts["accounts"] = len(accounts)
+            await db.upsert_accounts(owner_id, accounts, seen_at=observed_at)
+            for acc in accounts:
+                summary = await _sync_account(
+                    adapter,
+                    db,
+                    owner_id,
+                    run_id,
+                    acc,
+                    observed_at,
+                    history_days,
+                    errors,
+                    tolerances,
+                    counts,
+                )
+                accounts_summary.append(summary)
+            if not errors:
+                status = "succeeded"
+            elif counts["snapshots"]:
+                status = "partial"
+            else:
+                status = "failed"
+            await db.finish_sync_run(
+                owner_id,
+                run_id,
+                finished_at=datetime.now(UTC),
+                status=status,
+                accounts=accounts_summary,
+                counts=counts,
+                errors=errors,
+            )
+            return {
+                "run_id": run_id,
+                "status": status,
+                "counts": counts,
+                "errors": errors,
+                "accounts": accounts_summary,
+            }
+        except Exception as exc:  # noqa: BLE001 - recorded on the run then raised
+            errors.append(_error(None, "sync", exc))
+            try:
+                await db.finish_sync_run(
+                    owner_id,
+                    run_id,
+                    finished_at=datetime.now(UTC),
+                    status="failed",
+                    accounts=accounts_summary,
+                    counts=counts,
+                    errors=errors,
+                )
+            except Exception:  # noqa: BLE001 - keep the original exception
+                logger.exception("Could not mark ledger sync run %s failed", run_id)
+            raise
 
 
 # --- reads (API and scripts go through these) ------------------------------
 
 
-async def list_accounts(db_module: Any | None = None) -> list[dict[str, Any]]:
-    return await (db_module or _db()).list_accounts()
+async def _guard_account(
+    db: Any, owner_id: str, acc_id: int, trd_env: str | None
+) -> None:
+    if await db.account_belongs_to_other_owner(owner_id, acc_id, trd_env):
+        raise LedgerForbidden()
+
+
+async def list_accounts(
+    owner_id: str, db_module: Any | None = None
+) -> list[dict[str, Any]]:
+    return await (db_module or _db()).list_accounts(owner_id)
 
 
 async def latest_snapshot(
-    acc_id: int, trd_env: str | None = None, db_module: Any | None = None
+    owner_id: str,
+    acc_id: int,
+    trd_env: str | None = None,
+    db_module: Any | None = None,
 ) -> dict[str, Any] | None:
-    return await (db_module or _db()).latest_snapshot(acc_id, trd_env)
+    db = db_module or _db()
+    row = await db.latest_snapshot(owner_id, acc_id, trd_env)
+    if row is None:
+        await _guard_account(db, owner_id, acc_id, trd_env)
+    return row
 
 
 async def latest_positions(
-    acc_id: int, trd_env: str | None = None, db_module: Any | None = None
+    owner_id: str,
+    acc_id: int,
+    trd_env: str | None = None,
+    db_module: Any | None = None,
 ) -> tuple[int | None, list[dict[str, Any]]]:
     db = db_module or _db()
-    snapshot = await db.latest_snapshot(acc_id, trd_env)
+    snapshot = await latest_snapshot(owner_id, acc_id, trd_env, db_module=db)
     if snapshot is None:
         return None, []
     return snapshot["snapshot_id"], await db.list_snapshot_positions(
@@ -638,21 +771,25 @@ async def latest_positions(
 
 
 async def list_orders(
+    owner_id: str,
     acc_id: int,
     trd_env: str | None = None,
     limit: int = 200,
     db_module: Any | None = None,
 ) -> list[dict[str, Any]]:
-    return await (db_module or _db()).list_orders(acc_id, trd_env, limit)
+    db = db_module or _db()
+    await _guard_account(db, owner_id, acc_id, trd_env)
+    return await db.list_orders(owner_id, acc_id, trd_env, limit)
 
 
 async def list_sync_runs(
-    limit: int = 20, db_module: Any | None = None
+    owner_id: str, limit: int = 20, db_module: Any | None = None
 ) -> list[dict[str, Any]]:
-    return await (db_module or _db()).list_sync_runs(limit)
+    return await (db_module or _db()).list_sync_runs(owner_id, limit)
 
 
 async def list_findings(
+    owner_id: str,
     *,
     run_id: int | None = None,
     acc_id: int | None = None,
@@ -663,6 +800,7 @@ async def list_findings(
     db_module: Any | None = None,
 ) -> list[dict[str, Any]]:
     return await (db_module or _db()).list_findings(
+        owner_id,
         run_id=run_id,
         acc_id=acc_id,
         trd_env=trd_env,
