@@ -306,7 +306,12 @@ def _features() -> tuple[PlacedFeature, ...]:
 def _bundles() -> tuple[str, ...]:
     """The market-data servers and the research skills. Finance's skills in
     the deliverables and service bundles are named by ``_skills``."""
-    return ("langalpha-market-data", "yfinance", "langalpha-research")
+    return (
+        "langalpha-market-data",
+        "yfinance",
+        "langalpha-research",
+        "futu-opend",
+    )
 
 
 def _sandbox_env() -> dict[str, str | None]:

@@ -255,6 +255,57 @@ services:
       - ./libs/chartkit:/app/libs/chartkit
       - ./libs/edgar-engine:/app/libs/edgar-engine
 
+  # Futu OpenD adapter: the local futu_opend MCP tools over loopback HTTP. The
+  # backend's egress relay dials it at 127.0.0.1:7783, the address the bundle
+  # names. It shares the backend's network so that address reaches it here as
+  # on a host-networked server. OpenD stays wherever the user runs it
+  # (FUTU_OPEND_HOST, normally the host machine; on Docker Desktop that is
+  # host.docker.internal). Opt-in via its profile so `make up` does not fetch
+  # futu-api from PyPI on every stack start:
+  #   docker compose --profile futu-opend up -d futu-opend-adapter
+  # Without OpenD the server still lists its read tools and answers
+  # sdk_missing/connection errors.
+  futu-opend-adapter:
+    profiles: ["futu-opend"]
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.dev
+      args:
+        INSTALL_OBSERVABILITY: ${INSTALL_OBSERVABILITY:-${OTEL_EXPORTER_OTLP_ENDPOINT:+true}}
+        INSTALL_CLAUDE_CODE: ${INSTALL_CLAUDE_CODE:-false}
+    init: true
+    restart: unless-stopped
+    network_mode: "service:backend"
+    depends_on:
+      backend:
+        condition: service_started
+        restart: true
+    environment:
+      FUTU_OPEND_ADAPTER_LISTEN: 127.0.0.1:7783
+      # Order tools stay unregistered unless this is set to 1 (see the bundle
+      # README: they need the governed direct path first).
+      FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS: ${FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS:-0}
+      FUTU_OPEND_HOST: ${FUTU_OPEND_HOST:-host.docker.internal}
+      FUTU_OPEND_PORT: ${FUTU_OPEND_PORT:-11111}
+      APP_ENV: ${APP_ENV:-}
+    entrypoint:
+      - "uv"
+      - "run"
+      - "--with"
+      - "futu-api==10.11.7108"
+      - "--with"
+      - "protobuf==6.33.6"
+      - "python"
+      - "-m"
+      - "src.server.futu_opend_adapter"
+    volumes:
+      - ./src:/app/src
+      - ./plugins:/app/plugins
+      - ./mcp_servers:/app/mcp_servers
+      - ./libs/market-protocol:/app/libs/market-protocol
+      - ./libs/chartkit:/app/libs/chartkit
+      - ./libs/edgar-engine:/app/libs/edgar-engine
+
   frontend:
     image: node:22-alpine
     working_dir: /app
