@@ -49,7 +49,6 @@ from pydantic import ValidationError
 
 from src.server.models.policy import (
     Condition,
-    Effect,
     Verdict,
     MatchedPolicy,
     PolicyEvaluation,
