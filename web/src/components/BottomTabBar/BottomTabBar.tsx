@@ -1,5 +1,6 @@
 import { useLocation, useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
+import { Sparkles } from 'lucide-react';
 import { SETTINGS_ITEM, type NavItem } from '../nav/navItems';
 import { useNavActive } from '../nav/useNavActive';
 import { useNavItems } from '../nav/useNavItems';
@@ -13,6 +14,7 @@ export default function BottomTabBar() {
   // Settings rides at the end of whichever primary items this user can see.
   const navItems = useNavItems();
   const menuItems = [...navItems, SETTINGS_ITEM];
+  const inAodink = location.pathname.startsWith('/aodink');
   const handleItemClick = (item: NavItem) => {
     if (location.pathname === item.key) return;
     navigate(item.key, { state: item.state });
@@ -37,6 +39,14 @@ export default function BottomTabBar() {
             </button>
           );
         })}
+        <button
+          className={`bottom-tab-item ${inAodink ? 'active' : ''}`}
+          onClick={() => navigate('/aodink/today')}
+          aria-label={t('sidebar.aodink')}
+          aria-current={inAodink ? 'page' : undefined}
+        >
+          <Sparkles className="bottom-tab-item-icon" />
+        </button>
       </div>
     </div>
   );

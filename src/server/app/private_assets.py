@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -95,13 +95,18 @@ async def list_assets(
         str | None, Query(description="JSON object the asset scope must contain")
     ] = None,
     as_of: Annotated[datetime | None, Query()] = None,
+    status: Annotated[
+        Literal["active", "candidate", "all"],
+        Query(description="active (in force now), candidate (pending approval) or all"),
+    ] = "active",
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> AssetListOut:
-    """Active assets in force at ``as_of`` (now by default)."""
+    """The owner's assets for a status view; active-only by default."""
     try:
         found = await assets.list_assets(
             principal.user_id,
+            status=status,
             kinds=kind,
             scope=_scope(scope),
             as_of=as_of,
@@ -122,13 +127,18 @@ async def search_assets(
         str | None, Query(description="JSON object the asset scope must contain")
     ] = None,
     as_of: Annotated[datetime | None, Query()] = None,
+    status: Annotated[
+        Literal["active", "candidate", "all"],
+        Query(description="active (in force now), candidate (pending approval) or all"),
+    ] = "active",
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> AssetListOut:
-    """Full-text search over active assets in force at ``as_of``."""
+    """Full-text search over the owner's assets for a status view."""
     try:
         found = await assets.search(
             principal.user_id,
             q,
+            status=status,
             kinds=kind,
             scope=_scope(scope),
             as_of=as_of,

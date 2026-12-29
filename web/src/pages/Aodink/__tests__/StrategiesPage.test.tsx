@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import i18n from '@/i18n';
 import userEvent from '@testing-library/user-event';
 import { renderWithProviders } from '@/test/utils';
 import StrategiesPage from '../StrategiesPage';
@@ -58,7 +59,8 @@ const detail = {
   ],
 };
 
-beforeEach(() => {
+beforeEach(async () => {
+  await act(() => i18n.changeLanguage('zh-CN'));
   for (const fn of Object.values(api)) fn.mockReset();
   api.listTrials.mockResolvedValue([trial]);
   api.getTrial.mockResolvedValue(detail);

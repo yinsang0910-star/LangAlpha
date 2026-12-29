@@ -278,8 +278,12 @@ export interface PrivateAsset {
   version: PrivateAssetVersion;
 }
 
+/** Listing view: active only (default), pending candidates, or both. */
+export type AssetStatusFilter = 'active' | 'candidate' | 'all';
+
 export interface PrivateAssetSearch {
   kind?: string;
+  status?: AssetStatusFilter;
   q?: string;
   limit?: number;
   offset?: number;
@@ -288,6 +292,7 @@ export interface PrivateAssetSearch {
 export async function listPrivateAssets(filter: Omit<PrivateAssetSearch, 'q'> = {}): Promise<PrivateAsset[]> {
   const params: QueryParams = {};
   if (filter.kind) params.kind = filter.kind;
+  if (filter.status) params.status = filter.status;
   if (filter.limit !== undefined) params.limit = filter.limit;
   if (filter.offset !== undefined) params.offset = filter.offset;
   const { data } = await api.get<{ assets: PrivateAsset[] }>(ASSETS_BASE, { params });
@@ -297,6 +302,7 @@ export async function listPrivateAssets(filter: Omit<PrivateAssetSearch, 'q'> = 
 export async function searchPrivateAssets(query: string, filter: Omit<PrivateAssetSearch, 'q'> = {}): Promise<PrivateAsset[]> {
   const params: QueryParams = { q: query };
   if (filter.kind) params.kind = filter.kind;
+  if (filter.status) params.status = filter.status;
   if (filter.limit !== undefined) params.limit = filter.limit;
   const { data } = await api.get<{ assets: PrivateAsset[] }>(`${ASSETS_BASE}/search`, { params });
   return data.assets;

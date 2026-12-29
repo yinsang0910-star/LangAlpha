@@ -118,6 +118,20 @@ describe('private assets API client', () => {
     });
   });
 
+  it('passes the status filter to list and search', async () => {
+    client.get.mockResolvedValueOnce({ data: { assets: [] } });
+    await listPrivateAssets({ status: 'candidate', limit: 200 });
+    expect(client.get).toHaveBeenLastCalledWith('/api/v1/private-assets', {
+      params: { status: 'candidate', limit: 200 },
+    });
+
+    client.get.mockResolvedValueOnce({ data: { assets: [] } });
+    await searchPrivateAssets('止损', { status: 'all' });
+    expect(client.get).toHaveBeenLastCalledWith('/api/v1/private-assets/search', {
+      params: { q: '止损', status: 'all' },
+    });
+  });
+
   it('reads one asset and its versions', async () => {
     client.get.mockResolvedValueOnce({ data: { asset_id: 'a1' } });
     await expect(getPrivateAsset('a 1')).resolves.toEqual({ asset_id: 'a1' });

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
+import i18n from '@/i18n';
 import userEvent from '@testing-library/user-event';
 import { renderWithProviders } from '@/test/utils';
 import LibraryPage from '../LibraryPage';
@@ -49,7 +50,8 @@ const asset = {
   version: { ...version, version_no: 1, status: 'active' },
 };
 
-beforeEach(() => {
+beforeEach(async () => {
+  await act(() => i18n.changeLanguage('zh-CN'));
   for (const fn of Object.values(api)) fn.mockReset();
   api.listPrivateAssets.mockResolvedValue([asset]);
   api.searchPrivateAssets.mockResolvedValue([]);
@@ -89,11 +91,38 @@ describe('LibraryPage', () => {
     await screen.findAllByText('止损原则');
 
     await user.click(screen.getByRole('button', { name: '约束' }));
-    await waitFor(() => expect(api.listPrivateAssets).toHaveBeenLastCalledWith({ kind: 'constraint', limit: 100 }));
+    await waitFor(() => expect(api.listPrivateAssets).toHaveBeenLastCalledWith({ kind: 'constraint', status: 'all', limit: 100 }));
 
     await user.type(screen.getByLabelText('搜索私有资产'), '止损');
     await user.click(screen.getByRole('button', { name: '搜索' }));
-    await waitFor(() => expect(api.searchPrivateAssets).toHaveBeenCalledWith('止损', { kind: 'constraint', limit: 100 }));
+    await waitFor(() => expect(api.searchPrivateAssets).toHaveBeenCalledWith('止损', { kind: 'constraint', status: 'all', limit: 100 }));
+  });
+
+  it('lists candidate proposals by status and approves them', async () => {
+    const candidate = {
+      ...asset,
+      asset_id: 'c2',
+      title: '新候选提案',
+      status: 'candidate',
+      current_version_no: 1,
+      version: { ...version, version_no: 1, status: 'candidate' },
+    };
+    api.listPrivateAssets.mockResolvedValue([candidate]);
+    api.getPrivateAsset.mockResolvedValue(candidate);
+    api.listPrivateAssetVersions.mockResolvedValue([{ ...version, version_no: 1, status: 'candidate' }]);
+    const user = userEvent.setup();
+    renderWithProviders(<LibraryPage />, { route: '/aodink/library' });
+
+    await user.click(screen.getByRole('button', { name: '待审批候选' }));
+    await waitFor(() =>
+      expect(api.listPrivateAssets).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'candidate', limit: 100 })),
+    );
+    expect((await screen.findAllByText('新候选提案')).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText('候选')).length).toBeGreaterThan(0);
+
+    await user.click(await screen.findByRole('button', { name: /通过/ }));
+    await waitFor(() => expect(api.approvePrivateAsset).toHaveBeenCalledWith('c2', 1));
+    expect(await screen.findByText(/已通过候选版本 v1/)).toBeInTheDocument();
   });
 
   it('shows empty and error states', async () => {

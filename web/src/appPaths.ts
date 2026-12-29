@@ -18,4 +18,6 @@ export const APP_PATH_SEGMENTS = [
   'setup',
   'desktop',
   'welcome',
+  // The Aodink workbench's own shell, outside the app layout.
+  'aodink',
 ] as const;

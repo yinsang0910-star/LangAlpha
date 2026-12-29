@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { screen } from '@testing-library/react';
+import { act, screen } from '@testing-library/react';
+import i18n from '@/i18n';
 import { renderWithProviders } from '@/test/utils';
 import TodayPage from '../TodayPage';
 
@@ -23,7 +24,8 @@ const account = {
   last_seen: '2025-01-02T00:00:00Z',
 };
 
-beforeEach(() => {
+beforeEach(async () => {
+  await act(() => i18n.changeLanguage('zh-CN'));
   for (const fn of Object.values(api)) fn.mockReset();
   api.listLedgerAccounts.mockResolvedValue([]);
   api.getLedgerSnapshot.mockResolvedValue({
@@ -59,6 +61,7 @@ describe('TodayPage', () => {
     expect(await screen.findByText('待审批私有资产')).toBeInTheDocument();
     expect(await screen.findByText(/已验证 1/)).toBeInTheDocument();
     expect(screen.getByText('实盘')).toBeInTheDocument();
+    expect(api.listPrivateAssets).toHaveBeenCalledWith({ status: 'candidate', limit: 200 });
   });
 
   it('shows an empty state when there are no accounts', async () => {

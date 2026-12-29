@@ -160,6 +160,8 @@
     "plugins": "插件",
     "menu": "菜单",
     "drive": "Drive"
+,
+    "aodink": "Aodink 工作台"
   },
   "account": {
     "menuLabel": "账号菜单",

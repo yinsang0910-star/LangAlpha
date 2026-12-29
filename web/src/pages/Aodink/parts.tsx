@@ -1,5 +1,6 @@
 /** Shared primitives for the Aodink workbench pages. */
 import type { ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import { AlertCircle, Inbox, Loader2, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -46,16 +47,18 @@ export function Panel({
   );
 }
 
-export function LoadingBlock({ label = '加载中…' }: { label?: string }) {
+export function LoadingBlock({ label }: { label?: string }) {
+  const { t } = useTranslation();
   return (
     <div className="aod-state" role="status">
       <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-      <span>{label}</span>
+      <span>{label ?? t('aodink:common.loading')}</span>
     </div>
   );
 }
 
 export function ErrorBlock({ message, onRetry }: { message: string; onRetry?: () => void }) {
+  const { t } = useTranslation();
   return (
     <div className="aod-state aod-state--error" role="alert">
       <AlertCircle className="h-4 w-4 shrink-0" aria-hidden />
@@ -63,7 +66,7 @@ export function ErrorBlock({ message, onRetry }: { message: string; onRetry?: ()
       {onRetry && (
         <Button size="sm" variant="outline" onClick={onRetry} className="ml-auto shrink-0">
           <RefreshCw className="mr-1 h-3.5 w-3.5" aria-hidden />
-          重试
+          {t('aodink:common.retry')}
         </Button>
       )}
     </div>

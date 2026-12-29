@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { screen } from '@testing-library/react';
+import { act, screen } from '@testing-library/react';
+import i18n from '@/i18n';
 import userEvent from '@testing-library/user-event';
 import { renderWithProviders } from '@/test/utils';
 import AodinkWorkbench from '../AodinkWorkbench';
@@ -14,7 +15,8 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock('@/api/aodink', () => api);
 
-beforeEach(() => {
+beforeEach(async () => {
+  await act(() => i18n.changeLanguage('zh-CN'));
   for (const fn of Object.values(api)) fn.mockReset();
   api.listLedgerAccounts.mockResolvedValue([]);
   api.getLedgerSnapshot.mockResolvedValue(null);

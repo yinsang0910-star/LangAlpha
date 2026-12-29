@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
+import i18n from '@/i18n';
 import userEvent from '@testing-library/user-event';
 import { renderWithProviders } from '@/test/utils';
 import AccountsPage from '../AccountsPage';
@@ -27,7 +28,8 @@ const realAccount = {
 };
 const simAccount = { ...realAccount, acc_id: 2, trd_env: 'SIMULATE', acc_type: 'SIMULATE', sim_acc_type: 'STOCK' };
 
-beforeEach(() => {
+beforeEach(async () => {
+  await act(() => i18n.changeLanguage('zh-CN'));
   for (const fn of Object.values(api)) fn.mockReset();
   api.listLedgerAccounts.mockResolvedValue([realAccount, simAccount]);
   api.getLedgerSnapshot.mockResolvedValue({
@@ -111,6 +113,8 @@ describe('AccountsPage', () => {
     expect((await screen.findAllByText('AAPL.US')).length).toBeGreaterThan(0);
     expect(await screen.findByText('全部成交')).toBeInTheDocument();
     expect(await screen.findByText(/持仓不一致/)).toBeInTheDocument();
+    expect(screen.queryByText('REAL')).not.toBeInTheDocument();
+    expect((await screen.findAllByText('实盘')).length).toBeGreaterThan(1);
     expect(await screen.findByText('运行 #3')).toBeInTheDocument();
   });
 

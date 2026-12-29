@@ -1,5 +1,6 @@
-/** 种子与资料：私有资产的种类筛选、搜索、详情、版本与提案审批。 */
+/** 种子与资料：私有资产的种类/状态筛选、搜索、详情、版本与提案审批。 */
 import { useState, type FormEvent } from 'react';
+import { useTranslation } from 'react-i18next';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Search, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -10,6 +11,7 @@ import {
   listPrivateAssets,
   rejectPrivateAsset,
   searchPrivateAssets,
+  type AssetStatusFilter,
   type PrivateAssetVersion,
 } from '@/api/aodink';
 import {Badge, EmptyBlock, ErrorBlock, LoadingBlock, PageHeader, Panel} from './parts';
@@ -20,20 +22,28 @@ import {
   formatDateTime,
   kindLabel, errorText } from './labels';
 
+const STATUS_FILTERS: readonly { value: AssetStatusFilter; labelKey: string }[] = [
+  { value: 'all', labelKey: 'aodink:library.status.all' },
+  { value: 'candidate', labelKey: 'aodink:library.status.candidate' },
+  { value: 'active', labelKey: 'aodink:library.status.active' },
+];
+
 export default function LibraryPage() {
+  const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [kind, setKind] = useState('');
+  const [status, setStatus] = useState<AssetStatusFilter>('all');
   const [searchInput, setSearchInput] = useState('');
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
 
   const listQuery = useQuery({
-    queryKey: ['aodink', 'assets', kind, query],
+    queryKey: ['aodink', 'assets', kind, status, query],
     queryFn: () =>
       query
-        ? searchPrivateAssets(query, { kind: kind || undefined, limit: 100 })
-        : listPrivateAssets({ kind: kind || undefined, limit: 100 }),
+        ? searchPrivateAssets(query, { kind: kind || undefined, status, limit: 100 })
+        : listPrivateAssets({ kind: kind || undefined, status, limit: 100 }),
   });
   const assets = listQuery.data ?? [];
   const effectiveId = selectedId ?? assets[0]?.asset_id ?? null;
@@ -61,7 +71,8 @@ export default function LibraryPage() {
     mutationFn: ({ assetId, versionNo }: { assetId: string; versionNo?: number }) =>
       approvePrivateAsset(assetId, versionNo),
     onSuccess: (_asset, vars) => {
-      setNotice({ tone: 'ok', text: `已通过候选版本${vars.versionNo !== undefined ? ` v${vars.versionNo}` : ''}，该版本现已生效。` });
+      const version = vars.versionNo !== undefined ? ` v${vars.versionNo}` : '';
+      setNotice({ tone: 'ok', text: t('aodink:library.approved', { version }) });
       refresh();
     },
   });
@@ -70,7 +81,8 @@ export default function LibraryPage() {
     mutationFn: ({ assetId, versionNo }: { assetId: string; versionNo?: number }) =>
       rejectPrivateAsset(assetId, versionNo),
     onSuccess: (_asset, vars) => {
-      setNotice({ tone: 'ok', text: `已驳回候选版本${vars.versionNo !== undefined ? ` v${vars.versionNo}` : ''}。` });
+      const version = vars.versionNo !== undefined ? ` v${vars.versionNo}` : '';
+      setNotice({ tone: 'ok', text: t('aodink:library.rejected', { version }) });
       refresh();
     },
   });
@@ -97,7 +109,7 @@ export default function LibraryPage() {
           disabled={approveMutation.isPending || rejectMutation.isPending}
         >
           <Check className="mr-1 h-3.5 w-3.5" aria-hidden />
-          通过
+          {t('aodink:library.approve')}
         </Button>
         <Button
           size="sm"
@@ -109,7 +121,7 @@ export default function LibraryPage() {
           disabled={approveMutation.isPending || rejectMutation.isPending}
         >
           <X className="mr-1 h-3.5 w-3.5" aria-hidden />
-          驳回
+          {t('aodink:library.reject')}
         </Button>
       </div>
     );
@@ -117,10 +129,7 @@ export default function LibraryPage() {
 
   return (
     <div className="aod-page">
-      <PageHeader
-        title="种子与资料"
-        description="浏览你的私有资产：原则、框架、参数、策略版本与复盘记录；候选提案需要你审批后才会生效。"
-      />
+      <PageHeader title={t('aodink:library.title')} description={t('aodink:library.description')} />
 
       {notice && (
         <div className={notice.tone === 'ok' ? 'aod-notice' : 'aod-notice aod-notice--warn'} role="status">
@@ -128,13 +137,17 @@ export default function LibraryPage() {
         </div>
       )}
       {(approveMutation.isError || rejectMutation.isError) && (
-        <ErrorBlock message={`操作失败：${errorText(approveMutation.error ?? rejectMutation.error)}`} />
+        <ErrorBlock
+          message={t('aodink:library.actionFailed', {
+            error: errorText(approveMutation.error ?? rejectMutation.error, t('aodink:common.requestFailed')),
+          })}
+        />
       )}
 
       <div className="aod-library">
-        <nav className="aod-kind-list" aria-label="资产种类">
+        <nav className="aod-kind-list" aria-label={t('aodink:library.kindsAria')}>
           <button type="button" className={`aod-kind-btn${kind === '' ? ' active' : ''}`} onClick={() => { setKind(''); setSelectedId(null); }}>
-            全部
+            {t('aodink:library.allKinds')}
           </button>
           {ASSET_KINDS.map((k) => (
             <button
@@ -143,32 +156,48 @@ export default function LibraryPage() {
               className={`aod-kind-btn${kind === k.value ? ' active' : ''}`}
               onClick={() => { setKind(k.value); setSelectedId(null); }}
             >
-              {k.label}
+              {t(k.labelKey)}
             </button>
           ))}
         </nav>
 
-        <Panel title={`资产列表${query ? ` · 搜索“${query}”` : ''}`}>
+        <Panel title={query ? t('aodink:library.listTitleSearch', { query }) : t('aodink:library.listTitle')}>
+          <div className="aod-kind-list" role="group" aria-label={t('aodink:library.statusAria')}>
+            {STATUS_FILTERS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={`aod-kind-btn${status === option.value ? ' active' : ''}`}
+                aria-pressed={status === option.value}
+                onClick={() => { setStatus(option.value); setSelectedId(null); }}
+              >
+                {t(option.labelKey)}
+              </button>
+            ))}
+          </div>
           <form className="aod-search-row" onSubmit={handleSearch}>
             <input
               className="aod-input"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="搜索标题或正文…"
-              aria-label="搜索私有资产"
+              placeholder={t('aodink:library.searchPlaceholder')}
+              aria-label={t('aodink:library.searchAria')}
             />
-            <Button type="submit" size="sm" variant="outline" aria-label="搜索">
+            <Button type="submit" size="sm" variant="outline" aria-label={t('aodink:library.search')}>
               <Search className="h-3.5 w-3.5" aria-hidden />
             </Button>
           </form>
           {listQuery.isPending ? (
-            <LoadingBlock label="正在加载资产…" />
+            <LoadingBlock label={t('aodink:library.loadingAssets')} />
           ) : listQuery.isError ? (
-            <ErrorBlock message={`资产加载失败：${errorText(listQuery.error)}`} onRetry={() => void listQuery.refetch()} />
+            <ErrorBlock
+              message={t('aodink:library.assetsFailed', { error: errorText(listQuery.error, t('aodink:common.requestFailed')) })}
+              onRetry={() => void listQuery.refetch()}
+            />
           ) : assets.length === 0 ? (
             <EmptyBlock
-              title={query ? '没有匹配的资产' : '暂无私有资产'}
-              hint={kind ? `“${kindLabel(kind)}”分类下还没有生效资产。` : '可以先切换分类，或稍后由 Aodink 助手沉淀种子资产。'}
+              title={query ? t('aodink:library.noMatches') : t('aodink:library.empty')}
+              hint={kind ? t('aodink:library.emptyKind', { kind: kindLabel(kind, t) }) : t('aodink:library.emptyHint')}
             />
           ) : (
             <div className="aod-list">
@@ -183,10 +212,19 @@ export default function LibraryPage() {
                   >
                     <div className="aod-row-main">
                       <div className="aod-row-title">{asset.title}</div>
-                      <div className="aod-row-sub">{kindLabel(asset.kind)} · v{asset.current_version_no} · 更新于 {formatDateTime(asset.updated_at)}</div>
+                      <div className="aod-row-sub">
+                        {t('aodink:library.assetRowSub', {
+                          kind: kindLabel(asset.kind, t),
+                          version: asset.current_version_no,
+                          time: formatDateTime(asset.updated_at),
+                        })}
+                      </div>
                     </div>
                     <div className="aod-row-meta">
-                      <Badge tone={assetStatusTone(asset.status)}>{assetStatusLabel(asset.status)}</Badge>
+                      <Badge tone={assetStatusTone(asset.status)}>{assetStatusLabel(asset.status, t)}</Badge>
+                      {asset.version?.status === 'candidate' && (
+                        <Badge tone="warn">{assetStatusLabel('candidate', t)}</Badge>
+                      )}
                     </div>
                   </button>
                 );
@@ -195,34 +233,42 @@ export default function LibraryPage() {
           )}
         </Panel>
 
-        <Panel title="资产详情">
+        <Panel title={t('aodink:library.detailTitle')}>
           {!effectiveId ? (
-            <EmptyBlock title="请选择一个资产" hint="点开资产可查看正文、结构化内容与全部版本。" />
+            <EmptyBlock title={t('aodink:library.pickAsset')} hint={t('aodink:library.pickAssetHint')} />
           ) : detailQuery.isPending ? (
-            <LoadingBlock label="正在加载资产详情…" />
+            <LoadingBlock label={t('aodink:library.loadingDetail')} />
           ) : detailQuery.isError ? (
-            <ErrorBlock message={`资产详情加载失败：${errorText(detailQuery.error)}`} onRetry={() => void detailQuery.refetch()} />
+            <ErrorBlock
+              message={t('aodink:library.detailFailed', { error: errorText(detailQuery.error, t('aodink:common.requestFailed')) })}
+              onRetry={() => void detailQuery.refetch()}
+            />
           ) : detail ? (
             <div className="aod-list">
               <div className="aod-row">
                 <div className="aod-row-main">
                   <div className="aod-row-title" style={{ whiteSpace: 'normal' }}>{detail.title}</div>
-                  <div className="aod-row-sub">{kindLabel(detail.kind)} · 当前版本 v{detail.current_version_no}</div>
+                  <div className="aod-row-sub">
+                    {t('aodink:library.currentVersionSub', {
+                      kind: kindLabel(detail.kind, t),
+                      version: detail.current_version_no,
+                    })}
+                  </div>
                 </div>
                 <div className="aod-row-meta">
-                  <Badge tone={assetStatusTone(detail.status)}>{assetStatusLabel(detail.status)}</Badge>
-                  <Badge tone={assetStatusTone(detail.version?.status ?? '')}>{assetStatusLabel(detail.version?.status ?? '')}</Badge>
+                  <Badge tone={assetStatusTone(detail.status)}>{assetStatusLabel(detail.status, t)}</Badge>
+                  <Badge tone={assetStatusTone(detail.version?.status ?? '')}>{assetStatusLabel(detail.version?.status ?? '', t)}</Badge>
                 </div>
               </div>
 
               <dl className="aod-kv">
-                <dt>资产 ID</dt>
+                <dt>{t('aodink:library.assetId')}</dt>
                 <dd>{detail.asset_id}</dd>
-                <dt>创建者</dt>
+                <dt>{t('aodink:library.createdBy')}</dt>
                 <dd>{detail.created_by}</dd>
-                <dt>生效时间</dt>
+                <dt>{t('aodink:library.effectiveWindow')}</dt>
                 <dd>{formatDateTime(detail.effective_from)}{detail.effective_to ? ` ~ ${formatDateTime(detail.effective_to)}` : ''}</dd>
-                <dt>作用域</dt>
+                <dt>{t('aodink:library.scope')}</dt>
                 <dd>{Object.keys(detail.scope ?? {}).length ? JSON.stringify(detail.scope) : '—'}</dd>
               </dl>
 
@@ -232,20 +278,25 @@ export default function LibraryPage() {
               )}
 
               <div>
-                <div className="aod-label" style={{ marginBottom: 8 }}>版本历史</div>
+                <div className="aod-label" style={{ marginBottom: 8 }}>{t('aodink:library.versionHistory')}</div>
                 {versionsQuery.isPending ? (
-                  <LoadingBlock label="正在加载版本…" />
+                  <LoadingBlock label={t('aodink:library.loadingVersions')} />
                 ) : versionsQuery.isError ? (
-                  <ErrorBlock message={`版本加载失败：${errorText(versionsQuery.error)}`} onRetry={() => void versionsQuery.refetch()} />
+                  <ErrorBlock
+                    message={t('aodink:library.versionsFailed', { error: errorText(versionsQuery.error, t('aodink:common.requestFailed')) })}
+                    onRetry={() => void versionsQuery.refetch()}
+                  />
                 ) : versions.length === 0 ? (
-                  <EmptyBlock title="暂无版本记录" />
+                  <EmptyBlock title={t('aodink:library.noVersions')} />
                 ) : (
                   <div className="aod-list">
                     {versions.map((v) => (
                       <div key={v.version_no} className="aod-layer">
                         <div className="aod-layer-head">
-                          <span className="aod-layer-name">v{v.version_no} · {v.title}</span>
-                          <Badge tone={assetStatusTone(v.status)}>{assetStatusLabel(v.status)}</Badge>
+                          <span className="aod-layer-name">
+                            {t('aodink:library.versionRow', { version: v.version_no, title: v.title })}
+                          </span>
+                          <Badge tone={assetStatusTone(v.status)}>{assetStatusLabel(v.status, t)}</Badge>
                         </div>
                         <div className="aod-row-sub">
                           {v.changed_by} · {formatDateTime(v.created_at)}
@@ -262,7 +313,7 @@ export default function LibraryPage() {
               </div>
             </div>
           ) : (
-            <EmptyBlock title="暂无资产详情" />
+            <EmptyBlock title={t('aodink:library.noDetail')} />
           )}
         </Panel>
       </div>

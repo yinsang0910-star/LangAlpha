@@ -1,5 +1,6 @@
 /** 今日战报：账户净值和待办提示的总览。 */
 import { useQuery } from '@tanstack/react-query';
+import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
 import { ArrowRight } from 'lucide-react';
 import {
@@ -26,6 +27,7 @@ const sumOrNull = (rows: AccountRow[], pick: (s: LedgerSnapshot) => number | nul
 };
 
 export default function TodayPage() {
+  const { t } = useTranslation();
   const navigate = useNavigate();
 
   const accountsQuery = useQuery({
@@ -45,8 +47,8 @@ export default function TodayPage() {
   });
 
   const assetsQuery = useQuery({
-    queryKey: ['aodink', 'today', 'assets'],
-    queryFn: () => listPrivateAssets({ limit: 200 }),
+    queryKey: ['aodink', 'today', 'assets', 'candidate'],
+    queryFn: () => listPrivateAssets({ status: 'candidate', limit: 200 }),
   });
 
   const trialsQuery = useQuery({
@@ -62,51 +64,56 @@ export default function TodayPage() {
   const currency = currencies.length === 1 ? currencies[0] : undefined;
 
   const pendingFindings = findingsQuery.data?.length ?? 0;
-  const pendingAssets =
-    assetsQuery.data?.filter((a) => a.status === 'candidate' || a.version?.status === 'candidate').length ?? 0;
+  const pendingAssets = assetsQuery.data?.length ?? 0;
 
-  const trialCounts = (trialsQuery.data ?? []).reduce<Record<string, number>>((acc, t) => {
-    acc[t.state] = (acc[t.state] ?? 0) + 1;
+  const trialCounts = (trialsQuery.data ?? []).reduce<Record<string, number>>((acc, item) => {
+    acc[item.state] = (acc[item.state] ?? 0) + 1;
     return acc;
   }, {});
   const trialTotal = trialsQuery.data?.length ?? 0;
 
   return (
     <div className="aod-page">
-      <PageHeader
-        title="今日战报"
-        description="账户总览与需要你留意的事项，数据直接来自账本、对账、私有资产与策略试炼。"
-      />
+      <PageHeader title={t('aodink:today.title')} description={t('aodink:today.description')} />
 
-      <section aria-label="账户总览">
+      <section aria-label={t('aodink:today.summaryAria')}>
         {accountsQuery.isPending ? (
-          <LoadingBlock label="正在汇总账户数据…" />
+          <LoadingBlock label={t('aodink:today.loadingSummary')} />
         ) : accountsQuery.isError ? (
-          <ErrorBlock message={`账户数据加载失败：${errorText(accountsQuery.error)}`} onRetry={() => void accountsQuery.refetch()} />
+          <ErrorBlock
+            message={t('aodink:today.accountsFailed', { error: errorText(accountsQuery.error, t('aodink:common.requestFailed')) })}
+            onRetry={() => void accountsQuery.refetch()}
+          />
         ) : (
           <div className="aod-grid">
             <StatCard
-              label="总净值"
+              label={t('aodink:today.totalNetValue')}
               value={formatMoney(totalAssets, currency)}
-              hint={currencies.length > 1 ? `含 ${currencies.length} 种币种，未折算` : rows.length ? `${rows.length} 个账户` : '暂无账户数据'}
+              hint={
+                currencies.length > 1
+                  ? t('aodink:today.currencyMixed', { n: currencies.length })
+                  : rows.length
+                    ? t('aodink:today.accountCountHint', { n: rows.length })
+                    : t('aodink:today.noAccountData')
+              }
               onClick={() => navigate('/aodink/accounts')}
             />
             <StatCard
-              label="总现金"
+              label={t('aodink:today.totalCash')}
               value={formatMoney(totalCash, currency)}
-              hint="点击查看账户明细"
+              hint={t('aodink:today.viewAccountDetail')}
               onClick={() => navigate('/aodink/accounts')}
             />
             <StatCard
-              label="持仓市值"
+              label={t('aodink:today.positionValue')}
               value={formatMoney(totalMarket, currency)}
-              hint="点击查看持仓"
+              hint={t('aodink:today.viewPositions')}
               onClick={() => navigate('/aodink/accounts')}
             />
             <StatCard
-              label="账户数"
+              label={t('aodink:today.accountCount')}
               value={String(rows.length)}
-              hint="实盘与模拟盘合计"
+              hint={t('aodink:today.realPlusSim')}
               onClick={() => navigate('/aodink/accounts')}
             />
           </div>
@@ -114,18 +121,18 @@ export default function TodayPage() {
       </section>
 
       <div className="aod-grid aod-grid--2">
-        <Panel title="待办与提示">
+        <Panel title={t('aodink:today.todosTitle')}>
           <div className="aod-list">
             <button type="button" className="aod-row aod-row--interactive" onClick={() => navigate('/aodink/accounts')}>
               <div className="aod-row-main">
-                <div className="aod-row-title">待处理对账发现</div>
-                <div className="aod-row-sub">来自账本对账记录（最新 500 条内）</div>
+                <div className="aod-row-title">{t('aodink:today.pendingFindings')}</div>
+                <div className="aod-row-sub">{t('aodink:today.pendingFindingsHint')}</div>
               </div>
               <div className="aod-row-meta">
                 {findingsQuery.isPending ? (
-                  <span className="text-xs opacity-60">加载中…</span>
+                  <span className="text-xs opacity-60">{t('aodink:today.trialsLoading')}</span>
                 ) : findingsQuery.isError ? (
-                  <Badge tone="bad">读取失败</Badge>
+                  <Badge tone="bad">{t('aodink:today.readFailed')}</Badge>
                 ) : (
                   <Badge tone={pendingFindings > 0 ? 'warn' : 'good'}>{pendingFindings}</Badge>
                 )}
@@ -134,14 +141,14 @@ export default function TodayPage() {
             </button>
             <button type="button" className="aod-row aod-row--interactive" onClick={() => navigate('/aodink/library')}>
               <div className="aod-row-main">
-                <div className="aod-row-title">待审批私有资产</div>
-                <div className="aod-row-sub">处于候选状态的资产／版本</div>
+                <div className="aod-row-title">{t('aodink:today.pendingAssets')}</div>
+                <div className="aod-row-sub">{t('aodink:today.pendingAssetsHint')}</div>
               </div>
               <div className="aod-row-meta">
                 {assetsQuery.isPending ? (
-                  <span className="text-xs opacity-60">加载中…</span>
+                  <span className="text-xs opacity-60">{t('aodink:today.trialsLoading')}</span>
                 ) : assetsQuery.isError ? (
-                  <Badge tone="bad">读取失败</Badge>
+                  <Badge tone="bad">{t('aodink:today.readFailed')}</Badge>
                 ) : (
                   <Badge tone={pendingAssets > 0 ? 'warn' : 'neutral'}>{pendingAssets}</Badge>
                 )}
@@ -150,16 +157,16 @@ export default function TodayPage() {
             </button>
             <button type="button" className="aod-row aod-row--interactive" onClick={() => navigate('/aodink/strategies')}>
               <div className="aod-row-main">
-                <div className="aod-row-title">策略试炼</div>
+                <div className="aod-row-title">{t('aodink:today.trials')}</div>
                 <div className="aod-row-sub">
                   {trialsQuery.isPending
-                    ? '加载中…'
+                    ? t('aodink:today.trialsLoading')
                     : trialsQuery.isError
-                      ? `读取失败：${errorText(trialsQuery.error)}`
+                      ? t('aodink:today.trialsReadFailed', { error: errorText(trialsQuery.error, t('aodink:common.requestFailed')) })
                       : trialTotal === 0
-                        ? '还没有试炼记录'
+                        ? t('aodink:today.noTrials')
                         : Object.entries(trialCounts)
-                            .map(([state, count]) => `${trialStateLabel(state)} ${count}`)
+                            .map(([state, count]) => `${trialStateLabel(state, t)} ${count}`)
                             .join(' · ')}
                 </div>
               </div>
@@ -171,13 +178,16 @@ export default function TodayPage() {
           </div>
         </Panel>
 
-        <Panel title="账户状态">
+        <Panel title={t('aodink:today.accountStatusTitle')}>
           {accountsQuery.isPending ? (
             <LoadingBlock />
           ) : accountsQuery.isError ? (
-            <ErrorBlock message={`账户数据加载失败：${errorText(accountsQuery.error)}`} onRetry={() => void accountsQuery.refetch()} />
+            <ErrorBlock
+              message={t('aodink:today.accountsFailed', { error: errorText(accountsQuery.error, t('aodink:common.requestFailed')) })}
+              onRetry={() => void accountsQuery.refetch()}
+            />
           ) : rows.length === 0 ? (
-            <EmptyBlock title="暂无账户" hint="在“账户与标的”页点击“同步”从券商拉取账户数据。" />
+            <EmptyBlock title={t('aodink:today.noAccounts')} hint={t('aodink:today.noAccountsHint')} />
           ) : (
             <div className="aod-list">
               {rows.map(({ account, snapshot }) => (
@@ -189,16 +199,22 @@ export default function TodayPage() {
                 >
                   <div className="aod-row-main">
                     <div className="aod-row-title">
-                      账户 #{account.acc_id} · {account.acc_type ?? '未知类型'}
+                      {t('aodink:today.accountRow', {
+                        id: account.acc_id,
+                        type: account.acc_type ?? t('aodink:common.unknownType'),
+                      })}
                     </div>
                     <div className="aod-row-sub">
                       {snapshot
-                        ? `净值 ${formatMoney(snapshot.total_assets, snapshot.currency)} · 更新于 ${formatDateTime(snapshot.observed_at)}`
-                        : '暂无快照'}
+                        ? t('aodink:today.snapshotLine', {
+                            value: formatMoney(snapshot.total_assets, snapshot.currency),
+                            time: formatDateTime(snapshot.observed_at),
+                          })
+                        : t('aodink:today.noSnapshot')}
                     </div>
                   </div>
                   <div className="aod-row-meta">
-                    <Badge tone={trdEnvTone(account.trd_env)}>{trdEnvLabel(account.trd_env)}</Badge>
+                    <Badge tone={trdEnvTone(account.trd_env)}>{trdEnvLabel(account.trd_env, t)}</Badge>
                   </div>
                 </button>
               ))}

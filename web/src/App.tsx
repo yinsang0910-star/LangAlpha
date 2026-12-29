@@ -86,7 +86,7 @@ const DesktopMenubar = React.lazy(withCopy(() => import('./pages/DesktopMenubar/
 ]));
 const ResetPassword = React.lazy(() => import('./pages/Login/ResetPassword'));
 // Aodink 中文工作台：独立外壳，登录后从 /aodink 进入。
-const AodinkWorkbench = React.lazy(() => import('./pages/Aodink/AodinkWorkbench'));
+const AodinkWorkbench = React.lazy(withCopy(() => import('./pages/Aodink/AodinkWorkbench'), ['aodink']));
 
 /** How long a callback may sit holding neither a session nor a stated reason
  *  before it is called a failure. What it waits on is the `?code=` exchange the
