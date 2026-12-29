@@ -92,6 +92,7 @@ async def run_rotation(
             body.bars_by_code,
             body.as_of,
             trigger="api",
+            closed_bars_only=body.closed_bars_only,
         )
     except RotationError as exc:
         raise _http_error(exc) from None

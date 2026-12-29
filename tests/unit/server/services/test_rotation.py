@@ -232,18 +232,76 @@ def test_no_lookahead_future_bars_do_not_change_scores():
     baseline = service.score_universe(CONFIG, snaps, bars, AS_OF)
     # A future bar (after as_of) with an absurd price must be ignored.
     bars["BBB.US"] = bars["BBB.US"] + make_bars([999.0], start=date(2026, 2, 1))
-    # Even a huge same-day-in-the-future tail for every code changes nothing.
+    # Even a huge future tail for every code changes nothing.
     for code in bars:
         bars[code] = bars[code] + make_bars([0.01], start=date(2026, 3, 1))
     after = service.score_universe(CONFIG, snaps, bars, AS_OF)
     assert after["ranked"] == baseline["ranked"]
-    # Moving as_of to 2026-01-04 sees exactly the first four bars and nothing
-    # after them, so the result equals scoring only those bars.
-    earlier = service.score_universe(CONFIG, snaps, bars, date(2026, 1, 4))
+    # as_of 2026-01-05 sees only the strictly earlier bars Jan 1-4 (the Jan 5
+    # same-day bar is not closed yet), so it equals scoring those four bars.
+    earlier = service.score_universe(CONFIG, snaps, bars, date(2026, 1, 5))
     trimmed = {code: rows[:4] for code, rows in bars.items()}
     expected = service.score_universe(CONFIG, snaps, trimmed, AS_OF)
     assert earlier["ranked"] == expected["ranked"]
     assert len(earlier["ranked"]) == 3
+    # as_of 2026-01-04 keeps Jan 1-3 only: too few for momentum(3).
+    too_early = service.score_universe(CONFIG, snaps, bars, date(2026, 1, 4))
+    assert too_early["ranked"] == []
+
+
+def test_select_closed_bars_drops_as_of_day_and_future_bars():
+    bars = make_bars([10.0, 11.0, 12.0], start=date(2026, 1, 1))
+    # Dates: Jan 1, 2, 3. as_of Jan 3 excludes the same-day bar; Jan 2 includes
+    # Jan 1-2; future bars are always dropped.
+    assert [b["time_key"] for b in service.select_closed_bars(bars, "2026-01-03")] == [
+        "2026-01-01",
+        "2026-01-02",
+    ]
+    assert [b["time_key"] for b in service.select_closed_bars(bars, "2026-01-02")] == [
+        "2026-01-01"
+    ]
+    # The legacy inclusive rule is opt-in only.
+    assert [
+        b["time_key"]
+        for b in service.select_closed_bars(
+            bars, "2026-01-03", closed_bars_only=False
+        )
+    ] == ["2026-01-01", "2026-01-02", "2026-01-03"]
+    # An explicit closed flag overrides the date rule.
+    flagged = [
+        {**bars[0], "closed": True},
+        {**bars[1], "closed": False},
+        bars[2],
+    ]
+    assert [
+        b["time_key"]
+        for b in service.select_closed_bars(flagged, "2026-01-03")
+    ] == ["2026-01-01"]
+    # closed=True on a future bar is still dropped.
+    assert service.select_closed_bars(
+        [{**bars[2], "closed": True}], "2026-01-02"
+    ) == []
+    with pytest.raises(ValueError):
+        service.select_closed_bars("not-a-list", "2026-01-03")
+    with pytest.raises(ValueError):
+        service.select_closed_bars([{"close": 1.0}], "2026-01-03")
+
+
+def test_same_day_as_of_bar_does_not_change_scores():
+    snaps, bars = universe()
+    baseline = service.score_universe(CONFIG, snaps, bars, AS_OF)
+    # Add a bar dated exactly on as_of with an absurd close for every code:
+    # it has not closed at as_of and must leave the scores untouched.
+    with_same_day = {
+        code: rows + make_bars([999.0], start=AS_OF) for code, rows in bars.items()
+    }
+    after = service.score_universe(CONFIG, snaps, with_same_day, AS_OF)
+    assert after["ranked"] == baseline["ranked"]
+    # Explicitly opting into the same-day bar changes the result.
+    inclusive = service.score_universe(
+        CONFIG, snaps, with_same_day, AS_OF, closed_bars_only=False
+    )
+    assert inclusive["ranked"] != baseline["ranked"]
 
 
 def _ranked(*codes_scores):
