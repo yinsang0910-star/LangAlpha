@@ -31,6 +31,7 @@ from src.server.builtin import (
     models,
     org,
     plugins,
+    private_assets,
     report_back,
     runs,
     search,
@@ -83,6 +84,7 @@ BUILTIN: tuple[Pack, ...] = (
     bots.PACK,
     workflows.PACK,
     plugins.PACK,
+    private_assets.PACK,
     wakeups.PACK,
 )
 
