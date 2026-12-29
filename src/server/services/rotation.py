@@ -37,8 +37,11 @@ Config shape (all keys required, unknown keys rejected) / 配置形状:
 Algorithm / 算法:
 1. Filter snapshots by market whitelist, min_price and min_turnover; codes
    missing or failing any filter are ``skip``-ped with a reason.
-2. Use only bars whose date is <= ``as_of`` (no look-ahead; future bars are
-   ignored). A code lacking enough closed bars for a configured factor is
+2. Use only bars that had closed by ``as_of`` (``select_closed_bars``): by
+   default bars dated strictly before ``as_of`` day (the as_of daily bar is
+   excluded; a bar with an explicit boolean ``closed`` flag overrides it, and
+   ``closed_bars_only=False`` restores ``<= as_of``). Future bars are always
+   ignored. A code lacking enough closed bars for a configured factor is
    skipped with a reason (``insufficient bars for ...``).
 3. Each factor's raw value is turned into a cross-sectional percentile
    ``(count_less + 0.5 * count_equal) / n``; score is the weighted average of
@@ -276,25 +279,61 @@ def _code_market(code: str, snapshot: Mapping[str, Any]) -> str:
     return code.rsplit(".", 1)[-1].upper() if "." in code else ""
 
 
-def _closed_bars(
-    bars: Any, as_of: date, *, need_volume: bool
-) -> list[tuple[date, float, float]]:
-    """Bars dated <= ``as_of`` as (date, close, volume); strictly ascending."""
+def select_closed_bars(
+    bars: Any,
+    as_of: date | str | datetime,
+    *,
+    closed_bars_only: bool = True,
+) -> list[Mapping[str, Any]]:
+    """The bars that had closed by ``as_of``; future bars are always dropped.
+
+    保守规则（默认 ``closed_bars_only=True``）：只取日期严格早于 ``as_of`` 当日的
+    bar，当日日线在 as_of 时尚未收盘（美股夜盘 / 港股收盘时点不同），不参与评分。
+    bar 带显式布尔 ``closed`` 标记时以标记为准（``True`` 当日可用，``False`` 永不可用）；
+    ``closed_bars_only=False`` 对未标记 bar 恢复 ``bar_date <= as_of``。
+    Raises ``ValueError`` for malformed input.
+    """
+    as_of_date = _parse_date(as_of, "as_of")
     if not isinstance(bars, Sequence) or isinstance(bars, (str, bytes)):
-        raise _Skip("bars must be a list")
-    closed: list[tuple[date, float, float]] = []
+        raise ValueError("bars must be a list")
+    selected: list[Mapping[str, Any]] = []
     for bar in bars:
         if not isinstance(bar, Mapping):
-            raise _Skip("bar is not an object")
+            raise ValueError("bar is not an object")
         raw_date = bar.get("time_key", bar.get("date"))
         if raw_date is None:
-            raise _Skip("bar has no time_key/date")
+            raise ValueError("bar has no time_key/date")
         try:
             bar_date = _parse_date(raw_date, "time_key")
         except RotationInvalid:
-            raise _Skip(f"bad bar date {raw_date!r}") from None
-        if bar_date > as_of:
+            raise ValueError(f"bad bar date {raw_date!r}") from None
+        if bar_date > as_of_date:
             continue
+        closed = bar.get("closed")
+        if isinstance(closed, bool):
+            if not closed:
+                continue
+        elif closed_bars_only and bar_date == as_of_date:
+            continue
+        selected.append(bar)
+    return selected
+
+
+def _closed_bars(
+    bars: Any,
+    as_of: date,
+    *,
+    need_volume: bool,
+    closed_bars_only: bool = True,
+) -> list[tuple[date, float, float]]:
+    """Closed bars as (date, close, volume); strictly ascending."""
+    try:
+        selected = select_closed_bars(bars, as_of, closed_bars_only=closed_bars_only)
+    except ValueError as exc:
+        raise _Skip(str(exc)) from None
+    closed: list[tuple[date, float, float]] = []
+    for bar in selected:
+        bar_date = _parse_date(bar.get("time_key", bar.get("date")), "time_key")
         close = _as_float(bar.get("close"))
         if close is None or close <= 0:
             raise _Skip(f"bad close on {bar_date}")
@@ -358,6 +397,7 @@ def score_universe(
     as_of: date | str | datetime,
     *,
     extra_codes: Iterable[str] = (),
+    closed_bars_only: bool = True,
 ) -> dict[str, Any]:
     """Filter, compute factors on closed bars, percentile-score and rank.
 
@@ -408,10 +448,13 @@ def score_universe(
             continue
         try:
             bars = _closed_bars(
-                bars_by_code.get(code), as_of_date, need_volume=need_volume
+                bars_by_code.get(code),
+                as_of_date,
+                need_volume=need_volume,
+                closed_bars_only=closed_bars_only,
             )
             if not bars:
-                raise _Skip(f"no closed bars on or before {as_of_date}")
+                raise _Skip(f"no closed bars before {as_of_date}")
             closes = [b[1] for b in bars]
             volumes = [b[2] for b in bars]
             values = {
@@ -571,6 +614,7 @@ async def run_rotation(
     config: Mapping[str, Any] | None = None,
     *,
     trigger: str = "api",
+    closed_bars_only: bool = True,
     db_module: Any | None = None,
 ) -> dict[str, Any]:
     """Score the universe, decide rotation actions and persist one run.
@@ -593,7 +637,12 @@ async def run_rotation(
     )
     try:
         scored = score_universe(
-            cfg, snapshots, bars_by_code, as_of_date, extra_codes=current
+            cfg,
+            snapshots,
+            bars_by_code,
+            as_of_date,
+            extra_codes=current,
+            closed_bars_only=closed_bars_only,
         )
         items = decide_actions(
             scored["ranked"], scored["skipped"], current, cfg["selection"]

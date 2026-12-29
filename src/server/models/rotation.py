@@ -15,6 +15,8 @@ class RotationRunIn(BaseModel):
     bars_by_code: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     #: Optional universe scope; with no bars_by_code this is refused (422).
     symbols: list[str] | None = None
+    #: Conservative default drops the as_of day's bar (not yet closed at as_of).
+    closed_bars_only: bool = True
 
 
 class RotationItemOut(BaseModel):
