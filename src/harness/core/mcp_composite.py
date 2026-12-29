@@ -11,6 +11,7 @@ itself (identity), which is what keeps such workspaces byte-identical to the
 pre-change behavior (manifest hash + prompt summary unchanged).
 """
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from harness.config.core import MCPServerConfig
@@ -35,8 +36,12 @@ class SchemaOnlyRegistry:
         user_servers: list[MCPServerConfig],
         tool_schemas: dict[str, list[dict]],
         disabled_builtin_names: frozenset[str] = frozenset(),
+        excluded_builtin_tools: Mapping[str, frozenset[str]] | None = None,
     ) -> None:
         self._builtin_registry = builtin_registry
+        # Built-in tools a family binds directly: the sandbox wrappers and
+        # prompt must not offer them, one path per tool.
+        self._excluded_builtin_tools = dict(excluded_builtin_tools or {})
         # Built-ins a workspace turned off: excluded from get_all_tools(),
         # connectors, and the effective config so the agent neither sees nor can
         # call them (a disable-marker must take effect at runtime, not just in
@@ -108,10 +113,16 @@ class SchemaOnlyRegistry:
             if name not in self._disabled_builtin_names
         }
 
+    def _builtin_tools(self, name: str, tools: list[MCPToolInfo]) -> list[MCPToolInfo]:
+        excluded = self._excluded_builtin_tools.get(name)
+        if not excluded:
+            return tools
+        return [tool for tool in tools if tool.name not in excluded]
+
     def get_all_tools(self) -> dict[str, list[MCPToolInfo]]:
         """Enabled built-in tools (minus disabled), then user-server tools."""
         tools_by_server: dict[str, list[MCPToolInfo]] = {
-            name: tools
+            name: self._builtin_tools(name, tools)
             for name, tools in self._builtin_registry.get_all_tools().items()
             if name not in self._disabled_builtin_names
         }
@@ -127,6 +138,8 @@ class SchemaOnlyRegistry:
                 if tool.name == tool_name:
                     return tool
             return None
+        if tool_name in self._excluded_builtin_tools.get(server_name, ()):
+            return None
         return self._builtin_registry.get_tool_info(server_name, tool_name)
 
 
@@ -135,6 +148,7 @@ def build_composite_registry(
     user_servers: list[MCPServerConfig],
     tool_schemas: dict[str, list[dict]],
     disabled_builtin_names: frozenset[str] = frozenset(),
+    excluded_builtin_tools: Mapping[str, frozenset[str]] | None = None,
 ) -> Any:
     """Append user-server schemas onto the frozen built-in registry.
 
@@ -151,10 +165,14 @@ def build_composite_registry(
     registry is returned UNCHANGED (identity), keeping clean workspaces
     byte-identical downstream.
     """
-    if not user_servers and not disabled_builtin_names:
+    if not user_servers and not disabled_builtin_names and not excluded_builtin_tools:
         return builtin_registry
     return SchemaOnlyRegistry(
-        builtin_registry, user_servers, tool_schemas, disabled_builtin_names
+        builtin_registry,
+        user_servers,
+        tool_schemas,
+        disabled_builtin_names,
+        excluded_builtin_tools,
     )
 
 

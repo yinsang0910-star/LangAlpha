@@ -33,7 +33,7 @@ from src.server.services.brokerage_capabilities import (
     tools_for,
 )
 from src.packs.finance.brokerage_curation import CURATION, UNCURATED
-from src.server.services.brokerage_orders import ibkr, moomoo, robinhood, webull
+from src.server.services.brokerage_orders import futu, ibkr, moomoo, robinhood, webull
 from src.server.services.brokerages import brokerage_names
 
 VENDORS = sorted(CURATION)
@@ -73,7 +73,8 @@ def test_curation_covers_exactly_the_shipped_brokerages() -> None:
     forgetting its curation is one commit, which is why the omission has to fail
     here rather than at the relay.
     """
-    assert set(CURATION) == brokerage_names()
+    # ``futu`` is the local OpenD adapter member, not an OAuth brokerage.
+    assert set(CURATION) - {"futu"} == brokerage_names()
 
 
 @pytest.mark.parametrize("vendor", VENDORS)
@@ -424,6 +425,8 @@ def _status_reads(vendor: str, tool: str, entry: OrderTool) -> tuple[str, ...]:
         ],)
     if vendor == "webull":
         return (webull.LIST_PENDING,)
+    if vendor == "futu":
+        return (futu.ORDERS_READ,)
     raise AssertionError(f"name the read {vendor}'s adapter settles an order with")
 
 

@@ -14,7 +14,7 @@ from harness.core.mcp_sanitize import is_untrusted_server
 from harness.core.project_context import ProjectContext
 from harness.core.session import Session
 
-from src.server.services.mcp_tool_split import build_direct_entries
+from src.server.services.mcp_tool_split import build_direct_entries, split_server_tools
 from src.server.services.org_connectors import current_org_digest
 from src.server.services.turn_profile import pack_turn_profile
 from src.server.services.egress.session_binding import (
@@ -475,9 +475,32 @@ class McpSecretsMixin:
             build_tool_summary_from_registry,
         )
 
+        from src.server.services import connector_families
+        from src.server.services.mcp_config import Origin, State
+
         # ToolSnapshotIndex requires current fingerprints and USER-tier snapshots
         # for inherited servers; workspace OAuth snapshots can outlive disconnects.
         untrusted_servers = [s for s in resolved.servers if is_untrusted_server(s)]
+        # Rebuild from built-ins, never from an earlier composite, and from the
+        # current snapshot of them: this rebuild and the asset sync after it are
+        # where a reconnected built-in server reaches the workspace.
+        builtin_registry = session.refresh_builtin_registry() or session.mcp_registry
+        # A built-in a connector family governs (the local Futu OpenD adapter)
+        # binds its order tools directly, so the order gate sees one call per
+        # order; the rest of its tools stay sandbox wrappers and the direct-only
+        # ones leave the wrappers altogether.
+        governed_builtins = [
+            entry
+            for entry in resolved.entries
+            if entry.origin is Origin.BUILTIN
+            and entry.state is State.ACTIVE
+            and entry.binding_plan is not None
+        ]
+        excluded_builtin_tools: dict[str, frozenset[str]] = {
+            entry.name: entry.binding_plan.sandbox_excluded
+            for entry in governed_builtins
+            if entry.binding_plan.sandbox_excluded
+        }
         tool_schemas: dict[str, list[dict]] = {}
         settled: set[str] = set()
         relist_on_host: set[str] = set()
@@ -519,16 +542,36 @@ class McpSecretsMixin:
                     due.add(server.name)
         else:
             direct_mcp_tools = {}
+        for entry in governed_builtins:
+            connector = (
+                builtin_registry.connectors.get(entry.name)
+                if builtin_registry is not None
+                else None
+            )
+            schemas = [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                }
+                for tool in (connector.tools if connector is not None else ())
+            ]
+            _, direct = split_server_tools(
+                schemas,
+                denied=resolved.denied_tools_by_name.get(entry.name),
+                plan=entry.binding_plan,
+                vendor=connector_families.member_for_url(entry.config.url),
+                url=entry.config.url,
+            )
+            if direct is not None:
+                direct_mcp_tools[entry.name] = direct
 
-        # Rebuild from built-ins, never from an earlier composite, and from the
-        # current snapshot of them: this rebuild and the asset sync after it are
-        # where a reconnected built-in server reaches the workspace.
-        builtin_registry = session.refresh_builtin_registry() or session.mcp_registry
         composite = build_composite_registry(
             builtin_registry,
             untrusted_servers,
             tool_schemas,
             resolved.hidden_builtin_names,
+            excluded_builtin_tools=excluded_builtin_tools,
         )
 
         try:

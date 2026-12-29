@@ -28,9 +28,21 @@ class Standing:
     #: The connector family's member, or None for a server no family claims.
     vendor: str | None
     granted: Sequence[str]
-    row: Mapping[str, Any]
+    #: The user's catalog row; None for a built-in server, which has none.
+    row: Mapping[str, Any] | None
     #: The address the call dials.
     url: str | None
+
+
+def _builtin_server(name: str):
+    """The operator's built-in MCP server named ``name``, or None."""
+    from src.server import runtime
+
+    mcp = getattr(getattr(runtime, "agent_config", None), "mcp", None)
+    for server in getattr(mcp, "servers", ()) or ():
+        if server.name == name:
+            return server
+    return None
 
 
 async def connection_standing(
@@ -74,7 +86,28 @@ async def connection_standing(
     # a server the user has taken out of delivery. A plugin's disable leaves
     # its rows' own flag alone, and the plugin's is what takes them out of
     # delivery -- the relay reads both the same way.
-    if row is None or not row.get("enabled") or row.get("plugin_enabled") is False:
+    if row is None:
+        # A built-in a connector family claims (the local Futu OpenD adapter)
+        # is operator-shipped, so it has no catalog row and every group of
+        # its vendor is granted. Everything else still needs its row.
+        builtin = _builtin_server(server)
+        if builtin is None or not builtin.enabled or not builtin.relay_bound:
+            return f"{server} is switched off or no longer connected"
+        from src.server.services.mcp_config import account_disabled_builtins
+
+        if server in await account_disabled_builtins(user_id):
+            return f"{server} is switched off or no longer connected"
+        vendor = connector_families.member_for_url(builtin.url)
+        if vendor is None:
+            return f"{server} is switched off or no longer connected"
+        granted = connector_families.group_keys_for(vendor)
+        if denied := connector_families.denied_tools(vendor, granted):
+            if not connector_families.curated(vendor).permits(tool, denied):
+                return f"the connection to {server} does not permit {tool}"
+        if refusal := await gate.family_rule(vendor, tool, server=server):
+            return refusal
+        return Standing(vendor, granted, None, builtin.url)
+    if not row.get("enabled") or row.get("plugin_enabled") is False:
         return f"{server} is switched off or no longer connected"
     # Judged on the address the call dials, as the relay judges it. Consent was
     # given for what the token was issued for, so a connection's own address

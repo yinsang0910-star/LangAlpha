@@ -69,7 +69,12 @@ from typing import TYPE_CHECKING
 
 from src.packs.finance.brokerage_curation import CURATION, UNCURATED
 from src.server.services.brokerage_tool_overlays import PARAM_OVERLAYS
-from src.server.services.brokerages import brokerage_by_name, brokerage_for_url
+from src.server.services.brokerages import (
+    FUTU_ADAPTER_MEMBER,
+    brokerage_by_name,
+    brokerage_for_url,
+    is_futu_adapter_url,
+)
 from src.server.services.connector_families import (
     ALL_BINDINGS,
     Binding,
@@ -86,6 +91,11 @@ if TYPE_CHECKING:
     from src.server.services.brokerage_orders.models import AssetClass
 
 
+#: The local Futu OpenD adapter's member name; its endpoint identity lives in
+#: ``brokerages`` beside the other hosts a family claims.
+FUTU_MEMBER = FUTU_ADAPTER_MEMBER
+
+
 def vendor_for_url(server_url: str | None) -> str | None:
     """The brokerage whose rules a connection is bound by, from its address.
 
@@ -98,6 +108,8 @@ def vendor_for_url(server_url: str | None) -> str | None:
     what the token was issued for and what the relay dials, so it is the only
     identity a policy may be derived from.
     """
+    if is_futu_adapter_url(server_url):
+        return FUTU_MEMBER
     vendor = brokerage_for_url(server_url)
     return vendor.name if vendor else None
 
@@ -336,6 +348,14 @@ _ORDER_TOOLS: dict[str, dict[str, OrderTool]] = {
         # cancel answered with a pending question is not applied until this
         # answers it, and an answer can raise the next question.
         "answer_order_question": OrderTool(OrderAction.CONFIRM, OrderMode.LIVE),
+    },
+    "futu": {
+        # The local OpenD adapter: ``trd_env`` decides the account's mode at
+        # call time, so every write is treated as a live order and stops for
+        # the user's approval.
+        "futu_place_order": OrderTool(OrderAction.PLACE, OrderMode.LIVE),
+        "futu_modify_order": OrderTool(OrderAction.REPLACE, OrderMode.LIVE),
+        "futu_cancel_order": OrderTool(OrderAction.CANCEL, OrderMode.LIVE),
     },
     "webull": {
         # Each one writes an instruction a person confirms in Webull's own

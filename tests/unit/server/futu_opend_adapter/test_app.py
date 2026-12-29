@@ -27,22 +27,38 @@ _BUNDLE = Path(__file__).resolve().parents[4] / "src/packs/finance/plugins/futu_
 _ORDER_TOOLS = {"futu_place_order", "futu_modify_order", "futu_cancel_order"}
 
 
-async def _post(client: httpx.AsyncClient, frame: dict) -> httpx.Response:
-    return await client.post("/mcp", content=json.dumps(frame), headers=_HEADERS)
+@pytest.fixture(autouse=True)
+def _clean_adapter_env(monkeypatch):
+    monkeypatch.delenv("FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS", raising=False)
+    monkeypatch.delenv("FUTU_OPEND_ADAPTER_TOKEN", raising=False)
+
+
+async def _post(
+    client: httpx.AsyncClient, frame: dict, *, headers: dict | None = None
+) -> httpx.Response:
+    return await client.post(
+        "/mcp", content=json.dumps(frame), headers=headers or _HEADERS
+    )
+
+
+def _bearer(token: str) -> dict:
+    return {**_HEADERS, "Authorization": f"Bearer {token}"}
 
 
 def _text(response: httpx.Response) -> dict:
     return json.loads(response.json()["result"]["content"][0]["text"])
 
 
-async def _listed_tool_names(**kwargs) -> set[str]:
+async def _listed_tool_names(*, token: str | None = None, **kwargs) -> set[str]:
     app = build_app(**kwargs)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7783"
         ) as client:
             listed = await _post(
-                client, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                headers=_bearer(token) if token else None,
             )
     assert listed.status_code == 200, listed.text
     return {tool["name"] for tool in listed.json()["result"]["tools"]}
@@ -72,12 +88,35 @@ async def test_tools_list_over_loopback_http_hides_order_tools_by_default(
     monkeypatch,
 ) -> None:
     monkeypatch.delenv("FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS", raising=False)
+    monkeypatch.delenv("FUTU_OPEND_ADAPTER_TOKEN", raising=False)
     assert await _listed_tool_names() == _READ_TOOLS
 
 
-async def test_order_tools_need_the_explicit_opt_in(monkeypatch) -> None:
+async def test_order_tools_need_the_explicit_opt_in_and_a_token(monkeypatch) -> None:
     monkeypatch.setenv("FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS", "1")
-    assert await _listed_tool_names() == _READ_TOOLS | _ORDER_TOOLS
+    monkeypatch.delenv("FUTU_OPEND_ADAPTER_TOKEN", raising=False)
+    # The opt-in alone leaves the writes unregistered.
+    assert await _listed_tool_names() == _READ_TOOLS
+    monkeypatch.setenv("FUTU_OPEND_ADAPTER_TOKEN", "s3cret")
+    assert await _listed_tool_names(token="s3cret") == _READ_TOOLS | _ORDER_TOOLS
+
+
+async def test_a_token_refuses_requests_without_it(monkeypatch) -> None:
+    monkeypatch.delenv("FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS", raising=False)
+    monkeypatch.setenv("FUTU_OPEND_ADAPTER_TOKEN", "s3cret")
+    app = build_app()
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7783"
+        ) as client:
+            frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+            assert (await _post(client, frame)).status_code == 401
+            wrong = _bearer("wrong")
+            assert (await _post(client, frame, headers=wrong)).status_code == 401
+            assert (await _post(client, frame, headers=_bearer("s3cret"))).status_code == 200
+    monkeypatch.delenv("FUTU_OPEND_ADAPTER_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="FUTU_OPEND_ADAPTER_TOKEN"):
+        build_app(order_tools=True)
 
 
 async def test_listen_refuses_a_non_loopback_bind(monkeypatch) -> None:
@@ -136,10 +175,9 @@ async def test_bundle_exposes_reads_only_and_points_at_the_loopback_adapter() ->
     host, _, port = DEFAULT_LISTEN.rpartition(":")
     assert entry == {"type": "streamable-http", "url": f"http://{host}:{port}{MCP_PATH}"}
     assert server["relay"] is True
+    assert server["auth"] == "futu_adapter"
     assert server["readiness"] == "optional"
 
     registered = {tool.name for tool in await mcp.list_tools()}
     offered = set(server["tools"])
-    assert offered <= registered
-    assert _ORDER_TOOLS.isdisjoint(offered)
-    assert registered - offered == _ORDER_TOOLS
+    assert offered == registered == _READ_TOOLS | _ORDER_TOOLS
