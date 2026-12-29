@@ -203,6 +203,21 @@ def classify_error(message: str, ret_code: int | None = None) -> FutuAdapterErro
     return FutuAdapterError("source_error", text, ret_code=ret_code)
 
 
+_WRITE_UNKNOWN_CODES = frozenset({"timeout", "connection"})
+
+
+def _write_error(exc: FutuAdapterError) -> FutuAdapterError:
+    """Normalize an error raised on an order-writing path.
+
+    A timeout or connection failure on a write is ambiguous: the SDK call may
+    have been accepted before the answer was lost. It is reported as
+    ``outcome_unknown``, never auto-retried, and never left retryable -- the
+    caller verifies by order query using its idempotency key instead.
+    """
+    code = "outcome_unknown" if exc.code in _WRITE_UNKNOWN_CODES else exc.code
+    return FutuAdapterError(code, exc.message, retryable=False, ret_code=exc.ret_code)
+
+
 # --- SDK loading and log silencing -----------------------------------------
 
 
@@ -398,6 +413,10 @@ class FutuOpenD:
                 return self._settle(once())
             except FutuAdapterError as exc:
                 if exc.code != "login_required" or attempt >= self.config.login_retries:
+                    if exc.code == "login_required":
+                        exc.retry_after_seconds = min(
+                            self.config.login_backoff_base * (2**attempt), _MAX_BACKOFF
+                        )
                     raise
                 self._sleep(
                     min(self.config.login_backoff_base * (2**attempt), _MAX_BACKOFF)
@@ -612,37 +631,66 @@ class FutuOpenD:
 
         An ``idempotency_key`` is written to Futu's ``remark`` field unchanged
         (the field is the only caller-controlled string OpenD keeps with an
-        order) and echoed back. No automatic retry is attempted for mutations.
+        order) and echoed back. OpenD cannot filter orders by remark, so before
+        sending, today's orders for this account/market are scanned for that
+        key: a match returns the existing order with ``deduplicated: true`` and
+        sends nothing. A failed scan sends nothing either.
+
+        Writes never retry automatically; a timeout or connection failure comes
+        back as ``outcome_unknown`` for the caller to verify by order query.
         """
-        self._require(code, "code")
-        self._require(trd_side, "trd_side")
-        requested_price = float(price) if price is not None else 0.0
-        effective_market = _market_of(code, market) or market
-        rounded_price = round_price(effective_market, requested_price)
-        order_remark = idempotency_key if idempotency_key is not None else remark
-        rows = self._trade_call(
-            market,
-            lambda ctx: ctx.place_order(
-                price=rounded_price,
-                qty=float(qty),
-                code=code,
-                trd_side=str(trd_side),
-                order_type=str(order_type),
-                trd_env=str(trd_env),
-                acc_id=self._int(account_id, "account_id"),
-                remark=order_remark,
-                time_in_force=str(time_in_force),
-                fill_outside_rth=bool(fill_outside_rth),
-                session=str(session),
-            ),
-            read_only=False,
-        )
-        return {
-            "orders": rows,
-            "requested_price": requested_price,
-            "price": rounded_price,
-            "idempotency_key": idempotency_key,
-        }
+        try:
+            self._require(code, "code")
+            self._require(trd_side, "trd_side")
+            requested_price = float(price) if price is not None else 0.0
+            effective_market = _market_of(code, market) or market
+            rounded_price = round_price(effective_market, requested_price)
+            order_remark = idempotency_key if idempotency_key is not None else remark
+            if idempotency_key:
+                existing = [
+                    row
+                    for row in self.orders(
+                        account_id,
+                        trd_env,
+                        market,
+                        refresh_cache=True,
+                    )
+                    if row.get("remark") == idempotency_key
+                ]
+                if existing:
+                    return {
+                        "orders": existing,
+                        "requested_price": requested_price,
+                        "price": existing[0].get("price", rounded_price),
+                        "idempotency_key": idempotency_key,
+                        "deduplicated": True,
+                    }
+            rows = self._trade_call(
+                market,
+                lambda ctx: ctx.place_order(
+                    price=rounded_price,
+                    qty=float(qty),
+                    code=code,
+                    trd_side=str(trd_side),
+                    order_type=str(order_type),
+                    trd_env=str(trd_env),
+                    acc_id=self._int(account_id, "account_id"),
+                    remark=order_remark,
+                    time_in_force=str(time_in_force),
+                    fill_outside_rth=bool(fill_outside_rth),
+                    session=str(session),
+                ),
+                read_only=False,
+            )
+            return {
+                "orders": rows,
+                "requested_price": requested_price,
+                "price": rounded_price,
+                "idempotency_key": idempotency_key,
+                "deduplicated": False,
+            }
+        except FutuAdapterError as exc:
+            raise _write_error(exc) from exc
 
     def modify_order(
         self,
@@ -656,28 +704,31 @@ class FutuOpenD:
         op: str = "NORMAL",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        self._require(order_id, "order_id")
-        requested_price = float(price) if price is not None else 0.0
-        rounded_price = round_price(market.upper(), requested_price)
-        rows = self._trade_call(
-            market,
-            lambda ctx: ctx.modify_order(
-                modify_order_op=str(op),
-                order_id=str(order_id),
-                qty=float(qty),
-                price=rounded_price,
-                trd_env=str(trd_env),
-                acc_id=self._int(account_id, "account_id"),
-            ),
-            read_only=False,
-        )
-        return {
-            "orders": rows,
-            "op": op,
-            "requested_price": requested_price,
-            "price": rounded_price,
-            "idempotency_key": idempotency_key,
-        }
+        try:
+            self._require(order_id, "order_id")
+            requested_price = float(price) if price is not None else 0.0
+            rounded_price = round_price(market.upper(), requested_price)
+            rows = self._trade_call(
+                market,
+                lambda ctx: ctx.modify_order(
+                    modify_order_op=str(op),
+                    order_id=str(order_id),
+                    qty=float(qty),
+                    price=rounded_price,
+                    trd_env=str(trd_env),
+                    acc_id=self._int(account_id, "account_id"),
+                ),
+                read_only=False,
+            )
+            return {
+                "orders": rows,
+                "op": op,
+                "requested_price": requested_price,
+                "price": rounded_price,
+                "idempotency_key": idempotency_key,
+            }
+        except FutuAdapterError as exc:
+            raise _write_error(exc) from exc
 
     def cancel_order(
         self,

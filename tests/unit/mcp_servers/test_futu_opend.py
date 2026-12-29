@@ -145,7 +145,7 @@ def test_list_accounts_uses_all_market_context_and_drops_sensitive_fields():
                 FakeDF(
                     [
                         {
-                            "acc_id": 18240127,
+                            "acc_id": 90000001,
                             "trd_env": "SIMULATE",
                             "acc_type": "MARGIN",
                             "sim_acc_type": "STOCK_AND_OPTION",
@@ -165,7 +165,7 @@ def test_list_accounts_uses_all_market_context_and_drops_sensitive_fields():
     rows = api.list_accounts()
     assert rows == [
         {
-            "acc_id": 18240127,
+            "acc_id": 90000001,
             "trd_env": "SIMULATE",
             "acc_type": "MARGIN",
             "sim_acc_type": "STOCK_AND_OPTION",
@@ -189,12 +189,12 @@ def test_account_info_forwards_filters_and_sanitizes_nan():
         }
     )
     api, _ = client(fake)
-    row = api.account_info(18240127, "SIMULATE", "US", currency="USD")
+    row = api.account_info(90000001, "SIMULATE", "US", currency="USD")
     assert row == {"total_assets": 783330.9, "risk_level": None}
     call = [c for c in calls if c[0] == "accinfo_query"][0]
     assert call[2] == {
         "trd_env": "SIMULATE",
-        "acc_id": 18240127,
+        "acc_id": 90000001,
         "refresh_cache": False,
         "currency": "USD",
     }
@@ -267,7 +267,7 @@ def test_market_snapshot_passes_codes_to_quote_context():
 @pytest.mark.parametrize(
     ("message", "code", "retryable"),
     [
-        ("ERROR. Nonexisting acc_id 18308541!", "not_found", False),
+        ("ERROR. Nonexisting acc_id 90000002!", "not_found", False),
         ("未知股票 NOPE_INVALID", "not_found", False),
         ("模拟交易不支持成交数据", "unsupported", False),
         ("Abnormal event timeout", "timeout", True),
@@ -321,8 +321,55 @@ def test_mutation_does_not_retry_login_required():
             1, "SIMULATE", "US", code="US.AAPL", trd_side="BUY", qty=1, price=1
         )
     assert err.value.code == "login_required"
-    assert err.value.retryable is True
+    assert err.value.retryable is False
     assert sleeps == []
+
+
+def test_write_timeout_is_outcome_unknown_and_never_retried():
+    import time as _time
+
+    fake, calls, _ = make_fake_futu(
+        {"place_order": lambda _k: (_time.sleep(0.2), (0, FakeDF([])))[1]}
+    )
+    api, sleeps = client(fake, timeout_seconds=0.03, login_retries=3)
+    with pytest.raises(FutuAdapterError) as err:
+        api.place_order(
+            90000001, "REAL", "US", code="US.AAPL", trd_side="BUY", qty=1, price=1
+        )
+    assert (err.value.code, err.value.retryable) == ("outcome_unknown", False)
+    assert sleeps == []
+    assert [c[0] for c in calls].count("place_order") == 1
+    assert [c[0] for c in calls].count("init") == 1
+
+
+def test_write_connection_error_is_outcome_unknown_not_retryable():
+    fake, calls, _ = make_fake_futu({"modify_order": (-1, "Connection lost")})
+    api, sleeps = client(fake, login_retries=3)
+    with pytest.raises(FutuAdapterError) as err:
+        api.modify_order(90000001, "REAL", "US", order_id="1", qty=1, price=10)
+    assert (err.value.code, err.value.retryable) == ("outcome_unknown", False)
+    assert sleeps == []
+    assert [c[0] for c in calls].count("modify_order") == 1
+
+
+def test_cancel_timeout_is_outcome_unknown_not_retryable():
+    fake, calls, _ = make_fake_futu({"modify_order": (-1, "Abnormal event timeout")})
+    api, sleeps = client(fake, login_retries=3)
+    with pytest.raises(FutuAdapterError) as err:
+        api.cancel_order(90000001, "REAL", "US", order_id="1", idempotency_key="k")
+    assert (err.value.code, err.value.retryable) == ("outcome_unknown", False)
+    assert sleeps == []
+    assert [c[0] for c in calls].count("modify_order") == 1
+
+
+def test_quote_login_required_backoff_sets_retry_after():
+    fake, _, _ = make_fake_futu({"get_market_snapshot": (-1, "login required")})
+    api, sleeps = client(fake, login_retries=2, login_backoff_base=0.5)
+    with pytest.raises(FutuAdapterError) as err:
+        api.market_snapshot(["US.AAPL"])
+    assert err.value.code == "login_required"
+    assert err.value.retry_after_seconds == 2.0
+    assert sleeps == [0.5, 1.0]
 
 
 def test_bounded_call_times_out_without_leaking_raw_exception():
@@ -368,7 +415,7 @@ def test_place_order_rounds_price_passes_env_and_forwards_idempotency_key():
     )
     api, _ = client(fake)
     result = api.place_order(
-        18240127,
+        90000001,
         "SIMULATE",
         "US",
         code="US.AAPL",
@@ -385,7 +432,7 @@ def test_place_order_rounds_price_passes_env_and_forwards_idempotency_key():
     assert call["trd_env"] == "SIMULATE"
     assert call["price"] == 100.13
     assert call["remark"] == "key-123"
-    assert call["acc_id"] == 18240127
+    assert call["acc_id"] == 90000001
 
 
 def test_place_order_passes_real_env_verbatim_without_policy():
@@ -397,6 +444,57 @@ def test_place_order_passes_real_env_verbatim_without_policy():
     call = [c for c in calls if c[0] == "place_order"][0][2]
     assert call["trd_env"] == "REAL"
     assert call["price"] == 300.0  # HK 0.2 tick band
+
+
+def test_place_order_dedupes_existing_remark_without_sending():
+    existing = {
+        "order_id": "old1",
+        "remark": "key-dup",
+        "price": 10.5,
+        "order_status": "SUBMITTED",
+    }
+    fake, calls, _ = make_fake_futu(
+        {
+            "order_list_query": (0, FakeDF([existing])),
+            "place_order": (0, FakeDF([{"order_id": "should-not-send"}])),
+        }
+    )
+    api, _ = client(fake)
+    result = api.place_order(
+        90000001,
+        "SIMULATE",
+        "US",
+        code="US.AAPL",
+        trd_side="BUY",
+        qty=1,
+        price=10.5,
+        idempotency_key="key-dup",
+    )
+    assert result["deduplicated"] is True
+    assert result["orders"] == [existing]
+    assert result["price"] == 10.5
+    assert [c[0] for c in calls].count("place_order") == 0
+    query = [c for c in calls if c[0] == "order_list_query"][0][2]
+    assert query["acc_id"] == 90000001
+    assert query["trd_env"] == "SIMULATE"
+
+
+def test_place_order_does_not_send_when_dedupe_check_fails():
+    fake, calls, _ = make_fake_futu({"order_list_query": (-1, "Connection lost")})
+    api, _ = client(fake)
+    with pytest.raises(FutuAdapterError) as err:
+        api.place_order(
+            90000001,
+            "SIMULATE",
+            "US",
+            code="US.AAPL",
+            trd_side="BUY",
+            qty=1,
+            price=1,
+            idempotency_key="key-x",
+        )
+    assert (err.value.code, err.value.retryable) == ("outcome_unknown", False)
+    assert [c[0] for c in calls].count("place_order") == 0
 
 
 def test_modify_and_cancel_use_modify_order_ops():
@@ -433,8 +531,16 @@ def test_mcp_tool_wraps_success_and_error_envelopes(monkeypatch):
     ok = futu_list_accounts()
     assert ok == {"ok": True, "data": [{"acc_id": 7, "trd_env": "SIMULATE"}]}
     failed = futu_place_order(
-        7, "SIMULATE", "US", code="US.AAPL", trd_side="BUY", qty=1, price=1
+        7,
+        "SIMULATE",
+        "US",
+        code="US.AAPL",
+        trd_side="BUY",
+        qty=1,
+        price=1,
+        idempotency_key="k9",
     )
     assert failed["ok"] is False
     assert failed["error"]["code"] == "unsupported"
     assert failed["error"]["retryable"] is False
+    assert failed["error"]["idempotency_key"] == "k9"
