@@ -129,6 +129,13 @@ def _fixture(tmp_path):
         tmp_path / "holding_rationale.jsonl",
         [
             {
+                "record_id": "hr-closed",
+                "kind": "closed_holding_review",
+                "work_id": "w2",
+                "binding": "b",
+                "value": json.dumps({"review": {"code": "US.AGNQ"}}),
+            },
+            {
                 "record_id": "hr1",
                 "kind": "strategy_fill",
                 "work_id": "w2",
@@ -150,7 +157,7 @@ def _fixture(tmp_path):
                         "huge": ["x" * 2000] * 100,
                     }
                 ),
-            }
+            },
         ],
     )
     _write(
@@ -220,7 +227,15 @@ def _fixture(tmp_path):
                 "reasons": "集中度过高，维持 watch",
                 "created_at": "2026-11-25T01:26:03+00:00",
                 "confidence": "0.62",
-            }
+            },
+            {
+                "judgment_id": "j-ctrl",
+                "plan_id": "pl1",
+                "decision": "watch",
+                "reasons": "受控样本：验证到期路径，不构成交易建议。",
+                "created_at": "2026-11-25T02:00:00+00:00",
+                "confidence": "0.50",
+            },
         ],
     )
     _write(
@@ -235,7 +250,17 @@ def _fixture(tmp_path):
                 "revision": 1,
                 "applicability": '{"conditions":[],"domains":[],"symbols":["HK.02800"]}',
                 "at": "2026-11-26T11:59:36Z",
-            }
+            },
+            {
+                "judgment_id": "j-ctrl",
+                "work_id": "w5",
+                "event_review_id": "evr2",
+                "candidate_id": "c2",
+                "asset_id": "a2",
+                "revision": 1,
+                "applicability": '{"conditions":[],"domains":[],"symbols":["HK.02800"]}',
+                "at": "2026-11-27T11:59:36Z",
+            },
         ],
     )
     _write(
@@ -283,13 +308,56 @@ def _fixture(tmp_path):
                         "suggestion": {"text": "建议 prune"},
                         "baseline_quote": {"price": 24.88},
                         "last_quote": {"price": 24.1},
+                        "resolution": {
+                            "baseline_quote": {"price": 24.88},
+                            "previous_quote": {"price": 24.28},
+                            "at": "2026-12-11T01:00:08Z",
+                        },
+                        "review": {
+                            "qualification": {
+                                "cases": [
+                                    {
+                                        "baseline_quote": {"price": 24.88},
+                                        "verdict": "wrong",
+                                    }
+                                ]
+                            }
+                        },
                         "condition": {"price": 24.2},
                         "created_at": "2026-12-08T02:01:38Z",
                         "due_at": "2026-12-13T02:01:38Z",
                         "revision": 3,
                     }
                 ),
-            }
+            },
+            {
+                "seed_id": "s-draft",
+                "state": "draft",
+                "value": json.dumps(
+                    {
+                        "seed_id": "s-draft",
+                        "code": "HK.00700",
+                        "direction": "up",
+                        "state": "draft",
+                        "thesis": "草稿假设",
+                        "suggestion": {"text": "继续观察"},
+                    }
+                ),
+            },
+            {
+                "seed_id": "s-shell",
+                "state": "insufficient",
+                "value": json.dumps(
+                    {
+                        "seed_id": "s-shell",
+                        "code": "HK.09988",
+                        "state": "insufficient",
+                        "thesis": "",
+                        "framework": "",
+                        "context": "",
+                    }
+                ),
+            },
         ],
     )
 
@@ -308,8 +376,8 @@ def test_every_mapped_table_becomes_an_item(tmp_path):
         "trading_principles": "principle",
         "strategy_parameters": "parameter",
         "trading_rule_thresholds": "constraint",
-        "strategy_allocations": "parameter",
-        "research_parameter_versions": "parameter",
+        "strategy_allocations": "note",
+        "research_parameter_versions": "note",
         "private_cases": "review",
         "holding_rationale": "review",
         "strategy_reviews": "review",
@@ -362,24 +430,36 @@ def test_specific_mappings(tmp_path):
         "operation_id": "op9",
     } in case.evidence
 
-    hr = _by_table(items, "holding_rationale")[0]
-    assert "US.AAPL" in hr.title and "fixed" in hr.title
+    hr = _by_table(items, "holding_rationale")
+    assert [it.source_id for it in hr] == ["hr1"]
+    assert "US.AAPL" in hr[0].title and "fixed" in hr[0].title
 
-    seed = _by_table(items, "living_seeds")[0]
+    judgment = {it.source_id: it for it in _by_table(items, "research_judgments")}
+    assert judgment["j1"].candidate is False
+    assert judgment["j-ctrl"].candidate is True
+
+    learning = {it.source_id: it for it in _by_table(items, "review_judgment_learning")}
+    assert learning["j2"].candidate is False
+    assert learning["j-ctrl"].candidate is True
+
+    seeds = {it.source_id: it for it in _by_table(items, "living_seeds")}
+    assert set(seeds) == {"s1", "s-draft"}  # empty insufficient shell dropped
+    seed = seeds["s1"]
     assert seed.structured["code"] == "HK.01810"
     assert seed.structured["rule"] == {"kind": "event_window", "hold_sessions": 5}
     assert seed.structured["status"] == "pending"
+    assert seed.candidate is False
     assert "短期动量可能延续" in seed.body
-    assert "baseline_quote" not in seed.structured
-    assert "last_quote" not in seed.structured
+    assert "baseline_quote" not in json.dumps(seed.structured)
+    assert "last_quote" not in json.dumps(seed.structured)
+    assert seeds["s-draft"].candidate is True
 
     trial = _by_table(items, "seed_trials")[0]
     assert trial.kind == "hypothesis"
     assert trial.structured["receipt"]["code"] == "US.MU"
     assert "US.MU" in trial.title
 
-    learning = _by_table(items, "review_judgment_learning")[0]
-    assert learning.structured["applicability"]["symbols"] == ["HK.02800"]
+    assert learning["j2"].structured["applicability"]["symbols"] == ["HK.02800"]
 
 
 def test_large_payloads_are_trimmed(tmp_path):
@@ -410,3 +490,79 @@ def test_action_decision_is_idempotent():
     approved = {"asset_id": "a", "approved": True}
     assert script._action(approved, as_candidate=False) == "skip"
     assert script._action(approved, as_candidate=True) == "skip"
+
+
+def test_unknown_kinds_raise(tmp_path):
+    _fixture(tmp_path)
+    try:
+        script.build_items(tmp_path, kinds=["review", "bogus"])
+    except ValueError as exc:
+        assert "bogus" in str(exc)
+    else:
+        raise AssertionError("unknown kind did not raise")
+
+
+def test_owner_id_is_required():
+    import asyncio
+
+    try:
+        asyncio.run(script._resolve_owner(""))
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("empty owner_id did not raise")
+
+
+def test_malformed_json_line_is_skipped(tmp_path):
+    _fixture(tmp_path)
+    with (tmp_path / "trading_principles.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write("{not json\n")
+    items = script.build_items(tmp_path, tables=["trading_principles"])
+    assert len(items) == 1
+
+
+def test_one_bad_item_does_not_abort_batch(tmp_path, monkeypatch):
+    import asyncio
+
+    _fixture(tmp_path)
+    items = script.build_items(tmp_path, tables=["trading_principles", "seed_trials"])
+    bad = items[0]
+
+    async def fake_existing(owner_id, scope):
+        if scope["source_table"] == bad.source_table:
+            raise RuntimeError("boom")
+        return None
+
+    monkeypatch.setattr(script, "_existing_asset", fake_existing)
+
+    stats = asyncio.run(script.import_items("u1", items, dry_run=True))
+    assert stats["principle"]["failed"] == 1
+    assert stats["hypothesis"]["create"] == 1
+
+
+def test_candidate_item_stays_skip_when_existing_candidate(monkeypatch):
+    import asyncio
+
+    item = script.Item(
+        source_table="research_judgments",
+        source_id="j-ctrl",
+        kind="review",
+        title="t",
+        body="b",
+        structured={},
+        evidence=[],
+        candidate=True,
+    )
+
+    async def fake_existing(owner_id, scope):
+        return {"asset_id": "a", "approved": False}
+
+    monkeypatch.setattr(script, "_existing_asset", fake_existing)
+    stats = asyncio.run(script.import_items("u1", [item], dry_run=True))
+    assert stats["review"] == {
+        "create": 0,
+        "candidate": 0,
+        "approve": 0,
+        "skip": 1,
+        "failed": 0,
+    }

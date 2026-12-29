@@ -65,9 +65,23 @@ async def test_import_is_idempotent_and_approves_as_owner(tmp_path, seed_user):
 
     # Re-running creates nothing and approves nothing.
     second = await script.import_items(owner, items)
-    assert second["principle"] == {"create": 0, "approve": 0, "skip": 1}
-    assert second["constraint"] == {"create": 0, "approve": 0, "skip": 1}
-    assert await script._resolve_owner(None) == owner
+    assert second["principle"] == {
+        "create": 0,
+        "candidate": 0,
+        "approve": 0,
+        "skip": 1,
+        "failed": 0,
+    }
+    assert second["constraint"] == {
+        "create": 0,
+        "candidate": 0,
+        "approve": 0,
+        "skip": 1,
+        "failed": 0,
+    }
+    assert await script._resolve_owner(owner) == owner
+    with pytest.raises(SystemExit):
+        await script._resolve_owner("")
 
 
 async def test_candidate_then_approve_does_not_duplicate(tmp_path, seed_user):
@@ -89,11 +103,23 @@ async def test_candidate_then_approve_does_not_duplicate(tmp_path, seed_user):
     assert await service.list_assets(owner, kinds=["constraint"]) == []
 
     upgraded = await script.import_items(owner, items, as_candidate=False)
-    assert upgraded["constraint"] == {"create": 0, "approve": 1, "skip": 0}
+    assert upgraded["constraint"] == {
+        "create": 0,
+        "candidate": 0,
+        "approve": 1,
+        "skip": 0,
+        "failed": 0,
+    }
     active = await service.list_assets(owner, kinds=["constraint"])
     assert len(active) == 1
     assert active[0]["version"]["approved_by"] == owner
 
     # Dry-run never writes and still reports skips for existing assets.
     dry = await script.import_items(owner, items, dry_run=True)
-    assert dry["constraint"] == {"create": 0, "approve": 0, "skip": 1}
+    assert dry["constraint"] == {
+        "create": 0,
+        "candidate": 0,
+        "approve": 0,
+        "skip": 1,
+        "failed": 0,
+    }

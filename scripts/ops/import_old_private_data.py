@@ -20,26 +20,37 @@ strategy_parameters                parameter    one asset per strategy class; th
                                                 ``updated_at``
 trading_rule_thresholds            constraint   rule/value/updated_at; threshold values are
                                                 operating constraints a strategy must obey
-strategy_allocations               parameter    one asset per allocation version snapshot;
+strategy_allocations               note         historical allocation snapshots (not
+                                                ``parameter``: that kind is a constraint);
                                                 ``parameters`` JSON parsed; id includes
                                                 strategy+version+market+day+account_key
-research_parameter_versions        parameter    research parameter version: subject, parsed
-                                                parameters/before/after, reason, basis
+research_parameter_versions        note         historical research parameter version:
+                                                subject, parsed parameters/before/after,
+                                                reason, basis
 private_cases                      review       payload parsed; title = code/rule/observed;
                                                 evidence carries work_id/operation_id
-holding_rationale                  review       code/rule/side/session summary; value parsed
+holding_rationale                  review       code/rule/side/session summary; value parsed;
+                                                ``closed_holding_review`` rows are skipped
+                                                (their payload is the same review already
+                                                imported from ``private_cases``)
 strategy_reviews                   review       observation.assessment as body; value parsed
 execution_reports                  review       instruction/status summary; binding+value
 execution_reviews                  review       verdict + one_line_reason; value parsed
-research_judgments                 review       decision in title; reasons as body
-review_judgment_learning           review       links to event review/candidate/asset
+research_judgments                 review       decision in title; reasons as body;
+                                                controlled samples ("受控样本"/"非市场事实")
+                                                are imported as candidates, not active
+review_judgment_learning           review       links to event review/candidate/asset;
+                                                candidate when it references a controlled
+                                                research judgment
 seed_trials                        hypothesis   receipt JSON in structured (result/admission);
                                                 title = code/rule/frozen
 living_seeds                       hypothesis   thesis/framework/context/suggestion.text as
                                                 body; structured keeps code, rule
-                                                (backtest.rule), status (state), quotes
-                                                dropped; baseline_quote/last_quote are
-                                                market cache and not imported
+                                                (backtest.rule), status (state); baseline_quote/
+                                                last_quote are market cache and stripped at
+                                                every depth. Rows without any body text are
+                                                skipped (shells); draft/insufficient states are
+                                                imported as candidates, pending/failed as active
 =================================  ===========  ==========================================
 
 Skipped on purpose (not owner private knowledge assets):
@@ -60,22 +71,24 @@ A re-run looks up that scope containment and skips an already-approved asset
 unapproved by an earlier ``--as-candidate`` run and the script now runs in
 approve mode, that candidate is approved instead of duplicated.
 
-Owner: assets belong to one user (``owner_id`` = ``users.user_id``). Pass
-``--owner-id`` explicitly; without it the script picks the most recently
-logged-in user (``last_login_at DESC NULLS LAST, created_at DESC``) and logs
-the choice. The owner must already exist in ``users``.
+Owner: assets belong to one user (``owner_id`` = ``users.user_id``).
+``--owner-id`` is required; the owner must already exist in ``users``.
 
 Usage:
-    uv run python scripts/ops/import_old_private_data.py --dry-run
+    uv run python scripts/ops/import_old_private_data.py --owner-id <user_id> --dry-run
     uv run python scripts/ops/import_old_private_data.py --owner-id <user_id>
     uv run python scripts/ops/import_old_private_data.py --owner-id <user_id> --kinds review,hypothesis
-    uv run python scripts/ops/import_old_private_data.py --src D:/Aodink-import --tables trading_principles --as-candidate
-    uv run python scripts/ops/import_old_private_data.py --dsn postgresql://...   # default DB_* env
+    uv run python scripts/ops/import_old_private_data.py --owner-id <user_id> --src D:/Aodink-import --tables trading_principles --as-candidate
+    uv run python scripts/ops/import_old_private_data.py --owner-id <user_id> --dsn postgresql://...
 
-Default mode approves as the owner (approved_by = owner_id, created_by = owner);
-``--as-candidate`` leaves every asset as a candidate for the owner to review.
-``--dry-run`` connects, resolves the owner and counts what would happen, but
-writes nothing.
+Approval: default approves substantive items as the owner (approved_by =
+owner_id, created_by = owner). Items flagged as unverified by the mapping
+(controlled-sample research judgments and the learnings that reference them,
+draft/insufficient living seeds) stay candidates by default and are never
+auto-approved on a re-run; ``--as-candidate`` leaves every asset as a
+candidate for the owner to review. ``--dry-run`` connects, validates the
+owner and counts what would happen, but writes nothing. One bad record is
+logged and counted as ``failed`` without aborting the batch.
 """
 
 from __future__ import annotations
@@ -104,6 +117,12 @@ _TRIM_DEPTH = 4
 _TRIM_ITEMS = 20
 _TRIM_STR = 1000
 _NULLISH = (None, "None", "null")
+#: Rough markers of synthetic/controlled samples (not market knowledge).
+_CONTROLLED_MARKERS = ("受控样本", "非市场事实")
+#: Living-seed states that are unverified claims: import as candidates.
+_SEED_CANDIDATE_STATES = ("draft", "insufficient")
+#: Market-cache keys stripped from any nested JSON.
+_QUOTE_KEYS = ("baseline_quote", "last_quote")
 
 #: Source table order: defines processing order and the default set.
 SOURCE_TABLES = (
@@ -135,6 +154,8 @@ class Item:
     body: str
     structured: dict[str, Any]
     evidence: list[dict[str, Any]]
+    #: True when the row is unverified/controlled: create as candidate, never auto-approve.
+    candidate: bool = False
 
 
 def _s(value: Any) -> str:
@@ -184,6 +205,19 @@ def _trim(value: Any, depth: int = 0) -> Any:
     return value
 
 
+def _strip_keys(value: Any, keys: tuple[str, ...]) -> Any:
+    """Recursively drop market-cache keys from nested JSON (e.g. resolution/review)."""
+    if isinstance(value, dict):
+        return {str(k): _strip_keys(v, keys) for k, v in value.items() if k not in keys}
+    if isinstance(value, list):
+        return [_strip_keys(v, keys) for v in value]
+    return value
+
+
+def _is_controlled(text: str) -> bool:
+    return any(marker in text for marker in _CONTROLLED_MARKERS)
+
+
 def _evidence(table: str, source_id: Any, **extra: Any) -> list[dict[str, Any]]:
     entry: dict[str, Any] = {"source": "aodink", "table": table, "id": _s(source_id)}
     entry.update({k: _s(v) for k, v in extra.items() if _s(v)})
@@ -199,6 +233,7 @@ def _item(
     body: str,
     structured: dict[str, Any],
     evidence: list[dict[str, Any]] | None = None,
+    candidate: bool = False,
 ) -> Item:
     return Item(
         source_table=table,
@@ -208,6 +243,7 @@ def _item(
         body=_clip_body(body),
         structured=_trim(structured),
         evidence=evidence or _evidence(table, source_id),
+        candidate=candidate,
     )
 
 
@@ -312,7 +348,7 @@ def _allocations(rows: list[dict], _src: Path) -> list[Item]:
             _item(
                 table,
                 sid,
-                kind="parameter",
+                kind="note",
                 title=f"策略分配参数: {strategy} v{version} {market} {session_day}",
                 body=(
                     f"策略 {strategy}（{market}/{_s(r.get('currency'))}）第 {version} 版资金分配参数，"
@@ -348,7 +384,7 @@ def _research_params(rows: list[dict], _src: Path) -> list[Item]:
             _item(
                 table,
                 vid,
-                kind="parameter",
+                kind="note",
                 title=f"研究参数版本: {subject_id} ({subject_kind})",
                 body=body or f"研究参数版本 {vid}（{subject_kind}: {subject_id}）",
                 structured={
@@ -424,6 +460,9 @@ def _holding_rationale(rows: list[dict], _src: Path) -> list[Item]:
     table = "holding_rationale"
     out = []
     for r in rows:
+        # Closed reviews duplicate the private_cases row (same payload, no top-level fields).
+        if _s(r.get("kind")) == "closed_holding_review":
+            continue
         v = _json(r.get("value"), {})
         if not isinstance(v, dict):
             v = {}
@@ -579,6 +618,10 @@ def _execution_reviews(rows: list[dict], _src: Path) -> list[Item]:
     return out
 
 
+def _is_controlled_judgment(r: dict) -> bool:
+    return _is_controlled(f"{_s(r.get('decision'))} {_s(r.get('reasons'))}")
+
+
 def _research_judgments(rows: list[dict], _src: Path) -> list[Item]:
     table = "research_judgments"
     out = []
@@ -596,18 +639,34 @@ def _research_judgments(rows: list[dict], _src: Path) -> list[Item]:
                 body=reasons or f"研究判读 {sid}（{decision}）",
                 structured={str(k): v for k, v in r.items()},
                 evidence=_evidence(table, sid, plan_id=r.get("plan_id")),
+                candidate=_is_controlled_judgment(r),
             )
         )
     return out
 
 
-def _review_judgment_learning(rows: list[dict], _src: Path) -> list[Item]:
+def _controlled_judgment_ids(src: Path) -> set[str]:
+    path = src / "research_judgments.jsonl"
+    if not path.exists():
+        return set()
+    return {
+        _s(r.get("judgment_id"))
+        for r in _read_jsonl(path)
+        if _is_controlled_judgment(r)
+    }
+
+
+def _review_judgment_learning(rows: list[dict], src: Path) -> list[Item]:
     table = "review_judgment_learning"
+    controlled = _controlled_judgment_ids(src)
     out = []
     for r in rows:
         sid = _s(r.get("judgment_id"))
         at = _s(r.get("at"))
         applicability = _json(r.get("applicability"), {})
+        candidate = sid in controlled or _is_controlled(
+            json.dumps(r, ensure_ascii=False)
+        )
         out.append(
             _item(
                 table,
@@ -629,6 +688,7 @@ def _review_judgment_learning(rows: list[dict], _src: Path) -> list[Item]:
                     event_review_id=r.get("event_review_id"),
                     candidate_id=r.get("candidate_id"),
                 ),
+                candidate=candidate,
             )
         )
     return out
@@ -703,35 +763,43 @@ def _living_seeds(rows: list[dict], _src: Path) -> list[Item]:
             )
             if x
         )
+        if not body:
+            # Shell seed (no thesis/framework/context/suggestion text): skip.
+            continue
+        structured = _strip_keys(
+            {
+                "seed_id": sid,
+                "code": code,
+                "rule": rule,
+                "status": state,
+                "direction": direction,
+                "privilege": v.get("privilege"),
+                "created_at": _s(v.get("created_at")),
+                "due_at": _s(v.get("due_at")),
+                "revision": v.get("revision"),
+                "source": v.get("source"),
+                "condition": v.get("condition"),
+                "thesis": thesis,
+                "framework": framework,
+                "framework_refs": v.get("framework_refs"),
+                "suggestion": v.get("suggestion"),
+                "resolution": v.get("resolution"),
+                "review": v.get("review"),
+                "backtest": v.get("backtest"),
+                "catalyst_model": v.get("catalyst_model"),
+            },
+            _QUOTE_KEYS,
+        )
         out.append(
             _item(
                 table,
                 sid,
                 kind="hypothesis",
                 title=f"活性种子: {code} {direction} {framework or thesis}",
-                body=body or f"活性种子 {sid}（{code}，{state}）",
-                structured={
-                    "seed_id": sid,
-                    "code": code,
-                    "rule": rule,
-                    "status": state,
-                    "direction": direction,
-                    "privilege": v.get("privilege"),
-                    "created_at": _s(v.get("created_at")),
-                    "due_at": _s(v.get("due_at")),
-                    "revision": v.get("revision"),
-                    "source": v.get("source"),
-                    "condition": v.get("condition"),
-                    "thesis": thesis,
-                    "framework": framework,
-                    "framework_refs": v.get("framework_refs"),
-                    "suggestion": v.get("suggestion"),
-                    "resolution": v.get("resolution"),
-                    "review": v.get("review"),
-                    "backtest": v.get("backtest"),
-                    "catalyst_model": v.get("catalyst_model"),
-                },
+                body=body,
+                structured=structured,
                 evidence=_evidence(table, sid, code=code),
+                candidate=state in _SEED_CANDIDATE_STATES,
             )
         )
     return out
@@ -761,10 +829,19 @@ LOADERS: dict[str, Callable[[list[dict], Path], list[Item]]] = {
 def _read_jsonl(path: Path) -> list[dict]:
     rows: list[dict] = []
     with path.open(encoding="utf-8") as fh:
-        for line in fh:
+        for lineno, line in enumerate(fh, 1):
             line = line.strip()
-            if line:
-                rows.append(json.loads(line))
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                logger.warning("skip malformed JSON in %s:%d", path, lineno)
+                continue
+            if not isinstance(row, dict):
+                logger.warning("skip non-object JSON in %s:%d", path, lineno)
+                continue
+            rows.append(row)
     return rows
 
 
@@ -792,6 +869,15 @@ def build_items(
 ) -> list[Item]:
     """Map every selected export table into private-asset items (no DB access)."""
     wanted_kinds = set(kinds) if kinds else None
+    if wanted_kinds is not None:
+        from src.server.services.private_assets import KINDS
+
+        unknown = sorted(wanted_kinds - set(KINDS))
+        if unknown:
+            raise ValueError(
+                f"unknown --kinds value(s): {', '.join(unknown)}; "
+                f"valid kinds: {', '.join(KINDS)}"
+            )
     items: list[Item] = []
     for table in _iter_tables(src, tables):
         rows = _read_jsonl(src / f"{table}.jsonl")
@@ -839,28 +925,18 @@ async def _existing_asset(owner_id: str, scope: dict[str, Any]) -> dict | None:
         return await cur.fetchone()
 
 
-async def _resolve_owner(owner_id: str | None) -> str:
+async def _resolve_owner(owner_id: str) -> str:
+    if not owner_id:
+        raise SystemExit("--owner-id is required")
     from psycopg.rows import dict_row
 
     from src.server.database.pool import get_db_connection
 
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-        if owner_id:
-            await cur.execute(
-                "SELECT user_id FROM users WHERE user_id = %s", (owner_id,)
-            )
-            row = await cur.fetchone()
-            if row is None:
-                raise SystemExit(f"owner_id {owner_id!r} is not in users")
-            return str(row["user_id"])
-        await cur.execute(
-            "SELECT user_id FROM users "
-            "ORDER BY last_login_at DESC NULLS LAST, created_at DESC LIMIT 1"
-        )
+        await cur.execute("SELECT user_id FROM users WHERE user_id = %s", (owner_id,))
         row = await cur.fetchone()
     if row is None:
-        raise SystemExit("no users in the database; pass --owner-id")
-    logger.info("no --owner-id given; using latest user %s", row["user_id"])
+        raise SystemExit(f"owner_id {owner_id!r} is not in users")
     return str(row["user_id"])
 
 
@@ -876,29 +952,52 @@ async def import_items(
 
     stats: dict[str, dict[str, int]] = {}
     for item in items:
-        bucket = stats.setdefault(item.kind, {"create": 0, "approve": 0, "skip": 0})
-        scope = _scope(item)
-        existing = await _existing_asset(owner_id, scope)
-        action = _action(existing, as_candidate=as_candidate)
-        bucket[action] += 1
-        if dry_run or action == "skip":
-            continue
-        if action == "approve":
-            await service.approve(owner_id, existing["asset_id"], approved_by=owner_id)
-            continue
-        created = await service.create_proposal(
-            owner_id,
-            created_by="owner",
-            kind=item.kind,
-            title=item.title,
-            body=item.body,
-            structured=item.structured,
-            evidence=item.evidence,
-            scope=scope,
-            change_reason=f"imported from old Aodink export: {item.source_table}/{item.source_id}",
+        bucket = stats.setdefault(
+            item.kind,
+            {"create": 0, "candidate": 0, "approve": 0, "skip": 0, "failed": 0},
         )
-        if not as_candidate:
-            await service.approve(owner_id, created["asset_id"], approved_by=owner_id)
+        try:
+            scope = _scope(item)
+            existing = await _existing_asset(owner_id, scope)
+            candidate = as_candidate or item.candidate
+            action = _action(existing, as_candidate=candidate)
+            if dry_run or action == "skip":
+                bucket[action] += 1
+                if action == "create" and candidate:
+                    bucket["candidate"] += 1
+                continue
+            if action == "approve":
+                await service.approve(
+                    owner_id, existing["asset_id"], approved_by=owner_id
+                )
+                bucket["approve"] += 1
+                continue
+            created = await service.create_proposal(
+                owner_id,
+                created_by="owner",
+                kind=item.kind,
+                title=item.title,
+                body=item.body,
+                structured=item.structured,
+                evidence=item.evidence,
+                scope=scope,
+                change_reason=f"imported from old Aodink export: {item.source_table}/{item.source_id}",
+            )
+            bucket["create"] += 1
+            if candidate:
+                bucket["candidate"] += 1
+            else:
+                await service.approve(
+                    owner_id, created["asset_id"], approved_by=owner_id
+                )
+        except Exception:
+            bucket["failed"] += 1
+            logger.exception(
+                "failed %s/%s (kind=%s); continuing",
+                item.source_table,
+                item.source_id,
+                item.kind,
+            )
     return stats
 
 
@@ -920,29 +1019,35 @@ async def _run(args: argparse.Namespace) -> int:
     for kind in sorted(stats):
         c = stats[kind]
         logger.info(
-            "%-12s %s=%d  %s=%d  skipped=%d",
+            "%-12s %s=%d (candidate=%d)  %s=%d  skipped=%d  failed=%d",
             kind,
             verb,
             c["create"],
+            c["candidate"],
             verb_existing,
             c["approve"],
             c["skip"],
+            c["failed"],
         )
     totals = {
-        k: sum(c[k] for c in stats.values()) for k in ("create", "approve", "skip")
+        k: sum(c[k] for c in stats.values())
+        for k in ("create", "candidate", "approve", "skip", "failed")
     }
     logger.info(
-        "total: %s=%d  %s=%d  skipped=%d  (owner=%s, candidate=%s, dry_run=%s)",
+        "total: %s=%d (candidate=%d)  %s=%d  skipped=%d  failed=%d"
+        "  (owner=%s, candidate=%s, dry_run=%s)",
         verb,
         totals["create"],
+        totals["candidate"],
         verb_existing,
         totals["approve"],
         totals["skip"],
+        totals["failed"],
         owner_id,
         args.as_candidate,
         args.dry_run,
     )
-    return 0
+    return 1 if totals["failed"] else 0
 
 
 def _split(raw: str | None) -> list[str] | None:
@@ -956,7 +1061,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     parser.add_argument("--src", default=DEFAULT_SRC, help="export directory (JSONL)")
     parser.add_argument(
-        "--owner-id", help="owner user_id; defaults to the latest-login user"
+        "--owner-id",
+        required=True,
+        help="owner user_id (required; must exist in users)",
     )
     parser.add_argument("--kinds", help="comma-separated asset kinds to import")
     parser.add_argument(
