@@ -155,6 +155,16 @@ _CONNECTION_HINTS = (
     "abnormal event timeout",
 )
 _LOGIN_HINTS = ("login_required", "login required", "未登录", "登录", "unlock", "解锁")
+_QUOTA_HINTS = ("额度", "quota")
+_NOT_SUBSCRIBED_HINTS = ("请先订阅", "未订阅", "not subscribed", "subscribe")
+_NO_RIGHTS_HINTS = (
+    "没有权限",
+    "无权限",
+    "no_rights",
+    "no rights",
+    "not authorized",
+    "permission",
+)
 _UNSUPPORTED_HINTS = ("不支持", "not support", "unsupported")
 _NOT_FOUND_HINTS = ("unknown stock", "未知股票", "nonexisting", "not exist", "不存在")
 _INVALID_HINTS = (
@@ -194,6 +204,12 @@ def classify_error(message: str, ret_code: int | None = None) -> FutuAdapterErro
         )
     if any(h in lowered for h in _UNSUPPORTED_HINTS):
         return FutuAdapterError("unsupported", text, ret_code=ret_code)
+    if any(h in lowered for h in _QUOTA_HINTS):
+        return FutuAdapterError("quota_exhausted", text, ret_code=ret_code)
+    if any(h in lowered for h in _NOT_SUBSCRIBED_HINTS):
+        return FutuAdapterError("not_subscribed", text, ret_code=ret_code)
+    if any(h in lowered for h in _NO_RIGHTS_HINTS):
+        return FutuAdapterError("no_rights", text, ret_code=ret_code)
     if any(h in lowered for h in _NOT_FOUND_HINTS):
         return FutuAdapterError("not_found", text, ret_code=ret_code)
     if any(h in lowered for h in _REJECT_HINTS):
@@ -393,8 +409,14 @@ class FutuOpenD:
                 )
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def _quote_call(self, invoke: Callable[[Any], Any]) -> list[dict[str, Any]]:
+    def _quote_call(
+        self,
+        invoke: Callable[[Any], Any],
+        *,
+        settle: Callable[[Any], Any] | None = None,
+    ) -> Any:
         futu = self._futu()
+        settle_fn = settle or self._settle
 
         def once() -> Any:
             def in_ctx() -> Any:
@@ -410,7 +432,7 @@ class FutuOpenD:
 
         for attempt in range(self.config.login_retries + 1):
             try:
-                return self._settle(once())
+                return settle_fn(once())
             except FutuAdapterError as exc:
                 if exc.code != "login_required" or attempt >= self.config.login_retries:
                     if exc.code == "login_required":
@@ -423,7 +445,7 @@ class FutuOpenD:
                 )
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def _settle(self, result: Any) -> list[dict[str, Any]]:
+    def _settle_payload(self, result: Any) -> Any:
         if not isinstance(result, tuple) or len(result) < 2:
             raise FutuAdapterError(
                 "source_error", f"unexpected OpenD return: {result!r}"
@@ -433,7 +455,10 @@ class FutuOpenD:
             raise classify_error(
                 str(data), ret_code=int(ret) if isinstance(ret, int) else None
             )
-        return _records(data)
+        return data
+
+    def _settle(self, result: Any) -> list[dict[str, Any]]:
+        return _records(self._settle_payload(result))
 
     @staticmethod
     def _int(value: Any, name: str) -> int:
@@ -607,6 +632,206 @@ class FutuOpenD:
         if not requested:
             raise FutuAdapterError("invalid_argument", "codes is required")
         return self._quote_call(lambda ctx: ctx.get_market_snapshot(requested))
+
+    # -- history, options, screeners ---------------------------------------
+
+    def history_kl_quota(self, detail: bool = True) -> dict[str, Any]:
+        """History-K-line quota for this account: used, remain, and detail rows.
+
+        OpenD counts quota per symbol per week; a symbol already `used` this
+        week costs nothing to request again.
+        """
+        data = self._quote_call(
+            lambda ctx: ctx.get_history_kl_quota(get_detail=bool(detail)),
+            settle=self._settle_payload,
+        )
+        used, remain, rows = (
+            data if isinstance(data, tuple) and len(data) >= 3 else (None, None, ())
+        )
+        return {
+            "used": _clean(used),
+            "remain": _clean(remain),
+            "detail": _records(rows) if detail else [],
+        }
+
+    def history_kline(
+        self,
+        code: str,
+        start: str,
+        end: str,
+        ktype: str = "K_DAY",
+        autype: str = "QFQ",
+        *,
+        page_size: int = 1000,
+    ) -> list[dict[str, Any]]:
+        """All bars in [start, end], following OpenD's page key to the end.
+
+        ``autype`` is case-insensitive (``QFQ`` -> OpenD's ``qfq``).
+        """
+        code = self._require(code, "code")
+        self._require(start, "start")
+        self._require(end, "end")
+        max_count = max(1, min(self._int(page_size, "page_size"), 1000))
+
+        def fetch(ctx: Any) -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            page_key: Any = None
+            seen: set[Any] = set()
+            while True:
+                res = ctx.request_history_kline(
+                    code=code,
+                    start=start,
+                    end=end,
+                    ktype=str(ktype),
+                    autype=str(autype).lower(),
+                    max_count=max_count,
+                    page_req_key=page_key,
+                )
+                if not isinstance(res, tuple) or len(res) < 2:
+                    raise FutuAdapterError(
+                        "source_error", f"unexpected OpenD return: {res!r}"
+                    )
+                ret, data = res[0], res[1]
+                if ret != 0:
+                    raise classify_error(
+                        str(data), ret_code=int(ret) if isinstance(ret, int) else None
+                    )
+                rows.extend(_records(data))
+                page_key = res[2] if len(res) > 2 else None
+                if not page_key or page_key in seen:
+                    return rows
+                seen.add(page_key)
+
+        return self._quote_call(fetch, settle=lambda value: value)
+
+    def cur_kline(
+        self,
+        code: str,
+        num: int = 100,
+        ktype: str = "K_DAY",
+        autype: str = "QFQ",
+    ) -> list[dict[str, Any]]:
+        """Most recent ``num`` bars (max 1000); subscribes for this call only.
+
+        A failed subscription is reported as its classified error, not hidden
+        behind the later unsubscribed read error.
+        """
+        code = self._require(code, "code")
+        count = max(1, min(self._int(num, "num"), 1000))
+
+        def fetch(ctx: Any) -> Any:
+            sub = ctx.subscribe([code], [str(ktype)])
+            if isinstance(sub, tuple) and len(sub) >= 2 and sub[0] != 0:
+                raise classify_error(
+                    str(sub[1]),
+                    ret_code=int(sub[0]) if isinstance(sub[0], int) else None,
+                )
+            return ctx.get_cur_kline(
+                code=code,
+                num=count,
+                ktype=str(ktype),
+                autype=str(autype).lower(),
+            )
+
+        return self._quote_call(fetch)
+
+    def option_expiration_date(
+        self,
+        code: str,
+        start: str | None = None,
+        end: str | None = None,
+        *,
+        index_option_type: str = "NORMAL",
+    ) -> list[dict[str, Any]]:
+        """Option expiry dates for an underlying, optionally filtered to [start, end].
+
+        OpenD returns the whole expiry list; start/end filter strike_time here.
+        """
+        code = self._require(code, "code")
+        rows = self._quote_call(
+            lambda ctx: ctx.get_option_expiration_date(
+                code=code, index_option_type=str(index_option_type)
+            )
+        )
+        return [
+            row
+            for row in rows
+            if (not start or str(row.get("strike_time", "")) >= start)
+            and (not end or str(row.get("strike_time", "")) <= end)
+        ]
+
+    def option_chain(
+        self,
+        code: str,
+        start: str | None = None,
+        end: str | None = None,
+        option_type: str = "ALL",
+        *,
+        index_option_type: str = "NORMAL",
+    ) -> list[dict[str, Any]]:
+        """Option chain contracts for an underlying; start/end are expiry dates."""
+        code = self._require(code, "code")
+        return self._quote_call(
+            lambda ctx: ctx.get_option_chain(
+                code=code,
+                index_option_type=str(index_option_type),
+                start=start,
+                end=end,
+                option_type=str(option_type),
+            )
+        )
+
+    def option_quote(self, legs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Quotes for option legs ``{"code", "action", "quantity"}`` (action BUY/SELL)."""
+        if not legs:
+            raise FutuAdapterError("invalid_argument", "legs is required")
+        futu = self._futu()
+        parsed = []
+        for leg in legs:
+            row = leg if isinstance(leg, dict) else {}
+            obj = futu.OptionStrategyLeg()
+            obj.code = self._require(row.get("code"), "legs[].code")
+            obj.action = self._require(row.get("action") or "BUY", "legs[].action")
+            try:
+                obj.quantity = float(row.get("quantity", 1))
+            except (TypeError, ValueError) as exc:
+                raise FutuAdapterError(
+                    "invalid_argument", "legs[].quantity must be a number"
+                ) from exc
+            if obj.quantity <= 0:
+                raise FutuAdapterError(
+                    "invalid_argument", "legs[].quantity must be positive"
+                )
+            parsed.append(obj)
+        return self._quote_call(lambda ctx: ctx.get_option_quote(parsed))
+
+    def market_state(self, codes: Sequence[str]) -> list[dict[str, Any]]:
+        """Trading state of each market for the given securities."""
+        requested = [str(c) for c in codes if str(c).strip()]
+        if not requested:
+            raise FutuAdapterError("invalid_argument", "codes is required")
+        return self._quote_call(lambda ctx: ctx.get_market_state(requested))
+
+    def stock_filter(
+        self,
+        market: str,
+        *,
+        filter_list: Sequence[Any] | None = None,
+        plate_code: str | None = None,
+        begin: int = 0,
+        num: int = 200,
+    ) -> list[dict[str, Any]]:
+        """OpenD stock screener (get_stock_filter) over a market or plate."""
+        market = self._require(market, "market")
+        kwargs: dict[str, Any] = {
+            "market": market,
+            "filter_list": list(filter_list or ()),
+            "begin": self._int(begin, "begin"),
+            "num": self._int(num, "num"),
+        }
+        if plate_code:
+            kwargs["plate_code"] = plate_code
+        return self._quote_call(lambda ctx: ctx.get_stock_filter(**kwargs))
 
     # -- orders ------------------------------------------------------------
 

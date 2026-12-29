@@ -544,3 +544,214 @@ def test_mcp_tool_wraps_success_and_error_envelopes(monkeypatch):
     assert failed["error"]["code"] == "unsupported"
     assert failed["error"]["retryable"] is False
     assert failed["error"]["idempotency_key"] == "k9"
+
+
+# --- history / quota / options ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("message", "code", "retryable"),
+    [
+        ("历史K线额度已用完", "quota_exhausted", False),
+        ("quota exceeded for this week", "quota_exhausted", False),
+        ("请求获取实时K线接口前，请先订阅KL_Day数据", "not_subscribed", False),
+        ("该账号没有权限查看该行情", "no_rights", False),
+    ],
+)
+def test_classify_error_history_codes(message, code, retryable):
+    err = classify_error(message, ret_code=-1)
+    assert (err.code, err.retryable) == (code, retryable)
+
+
+def test_history_kl_quota_reads_used_remain_and_detail():
+    fake, calls, _ = make_fake_futu(
+        {
+            "get_history_kl_quota": (
+                0,
+                (232, 68, [{"code": "HK.00700", "name": "腾讯控股"}]),
+            )
+        }
+    )
+    api, _ = client(fake)
+    assert api.history_kl_quota() == {
+        "used": 232,
+        "remain": 68,
+        "detail": [{"code": "HK.00700", "name": "腾讯控股"}],
+    }
+    assert api.history_kl_quota(detail=False)["detail"] == []
+    asks = [c[2]["get_detail"] for c in calls if c[0] == "get_history_kl_quota"]
+    assert asks == [True, False]
+
+
+def test_history_kline_follows_page_key_until_none():
+    pages = [
+        (
+            0,
+            FakeDF([{"code": "HK.00700", "time_key": "2026-12-01 00:00:00"}]),
+            "page-2",
+        ),
+        (
+            0,
+            FakeDF([{"code": "HK.00700", "time_key": "2026-12-02 00:00:00"}]),
+            None,
+        ),
+    ]
+
+    def request(_kwargs):
+        return pages.pop(0)
+
+    fake, calls, _ = make_fake_futu({"request_history_kline": request})
+    api, _ = client(fake)
+    rows = api.history_kline("HK.00700", "2026-12-01", "2026-12-05")
+    assert [r["time_key"] for r in rows] == [
+        "2026-12-01 00:00:00",
+        "2026-12-02 00:00:00",
+    ]
+    asks = [c[2] for c in calls if c[0] == "request_history_kline"]
+    assert [a["page_req_key"] for a in asks] == [None, "page-2"]
+    assert all(a["max_count"] == 1000 for a in asks)
+    assert asks[0]["ktype"] == "K_DAY" and asks[0]["autype"] == "qfq"
+
+
+def test_history_kline_surfaces_quota_error():
+    fake, _, _ = make_fake_futu({"request_history_kline": (-1, "历史K线额度已用完")})
+    api, _ = client(fake)
+    with pytest.raises(FutuAdapterError) as err:
+        api.history_kline("HK.00700", "2026-12-01", "2026-12-05")
+    assert err.value.code == "quota_exhausted"
+
+
+def test_cur_kline_subscribes_first_and_clamps_num():
+    fake, calls, _ = make_fake_futu(
+        {"get_cur_kline": (0, FakeDF([{"code": "HK.00700", "time_key": "x"}]))}
+    )
+    api, _ = client(fake)
+    rows = api.cur_kline("HK.00700", 5000, ktype="K_5M")
+    assert len(rows) == 1
+    quote_calls = [c for c in calls if c[1] == "quote" and c[0] != "init"]
+    assert [c[0] for c in quote_calls] == ["subscribe", "get_cur_kline"]
+    assert quote_calls[0][2]["args"] == (["HK.00700"], ["K_5M"])
+    assert quote_calls[1][2]["num"] == 1000
+
+
+def test_cur_kline_reports_a_failed_subscription():
+    fake, calls, _ = make_fake_futu(
+        {
+            "subscribe": (-1, "没有权限订阅该行情"),
+            "get_cur_kline": (0, FakeDF([{"code": "HK.00700"}])),
+        }
+    )
+    api, _ = client(fake)
+    with pytest.raises(FutuAdapterError) as err:
+        api.cur_kline("HK.00700", 5)
+    assert err.value.code == "no_rights"
+    assert [c[0] for c in calls if c[1] == "quote"] == ["init", "subscribe"]
+
+
+def test_option_expiration_date_filters_by_strike_time():
+    rows = [
+        {"strike_time": "2027-01-04", "option_expiry_date_distance": 5},
+        {"strike_time": "2027-02-19", "option_expiry_date_distance": 51},
+    ]
+    fake, _, _ = make_fake_futu({"get_option_expiration_date": (0, FakeDF(rows))})
+    api, _ = client(fake)
+    got = api.option_expiration_date("US.AAPL", "2027-01-01", "2027-01-31")
+    assert [r["strike_time"] for r in got] == ["2027-01-04"]
+    assert len(api.option_expiration_date("US.AAPL")) == 2
+
+
+def test_option_chain_passes_expiry_dates_and_type():
+    fake, calls, _ = make_fake_futu(
+        {"get_option_chain": (0, FakeDF([{"code": "US.AAPL270104C265000"}]))}
+    )
+    api, _ = client(fake)
+    rows = api.option_chain("US.AAPL", "2027-01-04", "2027-01-15", "CALL")
+    assert rows[0]["code"] == "US.AAPL270104C265000"
+    ask = [c for c in calls if c[0] == "get_option_chain"][0][2]
+    assert (ask["start"], ask["end"], ask["option_type"]) == (
+        "2027-01-04",
+        "2027-01-15",
+        "CALL",
+    )
+
+
+def test_option_quote_builds_sdk_legs_and_validates():
+    class Leg:
+        pass
+
+    fake, calls, _ = make_fake_futu({"get_option_quote": (0, FakeDF([{"delta": 0.5}]))})
+    fake.OptionStrategyLeg = Leg
+    api, _ = client(fake)
+    rows = api.option_quote(
+        [{"code": "US.AAPL270104C265000", "action": "BUY", "quantity": 2}]
+    )
+    assert rows[0]["delta"] == 0.5
+    leg = [c for c in calls if c[0] == "get_option_quote"][0][2]["args"][0][0]
+    assert (leg.code, leg.action, leg.quantity) == (
+        "US.AAPL270104C265000",
+        "BUY",
+        2.0,
+    )
+    for bad in ([], [{"code": "X", "quantity": 0}], [{"quantity": 1}]):
+        with pytest.raises(FutuAdapterError) as err:
+            api.option_quote(bad)
+        assert err.value.code == "invalid_argument"
+
+
+def test_market_state_and_stock_filter_calls():
+    fake, calls, _ = make_fake_futu(
+        {
+            "get_market_state": (
+                0,
+                FakeDF([{"code": "HK.00700", "market_state": "CLOSED"}]),
+            ),
+            "get_stock_filter": (0, FakeDF([{"code": "HK.00700"}])),
+        }
+    )
+    api, _ = client(fake)
+    assert api.market_state(["HK.00700"])[0]["market_state"] == "CLOSED"
+    assert (
+        api.stock_filter("HK", num=50, plate_code="HK.BK1001")[0]["code"] == "HK.00700"
+    )
+    ask = [c for c in calls if c[0] == "get_stock_filter"][0][2]
+    assert (ask["market"], ask["num"], ask["plate_code"]) == ("HK", 50, "HK.BK1001")
+
+
+def test_mcp_history_kline_tool_uses_the_cache(monkeypatch, tmp_path):
+    monkeypatch.setenv("FUTU_HISTORY_DIR", str(tmp_path))
+    calls = []
+
+    def request(kwargs):
+        calls.append(kwargs)
+        return (
+            0,
+            FakeDF([{"code": "HK.00700", "time_key": "2026-12-01 00:00:00"}]),
+            None,
+        )
+
+    fake, _, _ = make_fake_futu({"request_history_kline": request})
+    monkeypatch.setattr(
+        "mcp_servers.futu_opend.server._client",
+        lambda: FutuOpenD(OpenDConfig(timeout_seconds=1), futu_module=fake),
+    )
+    from mcp_servers.futu_opend.server import futu_history_kline
+
+    call = ("HK.00700", "2026-12-01", "2026-12-02", "K_DAY", "QFQ")
+    first = futu_history_kline(*call)
+    second = futu_history_kline(*call)
+    assert (
+        first
+        == second
+        == {
+            "ok": True,
+            "data": [
+                {
+                    "code": "HK.00700",
+                    "time_key": "2026-12-01 00:00:00",
+                    "ktype": "K_DAY",
+                    "autype": "qfq",
+                }
+            ],
+        }
+    )
+    assert len(calls) == 1

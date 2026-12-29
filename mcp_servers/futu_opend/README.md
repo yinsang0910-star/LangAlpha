@@ -1,8 +1,10 @@
 # Futu OpenD adapter (local OpenAPI)
 
 A local stdio MCP server for a Futu OpenD instance running the Futu OpenAPI
-(`futu-api`). First version: accounts, funds, positions, orders/deals (current
-and historical), market snapshots, and order place/modify/cancel.
+(`futu-api`): accounts, funds, positions, orders/deals (current and
+historical), market snapshots, history K-lines with a local cache and quota
+lookup, option chains/quotes, market state, stock filtering, and order
+place/modify/cancel.
 
 ## Design
 
@@ -17,6 +19,7 @@ as a local MCP server now and later registered as a built-in connector family.
 | File | Role |
 |---|---|
 | `mcp_servers/futu_opend/adapter.py` | `FutuOpenD` client: typed calls, timeouts, error classification, `login_required` backoff, market tick rounding, idempotency-key passthrough/dedupe. No trading policy. |
+| `mcp_servers/futu_opend/history_store.py` | Local history bar cache: JSONL per (code, ktype, autype) plus a coverage index; `load_bars` fetches only uncovered date ranges, `quota_status` reports remaining slots. |
 | `mcp_servers/futu_opend/server.py` | stdio MCP server (`MCPServer`) exposing `futu_*` tools with `{"ok", "data"}` / `{"ok", "error"}` envelopes. |
 | `mcp_servers/futu_opend/README.md` | This file. |
 | `tests/unit/mcp_servers/test_futu_opend.py` | Unit tests with a fake `futu` module (no live OpenD). |
@@ -35,6 +38,8 @@ Environment variables (all optional):
 | `FUTU_OPEND_PORT` | `11111` | OpenD port |
 | `FUTU_OPEND_TIMEOUT` | `30` | Per-call timeout in seconds (outer thread bound) |
 | `FUTU_OPEND_LOGIN_RETRIES` | `2` | Backoff retries for `login_required` on reads (mutations never auto-retry) |
+| `FUTU_HISTORY_DIR` | `./data/futu_history` | Local history K-line cache directory (`futu_history_kline`) |
+| `FUTU_HISTORY_MAX_BYTES` | `268435456` (256 MiB) | Cache size cap; oldest series are evicted first (`0` disables eviction) |
 
 Run the server with a Python environment that has both `futu-api` and `mcp`:
 
@@ -61,7 +66,9 @@ or register it as a local MCP server:
 
 Read-only: `futu_list_accounts`, `futu_account_info`, `futu_positions`,
 `futu_orders`, `futu_order_history`, `futu_deals`, `futu_deal_history`,
-`futu_market_snapshot`.
+`futu_market_snapshot`, `futu_history_kl_quota`, `futu_history_kline`,
+`futu_cur_kline`, `futu_option_expiration_date`, `futu_option_chain`,
+`futu_option_quote`, `futu_market_state`, `futu_stock_filter`.
 Mutating: `futu_place_order`, `futu_modify_order`, `futu_cancel_order`.
 
 Envelope: `{"ok": true, "data": ...}` or
@@ -69,8 +76,8 @@ Envelope: `{"ok": true, "data": ...}` or
 "retry_after_seconds", "ret_code"}}`.
 
 Error codes: `sdk_missing`, `timeout`, `connection`, `login_required`,
-`outcome_unknown`, `invalid_argument`, `not_found`, `unsupported`, `rejected`,
-`source_error`.
+`outcome_unknown`, `invalid_argument`, `not_found`, `unsupported`,
+`quota_exhausted`, `not_subscribed`, `no_rights`, `rejected`, `source_error`.
 
 ## Contracts and quirks
 
@@ -111,9 +118,46 @@ Error codes: `sdk_missing`, `timeout`, `connection`, `login_required`,
   JSON-RPC stream stays clean. Verified against local OpenD: the adapter's
   stdout carries only its own printed output; no `FTLog` line appears there.
 
+## History K-lines and local cache
+
+- **Quota is the caller's business.** The adapter reports `used` / `remain` /
+  `detail` from `get_history_kl_quota(get_detail=True)` and enforces nothing.
+- **`history_kline(code, start, end, ktype, autype)`** (`autype` accepts
+  `QFQ`/`HFQ`/`NONE` and is lowercased for OpenD) follows OpenD's
+  `page_req_key` until exhausted, requesting at most 1000 bars per page
+  (OpenD's cap), and returns `list[dict]`.
+- **`cur_kline(code, num, ktype, autype)`** subscribes the symbol on the
+  call's quote context (OpenD requires a subscription for `get_cur_kline`) and
+  clamps `num` to 1..1000; a failed subscribe is reported as its classified
+  error instead of the later unsubscribed read error.
+- **`option_expiration_date(code, start, end)`** — OpenD has no date parameter
+  here; `start`/`end` filter `strike_time` inclusively. **`option_chain`**
+  takes expiry dates as `start`/`end` (expired chains cannot be queried; the
+  window is at most 30 days, enforced by OpenD). **`option_quote(legs)`** takes
+  `{"code", "action", "quantity"}` per leg.
+- **Local cache** (`history_store.py`): one JSONL file per
+  `(code, ktype, autype)` in `FUTU_HISTORY_DIR`, keyed with normalized parts
+  (`code`/`ktype` upper, `autype` lower; only `[A-Za-z0-9._-]` allowed and no
+  `..`, so a name can never escape the cache directory), deduplicated on
+  `(code, ktype, time_key)` and sorted by `time_key`; a `*.coverage.json`
+  records fetched date ranges so `load_bars` requests only the gaps.
+  - Only completed past ranges that returned data become coverage: today,
+    future dates and empty answers are never marked covered and are requested
+    again next time.
+  - A damaged JSONL/coverage file is treated as absent and rebuilt from OpenD
+    instead of raising.
+  - Writes use a unique temp name (`mkstemp`) then atomic replace.
+  - Files are evicted oldest-first once total bytes exceed
+    `FUTU_HISTORY_MAX_BYTES` (default 256 MiB; `0` disables).
+  - `futu_history_kline` uses this cache; a symbol already `used` in OpenD's
+    weekly quota costs nothing to re-request, and a cached range costs no
+    request at all.
+
 ## Not in this version
 
-- Historical K-line bars (weekly quota; local cache does not count).
+- Parquet storage (JSONL is used; swap in Parquet if bar volume grows).
+- History K-line subscription limit enforcement / auth policy — belongs to
+  the private-assets governance layer, not this adapter.
 - Unlock-trade credentials: if OpenD requires unlocking trade for a real order,
   the caller unlocks it in OpenD; the adapter never handles passwords.
 - Brokerage governance / order approval (`brokerage_capabilities`,
