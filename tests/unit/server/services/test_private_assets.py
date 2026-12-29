@@ -20,7 +20,7 @@ from httpx import ASGITransport, AsyncClient
 from src.server.app.private_assets import router
 from src.server.dependencies.principal import Principal, get_principal
 from src.server.services import private_assets as service
-from src.server.services.private_assets import content_hash
+from src.server.services.private_assets import PrivateAssetError, content_hash
 from tests.conftest import create_test_app
 
 _TAG = re.compile(r"<[^>]+>")
@@ -59,6 +59,22 @@ class FakeDb:
         if not covering:
             return None
         return max(covering, key=lambda v: (v["effective_from"], v["version_no"]))
+
+    def _candidate(self, asset_id: str) -> dict | None:
+        candidates = [
+            v for v in self.versions[asset_id] if v["status"] == "candidate"
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda v: v["version_no"])
+
+    def _visible(self, asset_id: str, as_of: datetime, status: str) -> dict | None:
+        if status == "candidate":
+            return self._candidate(asset_id)
+        active = self._in_force(asset_id, as_of)
+        if status == "active":
+            return active
+        return active or self._candidate(asset_id)
 
     def _event(self, asset_id, event, detail, actor):
         self._event_no += 1
@@ -168,13 +184,21 @@ class FakeDb:
         return not scope or self._contains(asset["scope"], scope)
 
     async def list_assets(
-        self, *, owner_id, as_of, kinds=None, scope=None, limit=100, offset=0
+        self,
+        *,
+        owner_id,
+        as_of,
+        status="active",
+        kinds=None,
+        scope=None,
+        limit=100,
+        offset=0,
     ):
         out = []
         for asset_id, a in self.assets.items():
             if a["owner"] != owner_id or not self._matches(a, kinds, scope):
                 continue
-            v = self._in_force(asset_id, as_of)
+            v = self._visible(asset_id, as_of, status)
             if v is not None:
                 out.append(
                     {
@@ -397,19 +421,36 @@ class FakeDb:
         return self._asset_row(asset_id, next_no)
 
     async def search_assets(
-        self, *, owner_id, query, as_of, kinds=None, scope=None, limit=50
+        self,
+        *,
+        owner_id,
+        query,
+        as_of,
+        status="active",
+        kinds=None,
+        scope=None,
+        limit=50,
     ):
         branches = re.split(r"\s+or\s+", query.lower())
         groups = [[t for t in re.split(r"\W+", b) if t] for b in branches]
+
+        def matches(v: dict) -> bool:
+            text = html.unescape(_TAG.sub(" ", f"{v['title']} {v['body']}")).lower()
+            return any(group and all(term in text for term in group) for group in groups)
+
         out = []
         for asset_id, a in self.assets.items():
             if a["owner"] != owner_id or not self._matches(a, kinds, scope):
                 continue
-            v = self._in_force(asset_id, as_of)
+            v = self._visible(asset_id, as_of, status)
             if v is None:
                 continue
-            text = html.unescape(_TAG.sub(" ", f"{v['title']} {v['body']}")).lower()
-            if any(group and all(term in text for term in group) for group in groups):
+            texts = [v]
+            if status in ("candidate", "all"):
+                cand = self._candidate(asset_id)
+                if cand is not None and cand is not v:
+                    texts.append(cand)
+            if any(matches(x) for x in texts):
                 out.append(
                     {
                         **{k: v2 for k, v2 in a.items() if k != "search_text"},
@@ -986,3 +1027,186 @@ async def test_reject_and_validation_rules(fake, app):
             json={"title": "Scoped", "body": "Body 2"},
         )
         assert plain_revision.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_status_filter_lists_candidates_and_defaults_to_active(fake, app):
+    async with await _client(app) as client:
+        pending = (
+            await client.post(
+                "/api/v1/private-assets",
+                json=_propose("Pending rule", "Waits for the owner."),
+            )
+        ).json()
+        approved = (
+            await client.post(
+                "/api/v1/private-assets",
+                json=_propose("Live rule", "Already in force."),
+            )
+        ).json()
+        await client.post(
+            f"/api/v1/private-assets/{approved['asset_id']}/approve", json={}
+        )
+
+        # The default view keeps the old active-only behaviour.
+        default = (await client.get("/api/v1/private-assets")).json()["assets"]
+        assert [a["asset_id"] for a in default] == [approved["asset_id"]]
+
+        candidates = (
+            await client.get(
+                "/api/v1/private-assets", params={"status": "candidate"}
+            )
+        ).json()["assets"]
+        assert [a["asset_id"] for a in candidates] == [pending["asset_id"]]
+        assert candidates[0]["status"] == "candidate"
+        assert candidates[0]["version"]["status"] == "candidate"
+
+        both = (
+            await client.get("/api/v1/private-assets", params={"status": "all"})
+        ).json()["assets"]
+        assert {a["asset_id"] for a in both} == {
+            pending["asset_id"],
+            approved["asset_id"],
+        }
+        by_id = {a["asset_id"]: a for a in both}
+        # "all" shows the version in force over a pending candidate revision.
+        assert by_id[approved["asset_id"]]["version"]["status"] == "active"
+        assert by_id[pending["asset_id"]]["version"]["status"] == "candidate"
+
+        # A candidate revision on an active asset shows in the candidate view.
+        revision = await client.post(
+            f"/api/v1/private-assets/{approved['asset_id']}/proposals",
+            json={"title": "Live rule", "body": "Proposed change."},
+        )
+        assert revision.status_code == 201
+        candidates = (
+            await client.get(
+                "/api/v1/private-assets", params={"status": "candidate"}
+            )
+        ).json()["assets"]
+        assert {a["asset_id"] for a in candidates} == {
+            pending["asset_id"],
+            approved["asset_id"],
+        }
+        rev = next(
+            a for a in candidates if a["asset_id"] == approved["asset_id"]
+        )
+        assert rev["version"]["status"] == "candidate"
+        assert rev["version"]["body"] == "Proposed change."
+
+        # Approving the pending proposal moves it from candidate to active.
+        await client.post(
+            f"/api/v1/private-assets/{pending['asset_id']}/approve", json={}
+        )
+        candidates = (
+            await client.get(
+                "/api/v1/private-assets", params={"status": "candidate"}
+            )
+        ).json()["assets"]
+        assert {a["asset_id"] for a in candidates} == {approved["asset_id"]}
+        active_ids = {
+            a["asset_id"]
+            for a in (await client.get("/api/v1/private-assets")).json()["assets"]
+        }
+        assert {pending["asset_id"], approved["asset_id"]} <= active_ids
+
+        # The kinds filter applies to the candidate view too.
+        by_kind = (
+            await client.get(
+                "/api/v1/private-assets",
+                params={"status": "candidate", "kind": "hypothesis"},
+            )
+        ).json()["assets"]
+        assert by_kind == []
+
+        # An unknown status is refused at the boundary.
+        bad = await client.get(
+            "/api/v1/private-assets", params={"status": "draft"}
+        )
+        assert bad.status_code == 422
+        bad_search = await client.get(
+            "/api/v1/private-assets/search",
+            params={"q": "rule", "status": "draft"},
+        )
+        assert bad_search.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_search_status_filter_and_owner_scope(fake, app):
+    async with await _client(app) as client:
+        live = (
+            await client.post(
+                "/api/v1/private-assets",
+                json=_propose("Live universe", "Invest in quality."),
+            )
+        ).json()["asset_id"]
+        await client.post(f"/api/v1/private-assets/{live}/approve", json={})
+        pending = (
+            await client.post(
+                "/api/v1/private-assets",
+                json=_propose("Pending universe", "Buy only index funds."),
+            )
+        ).json()["asset_id"]
+
+        # Default search stays active-only; candidates are invisible unless asked.
+        hit = (
+            await client.get(
+                "/api/v1/private-assets/search", params={"q": "universe"}
+            )
+        ).json()["assets"]
+        assert [a["asset_id"] for a in hit] == [live]
+        assert (
+            await client.get(
+                "/api/v1/private-assets/search",
+                params={"q": "index funds"},
+            )
+        ).json()["assets"] == []
+
+        candidates = (
+            await client.get(
+                "/api/v1/private-assets/search",
+                params={"q": "index funds", "status": "candidate"},
+            )
+        ).json()["assets"]
+        assert [a["asset_id"] for a in candidates] == [pending]
+        assert candidates[0]["version"]["status"] == "candidate"
+
+        both = (
+            await client.get(
+                "/api/v1/private-assets/search",
+                params={"q": "universe", "status": "all"},
+            )
+        ).json()["assets"]
+        assert {a["asset_id"] for a in both} == {live, pending}
+
+        # Another owner's candidate never appears in this owner's views.
+        await service.create_proposal(
+            "another-owner",
+            created_by="agent",
+            kind="principle",
+            title="Other secret universe",
+            body="Not yours.",
+        )
+        listed = (
+            await client.get(
+                "/api/v1/private-assets", params={"status": "candidate"}
+            )
+        ).json()["assets"]
+        assert [a["asset_id"] for a in listed] == [pending]
+        found = (
+            await client.get(
+                "/api/v1/private-assets/search",
+                params={"q": "secret", "status": "candidate"},
+            )
+        ).json()["assets"]
+        assert found == []
+
+
+@pytest.mark.asyncio
+async def test_service_rejects_unknown_status(fake):
+    with pytest.raises(PrivateAssetError) as exc:
+        await service.list_assets(USER, status="draft")
+    assert exc.value.code == "invalid_request"
+    with pytest.raises(PrivateAssetError) as exc:
+        await service.search(USER, "rule", status="draft")
+    assert exc.value.code == "invalid_request"

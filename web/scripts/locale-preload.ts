@@ -70,11 +70,12 @@ export function localePreload(localesDir: string): Plugin {
     transformIndexHtml: {
       order: 'post',
       handler(html, ctx) {
-        const dir = fs.realpathSync(localesDir);
+        const dir = path.resolve(fs.realpathSync(localesDir));
         const found = new Map<string, string>();
         for (const out of Object.values(ctx.bundle ?? {})) {
           const id = out.type === 'chunk' ? out.facadeModuleId : null;
-          if (id && path.dirname(id) === dir && id.endsWith('.json')) {
+          // path.resolve normalises separators: on Windows Vite's ids use '/', fs returns '\\'.
+          if (id && path.resolve(path.dirname(id)) === dir && id.endsWith('.json')) {
             found.set(path.basename(id, '.json'), base + out.fileName);
           }
         }

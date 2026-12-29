@@ -45,6 +45,8 @@ CONSTRAINT_KINDS = (
     "policy",
 )
 ROLES = ("owner", "system", "agent")
+#: Listing views: what is in force now, pending candidates, or both.
+ASSET_STATUS_FILTERS = ("active", "candidate", "all")
 
 _USED_BY = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*:\S+.*$")
 
@@ -136,6 +138,14 @@ def _refuse(result: dict[str, Any]) -> dict[str, Any]:
     raise PrivateAssetError("invalid_request", str(error))
 
 
+def _checked_status(status: str | None) -> str:
+    """Validate a listing status filter; None keeps the active-only default."""
+    value = (status or "active").strip().lower()
+    if value not in ASSET_STATUS_FILTERS:
+        raise _invalid(f"status must be one of: {', '.join(ASSET_STATUS_FILTERS)}")
+    return value
+
+
 def _checked_kinds(kinds: list[str] | None) -> list[str] | None:
     """Validate an optional kind filter: None is no filter, [] is refused."""
     if kinds is None:
@@ -151,6 +161,7 @@ def _checked_kinds(kinds: list[str] | None) -> list[str] | None:
 async def list_assets(
     owner_id: str,
     *,
+    status: str | None = "active",
     kinds: list[str] | None = None,
     scope: dict | None = None,
     as_of: datetime | None = None,
@@ -160,6 +171,7 @@ async def list_assets(
     return await db.list_assets(
         owner_id=owner_id,
         as_of=_as_of(as_of),
+        status=_checked_status(status),
         kinds=_checked_kinds(kinds),
         scope=scope,
         limit=limit,
@@ -332,12 +344,13 @@ async def search(
     owner_id: str,
     query: str,
     *,
+    status: str | None = "active",
     kinds: list[str] | None = None,
     scope: dict | None = None,
     as_of: datetime | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """Full-text search over active assets in force at ``as_of``."""
+    """Full-text search over the active, candidate or all assets at ``as_of``."""
     text = (query or "").strip()
     if not text:
         raise _invalid("query must not be blank")
@@ -345,6 +358,7 @@ async def search(
         owner_id=owner_id,
         query=text,
         as_of=_as_of(as_of),
+        status=_checked_status(status),
         kinds=_checked_kinds(kinds),
         scope=scope,
         limit=limit,

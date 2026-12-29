@@ -1,7 +1,7 @@
 import React, { lazy, useCallback, useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router';
+import { useLocation, useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
-import { LayoutGrid, Plus, Search } from 'lucide-react';
+import { LayoutGrid, Plus, Search, Sparkles } from 'lucide-react';
 import { useNavActive } from '../nav/useNavActive';
 import { useDesktopNavItems } from '../nav/useNavItems';
 import { cn } from '@/lib/utils';
@@ -55,9 +55,11 @@ interface AppSidebarProps {
  */
 function AppSidebar({ hidden, width, onWidthChange, peek, panelRef }: AppSidebarProps) {
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const { t } = useTranslation();
   const isActive = useNavActive();
   const navItems = useDesktopNavItems();
+  const inAodink = pathname.startsWith('/aodink');
 
   const widthRef = useRef(width);
   widthRef.current = width;
@@ -191,6 +193,14 @@ function AppSidebar({ hidden, width, onWidthChange, peek, panelRef }: AppSidebar
             </button>
           );
         })}
+        <button
+          className={cn('sidebar-panel-item', inAodink && 'active')}
+          onClick={() => navigate('/aodink/today')}
+          aria-current={inAodink ? 'page' : undefined}
+        >
+          <Sparkles className="sidebar-panel-item-icon" />
+          <span>{t('sidebar.aodink')}</span>
+        </button>
       </nav>
 
       <div className="sidebar-tree">

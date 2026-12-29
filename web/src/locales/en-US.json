@@ -160,6 +160,8 @@
     "plugins": "Plugins",
     "menu": "Menu",
     "drive": "Drive"
+,
+    "aodink": "Aodink"
   },
   "account": {
     "menuLabel": "Account menu",

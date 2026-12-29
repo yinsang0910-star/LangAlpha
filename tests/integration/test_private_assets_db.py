@@ -413,3 +413,67 @@ async def test_expanded_kinds_and_active_policies(seed_user):
     }
     assert {p["kind"] for p in policies} == {"constraint", "policy"}
     assert await service.active_policies(owner, as_of=started - timedelta(days=1)) == []
+
+
+async def test_status_filter_lists_and_searches_candidates(seed_user):
+    owner = seed_user["user_id"]
+    now = _now()
+
+    live = await _propose(owner, "Live universe", "<p>Invest in quality.</p>")
+    pending = await _propose(
+        owner, "Pending universe", "<p>Buy only index funds.</p>"
+    )
+    await _approve(owner, live["asset_id"], now - timedelta(days=1))
+
+    # Default listing and search stay active-only.
+    assert [
+        a["asset_id"] for a in await service.list_assets(owner, as_of=now)
+    ] == [live["asset_id"]]
+    assert [
+        a["asset_id"]
+        for a in await service.search(owner, "universe", as_of=now)
+    ] == [live["asset_id"]]
+    assert await service.search(owner, "index funds", as_of=now) == []
+
+    candidates = await service.list_assets(owner, as_of=now, status="candidate")
+    assert [a["asset_id"] for a in candidates] == [pending["asset_id"]]
+    assert candidates[0]["version"]["status"] == "candidate"
+
+    both = await service.list_assets(owner, as_of=now, status="all")
+    assert {a["asset_id"] for a in both} == {
+        live["asset_id"],
+        pending["asset_id"],
+    }
+    by_id = {a["asset_id"]: a for a in both}
+    assert by_id[live["asset_id"]]["version"]["status"] == "active"
+    assert by_id[pending["asset_id"]]["version"]["status"] == "candidate"
+
+    # Candidate search matches the pending version's text, and "all" covers both.
+    hit = await service.search(owner, "index funds", as_of=now, status="candidate")
+    assert [a["asset_id"] for a in hit] == [pending["asset_id"]]
+    both_hit = await service.search(owner, "universe", as_of=now, status="all")
+    assert {a["asset_id"] for a in both_hit} == {
+        live["asset_id"],
+        pending["asset_id"],
+    }
+
+    # A candidate revision on an active asset joins the candidate view; approving
+    # it removes the pending version from that view.
+    await service.create_proposal(
+        owner,
+        created_by="agent",
+        title="Live universe",
+        body="Revision only",
+        asset_id=live["asset_id"],
+    )
+    candidates = await service.list_assets(owner, as_of=now, status="candidate")
+    assert {a["asset_id"] for a in candidates} == {
+        live["asset_id"],
+        pending["asset_id"],
+    }
+    await _approve(owner, pending["asset_id"], now)
+    candidates = await service.list_assets(owner, as_of=now, status="candidate")
+    assert [a["asset_id"] for a in candidates] == [live["asset_id"]]
+
+    # Another owner's rows never leak into these views.
+    assert await service.list_assets("someone-else", as_of=now, status="all") == []

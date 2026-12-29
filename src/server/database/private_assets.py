@@ -69,6 +69,78 @@ JOIN LATERAL (
 ) v ON TRUE
 """
 
+# A pending candidate: the latest candidate version, whether it is a new
+# proposal (the asset's head) or a revision of an active asset.
+_CANDIDATE_JOIN = """
+JOIN LATERAL (
+    SELECT v.* FROM private_asset_version v
+    WHERE v.asset_id = a.asset_id
+      AND v.status = 'candidate'
+    ORDER BY v.version_no DESC
+    LIMIT 1
+) v ON TRUE
+"""
+
+# Active in force at as_of, otherwise the pending candidate.
+_ANY_JOIN = """
+JOIN LATERAL (
+    SELECT v.* FROM private_asset_version v
+    WHERE v.asset_id = a.asset_id
+      AND (
+        (
+          v.approved_at IS NOT NULL
+          AND v.status IN ('active', 'superseded', 'expired')
+          AND v.effective_from IS NOT NULL
+          AND v.effective_from <= %(as_of)s
+          AND (v.effective_to IS NULL OR %(as_of)s < v.effective_to)
+        )
+        OR v.status = 'candidate'
+      )
+    ORDER BY (v.status = 'candidate'), v.effective_from DESC NULLS LAST, v.version_no DESC
+    LIMIT 1
+) v ON TRUE
+"""
+
+
+def _view(status: str) -> tuple[str, str]:
+    """Join and ORDER BY for a listing view: active, candidate or all."""
+    if status == "candidate":
+        return _CANDIDATE_JOIN, "v_created_at DESC, asset_id"
+    if status == "all":
+        return _ANY_JOIN, "v_effective_from DESC NULLS LAST, v_created_at DESC, asset_id"
+    return _PIT_JOIN, "v_effective_from DESC, asset_id"
+
+
+_QUERY = "websearch_to_tsquery('simple', %(query)s)"
+_VERSION_TEXT = (
+    "to_tsvector('simple', "
+    "regexp_replace(COALESCE(v.title, '') || ' ' || COALESCE(v.body, ''), '<[^>]+>', ' ', 'g'))"
+)
+_CANDIDATE_TEXT = (
+    "to_tsvector('simple', "
+    "regexp_replace(COALESCE(cv.title, '') || ' ' || COALESCE(cv.body, ''), '<[^>]+>', ' ', 'g'))"
+)
+
+
+def _search_view(status: str) -> tuple[str, str, str]:
+    """Join, match clause and ORDER BY for a search view."""
+    join, _ = _view(status)
+    if status == "candidate":
+        match = f"{_VERSION_TEXT} @@ {_QUERY}"
+        order = "rank DESC, v_created_at DESC, asset_id"
+    elif status == "all":
+        match = (
+            f"(a.search @@ {_QUERY} OR EXISTS ("
+            "SELECT 1 FROM private_asset_version cv "
+            "WHERE cv.asset_id = a.asset_id AND cv.status = 'candidate' "
+            f"AND {_CANDIDATE_TEXT} @@ {_QUERY}))"
+        )
+        order = "rank DESC, v_effective_from DESC NULLS LAST, v_created_at DESC, asset_id"
+    else:
+        match = f"a.search @@ {_QUERY}"
+        order = "rank DESC, v_effective_from DESC, version_no DESC, asset_id"
+    return join, match, order
+
 
 def _asset(row: dict[str, Any]) -> dict[str, Any]:
     """Split a joined asset+version row into the API shape."""
@@ -334,12 +406,16 @@ async def list_assets(
     *,
     owner_id: str,
     as_of: datetime,
+    status: str = "active",
     kinds: list[str] | None = None,
     scope: dict | None = None,
     limit: int = 100,
     offset: int = 0,
 ) -> list[dict[str, Any]]:
-    clauses = ["a.owner_id = %(owner)s", "a.status = 'active'"]
+    join, order = _view(status)
+    clauses = ["a.owner_id = %(owner)s"]
+    if status == "active":
+        clauses.append("a.status = 'active'")
     params: dict[str, Any] = {
         "owner": owner_id,
         "as_of": as_of,
@@ -353,9 +429,9 @@ async def list_assets(
         clauses.append("a.scope @> %(scope)s::jsonb")
         params["scope"] = Json(scope)
     sql = (
-        f"SELECT {_COLUMNS} FROM private_asset a {_PIT_JOIN} "
+        f"SELECT {_COLUMNS} FROM private_asset a {join} "
         f"WHERE {' AND '.join(clauses)} "
-        "ORDER BY v_effective_from DESC, asset_id "
+        f"ORDER BY {order} "
         "LIMIT %(limit)s OFFSET %(offset)s"
     )
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -674,15 +750,15 @@ async def search_assets(
     owner_id: str,
     query: str,
     as_of: datetime,
+    status: str = "active",
     kinds: list[str] | None = None,
     scope: dict | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    clauses = [
-        "a.owner_id = %(owner)s",
-        "a.status = 'active'",
-        "a.search @@ websearch_to_tsquery('simple', %(query)s)",
-    ]
+    join, match, order = _search_view(status)
+    clauses = ["a.owner_id = %(owner)s", match]
+    if status == "active":
+        clauses.append("a.status = 'active'")
     params: dict[str, Any] = {
         "owner": owner_id,
         "as_of": as_of,
@@ -695,12 +771,12 @@ async def search_assets(
     if scope:
         clauses.append("a.scope @> %(scope)s::jsonb")
         params["scope"] = Json(scope)
+    rank = f"ts_rank({_VERSION_TEXT}, {_QUERY})" if status != "active" else f"ts_rank(a.search, {_QUERY})"
     sql = (
-        f"SELECT {_COLUMNS}, "
-        "ts_rank(a.search, websearch_to_tsquery('simple', %(query)s)) AS rank "
-        f"FROM private_asset a {_PIT_JOIN} "
+        f"SELECT {_COLUMNS}, {rank} AS rank "
+        f"FROM private_asset a {join} "
         f"WHERE {' AND '.join(clauses)} "
-        "ORDER BY rank DESC, v_effective_from DESC, version_no DESC, asset_id "
+        f"ORDER BY {order} "
         "LIMIT %(limit)s"
     )
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
