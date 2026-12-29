@@ -25,6 +25,10 @@ export default defineConfig(({ command, mode }) => {
   // be seeded on disk instead of passed inline. loadEnv also merges matching
   // process.env entries, so `VITE_FOO=bar pnpm dev` keeps working too.
   const env = loadEnv(mode, process.cwd())
+  // Aodink 仓库的默认品牌名：显式传入 VITE_BRAND_NAME 时以其为准；写回 process.env 让客户端的
+  // `import.meta.env.VITE_BRAND_NAME` 与标题插件读到同一个值（vitest.config.ts 不受影响）。
+  env.VITE_BRAND_NAME = env.VITE_BRAND_NAME || 'Aodink'
+  process.env.VITE_BRAND_NAME = env.VITE_BRAND_NAME
   const backendTarget = env.VITE_PROXY_BACKEND || 'http://localhost:8000'
   // Only honor a well-formed port; a non-numeric VITE_HMR_CLIENT_PORT would
   // otherwise yield NaN and silently break the HMR socket.
