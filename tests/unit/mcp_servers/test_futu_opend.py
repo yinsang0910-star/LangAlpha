@@ -1,0 +1,440 @@
+"""Unit tests for the Futu OpenD adapter and its MCP surface (no live OpenD)."""
+
+from __future__ import annotations
+
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from mcp_servers.futu_opend.adapter import (
+    FutuAdapterError,
+    FutuOpenD,
+    OpenDConfig,
+    classify_error,
+    round_price,
+    tick_size,
+)
+from mcp_servers.futu_opend.server import futu_list_accounts, futu_place_order
+
+
+class FakeDF:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = rows
+        self.empty = not rows
+
+    def to_dict(self, orient: str = "records") -> list[dict[str, Any]]:
+        assert orient == "records"
+        return [dict(r) for r in self._rows]
+
+
+def make_fake_futu(responses: dict[str, Any] | None = None):
+    """Build a fake ``futu`` module that records every call.
+
+    ``responses`` maps a method name to a ``(ret, data)`` tuple or a callable
+    taking the method kwargs.
+    """
+    responses = dict(responses or {})
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+    closed: list[str] = []
+
+    class FakeTrade:
+        def __init__(self, filter_trdmarket="HK", host="127.0.0.1", port=11111, **kw):
+            self.market = filter_trdmarket
+            self.init = {
+                "filter_trdmarket": filter_trdmarket,
+                "host": host,
+                "port": port,
+            }
+            calls.append(("init", "trade", self.init))
+
+        def close(self):
+            closed.append("trade")
+
+        def __getattr__(self, name: str):
+            def method(**kwargs):
+                calls.append((name, "trade", kwargs))
+                answer = responses.get(name, (0, FakeDF([])))
+                return answer(kwargs) if callable(answer) else answer
+
+            return method
+
+    class FakeQuote:
+        def __init__(self, host="127.0.0.1", port=11111, **kw):
+            calls.append(("init", "quote", {"host": host, "port": port}))
+
+        def close(self):
+            closed.append("quote")
+
+        def __getattr__(self, name: str):
+            def method(*args, **kwargs):
+                calls.append((name, "quote", {"args": args, **kwargs}))
+                answer = responses.get(name, (0, FakeDF([])))
+                if callable(answer):
+                    return answer({"args": args, **kwargs})
+                return answer
+
+            return method
+
+    module = SimpleNamespace(OpenSecTradeContext=FakeTrade, OpenQuoteContext=FakeQuote)
+    return module, calls, closed
+
+
+def client(fake, **config):
+    kwargs = {"timeout_seconds": 1.0, "login_retries": 2, "login_backoff_base": 0.0}
+    kwargs.update(config)
+    sleeps: list[float] = []
+    return (
+        FutuOpenD(
+            OpenDConfig(**kwargs),
+            futu_module=fake,
+            sleep=sleeps.append,
+        ),
+        sleeps,
+    )
+
+
+# --- price ticks -----------------------------------------------------------
+
+
+def test_us_price_rounds_to_cent():
+    assert round_price("US", 12.345) == 12.35
+    assert round_price("US", 0.004) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("price", "tick"),
+    [
+        (0.1, 0.001),
+        (0.25, 0.005),
+        (2.5, 0.01),
+        (10.0, 0.02),
+        (55.0, 0.05),
+        (150.0, 0.1),
+        (300.0, 0.2),
+        (700.0, 0.5),
+        (1500.0, 1.0),
+        (3000.0, 2.0),
+        (6000.0, 5.0),
+    ],
+)
+def test_hk_tick_table(price, tick):
+    assert float(tick_size("HK", price)) == tick
+
+
+def test_hk_rounding_uses_the_band_tick():
+    assert round_price("HK", 12.345) == 12.34  # 0.02 band
+    assert round_price("HK", 150.04) == 150.0  # 0.1 band
+    assert round_price("HK", 0.1234) == 0.123  # 0.001 band
+
+
+def test_unknown_market_price_passes_through():
+    assert round_price("SG", 1.234567) == 1.234567
+    assert tick_size("SG", 1.0) is None
+
+
+# --- accounts / reads ------------------------------------------------------
+
+
+def test_list_accounts_uses_all_market_context_and_drops_sensitive_fields():
+    fake, calls, closed = make_fake_futu(
+        {
+            "get_acc_list": (
+                0,
+                FakeDF(
+                    [
+                        {
+                            "acc_id": 18240127,
+                            "trd_env": "SIMULATE",
+                            "acc_type": "MARGIN",
+                            "sim_acc_type": "STOCK_AND_OPTION",
+                            "security_firm": "N/A",
+                            "trdmarket_auth": ["US"],
+                            "acc_status": "ACTIVE",
+                            "acc_role": "N/A",
+                            "card_num": "secret",
+                            "uni_card_num": "secret",
+                        }
+                    ]
+                ),
+            )
+        }
+    )
+    api, _ = client(fake)
+    rows = api.list_accounts()
+    assert rows == [
+        {
+            "acc_id": 18240127,
+            "trd_env": "SIMULATE",
+            "acc_type": "MARGIN",
+            "sim_acc_type": "STOCK_AND_OPTION",
+            "security_firm": "N/A",
+            "trdmarket_auth": ["US"],
+            "acc_status": "ACTIVE",
+            "acc_role": "N/A",
+        }
+    ]
+    assert calls[0][2]["filter_trdmarket"] == "N/A"
+    assert closed == ["trade"]
+
+
+def test_account_info_forwards_filters_and_sanitizes_nan():
+    fake, calls, _ = make_fake_futu(
+        {
+            "accinfo_query": (
+                0,
+                FakeDF([{"total_assets": 783330.9, "risk_level": float("nan")}]),
+            )
+        }
+    )
+    api, _ = client(fake)
+    row = api.account_info(18240127, "SIMULATE", "US", currency="USD")
+    assert row == {"total_assets": 783330.9, "risk_level": None}
+    call = [c for c in calls if c[0] == "accinfo_query"][0]
+    assert call[2] == {
+        "trd_env": "SIMULATE",
+        "acc_id": 18240127,
+        "refresh_cache": False,
+        "currency": "USD",
+    }
+
+
+def test_positions_orders_and_deals_pass_account_and_env_verbatim():
+    fake, calls, _ = make_fake_futu(
+        {
+            "position_list_query": (0, FakeDF([{"code": "HK.00700", "qty": 100.0}])),
+            "order_list_query": (0, FakeDF([{"order_id": "1"}])),
+            "deal_list_query": (-1, "模拟交易不支持成交数据"),
+        }
+    )
+    api, _ = client(fake)
+    assert (
+        api.positions(42, "SIMULATE", "HK", refresh_cache=True)[0]["code"] == "HK.00700"
+    )
+    assert (
+        api.orders(42, "REAL", "US", status_filter_list=["SUBMITTED"])[0]["order_id"]
+        == "1"
+    )
+    with pytest.raises(FutuAdapterError) as err:
+        api.deals(42, "SIMULATE", "HK")
+    assert err.value.code == "unsupported"
+    assert err.value.retryable is False
+    by_method = {c[0]: c[2] for c in calls if c[0] != "init"}
+    assert by_method["position_list_query"]["trd_env"] == "SIMULATE"
+    assert by_method["order_list_query"]["trd_env"] == "REAL"
+    assert by_method["order_list_query"]["status_filter_list"] == ["SUBMITTED"]
+    assert by_method["deal_list_query"]["trd_env"] == "SIMULATE"
+
+
+def test_order_and_deal_history_require_dates_and_pass_market():
+    fake, calls, _ = make_fake_futu()
+    api, _ = client(fake)
+    api.order_history(7, "SIMULATE", "US", start="2026-01-01", end="2026-12-29")
+    api.deal_history(7, "SIMULATE", "US", start="2026-01-01", end="2026-12-29")
+    with pytest.raises(FutuAdapterError) as err:
+        api.order_history(7, "SIMULATE", "US", start="", end="2026-12-29")
+    assert err.value.code == "invalid_argument"
+    history = [c for c in calls if c[0] == "history_order_list_query"][0]
+    assert history[2]["start"] == "2026-01-01"
+    assert any(c[0] == "history_deal_list_query" for c in calls)
+
+
+def test_market_snapshot_passes_codes_to_quote_context():
+    fake, calls, closed = make_fake_futu(
+        {
+            "get_market_snapshot": (
+                0,
+                FakeDF([{"code": "US.AAPL", "last_price": 343.88}]),
+            )
+        }
+    )
+    api, _ = client(fake)
+    rows = api.market_snapshot(["US.AAPL", "HK.00700"])
+    assert rows[0]["last_price"] == 343.88
+    snap = [c for c in calls if c[0] == "get_market_snapshot"][0]
+    assert snap[1] == "quote"
+    assert snap[2]["args"] == (["US.AAPL", "HK.00700"],)
+    assert closed == ["quote"]
+    with pytest.raises(FutuAdapterError) as err:
+        api.market_snapshot([])
+    assert err.value.code == "invalid_argument"
+
+
+# --- errors / timeouts / login backoff -------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("message", "code", "retryable"),
+    [
+        ("ERROR. Nonexisting acc_id 18308541!", "not_found", False),
+        ("未知股票 NOPE_INVALID", "not_found", False),
+        ("模拟交易不支持成交数据", "unsupported", False),
+        ("Abnormal event timeout", "timeout", True),
+        ("Connection lost", "connection", True),
+        ("Context status bad", "connection", True),
+        ("login required", "login_required", True),
+        ("ERROR. Parameter error", "invalid_argument", False),
+        (
+            "单次查询的时间跨度不能超过 360 天，如需查询更早记录请分段查询",
+            "invalid_argument",
+            False,
+        ),
+        ("order rejected by broker", "rejected", False),
+        ("something odd", "source_error", False),
+    ],
+)
+def test_classify_error(message, code, retryable):
+    err = classify_error(message, ret_code=-1)
+    assert (err.code, err.retryable) == (code, retryable)
+
+
+def test_login_required_on_read_backs_off_then_succeeds():
+    answers = [(-1, "login required"), (0, FakeDF([{"acc_id": 1}]))]
+
+    def get_acc_list(_kwargs):
+        return answers.pop(0)
+
+    fake, _, _ = make_fake_futu({"get_acc_list": get_acc_list})
+    api, sleeps = client(fake, login_backoff_base=0.25)
+    assert api.list_accounts() == [{"acc_id": 1}]
+    assert sleeps == [0.25]
+
+
+def test_login_required_on_read_exhausted_returns_retryable_error_with_delay():
+    fake, calls, closed = make_fake_futu({"get_acc_list": (-1, "login required")})
+    api, sleeps = client(fake, login_retries=2, login_backoff_base=0.5)
+    with pytest.raises(FutuAdapterError) as err:
+        api.list_accounts()
+    assert err.value.code == "login_required"
+    assert err.value.retryable is True
+    assert err.value.retry_after_seconds == 2.0
+    assert sleeps == [0.5, 1.0]
+    assert closed == ["trade"] * 3  # every attempt closes its context
+
+
+def test_mutation_does_not_retry_login_required():
+    fake, _, _ = make_fake_futu({"place_order": (-1, "login required")})
+    api, sleeps = client(fake, login_retries=3)
+    with pytest.raises(FutuAdapterError) as err:
+        api.place_order(
+            1, "SIMULATE", "US", code="US.AAPL", trd_side="BUY", qty=1, price=1
+        )
+    assert err.value.code == "login_required"
+    assert err.value.retryable is True
+    assert sleeps == []
+
+
+def test_bounded_call_times_out_without_leaking_raw_exception():
+    import time as _time
+
+    fake, _, _ = make_fake_futu(
+        {"get_acc_list": lambda _k: (_time.sleep(0.3), (0, FakeDF([])))[1]}
+    )
+    api, _ = client(fake, timeout_seconds=0.05)
+    with pytest.raises(FutuAdapterError) as err:
+        api.list_accounts()
+    assert err.value.code == "timeout"
+    assert err.value.retryable is True
+
+
+def test_unexpected_sdk_exception_is_classified():
+    def boom(_args):
+        raise RuntimeError("Connection lost")
+
+    fake, _, _ = make_fake_futu({"get_market_snapshot": boom})
+    api, _ = client(fake)
+    with pytest.raises(FutuAdapterError) as err:
+        api.market_snapshot(["US.AAPL"])
+    assert err.value.code == "connection"
+    assert err.value.retryable is True
+
+
+def test_missing_sdk_is_reported_as_sdk_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "futu", None)
+    api = FutuOpenD(OpenDConfig(timeout_seconds=1))
+    with pytest.raises(FutuAdapterError) as err:
+        api.list_accounts()
+    assert err.value.code == "sdk_missing"
+    assert err.value.retryable is False
+
+
+# --- orders ---------------------------------------------------------------
+
+
+def test_place_order_rounds_price_passes_env_and_forwards_idempotency_key():
+    fake, calls, _ = make_fake_futu(
+        {"place_order": (0, FakeDF([{"order_id": "9001"}]))}
+    )
+    api, _ = client(fake)
+    result = api.place_order(
+        18240127,
+        "SIMULATE",
+        "US",
+        code="US.AAPL",
+        trd_side="BUY",
+        qty=1,
+        price=100.128,
+        idempotency_key="key-123",
+    )
+    assert result["orders"] == [{"order_id": "9001"}]
+    assert result["price"] == 100.13
+    assert result["requested_price"] == 100.128
+    assert result["idempotency_key"] == "key-123"
+    call = [c for c in calls if c[0] == "place_order"][0][2]
+    assert call["trd_env"] == "SIMULATE"
+    assert call["price"] == 100.13
+    assert call["remark"] == "key-123"
+    assert call["acc_id"] == 18240127
+
+
+def test_place_order_passes_real_env_verbatim_without_policy():
+    fake, calls, _ = make_fake_futu({"place_order": (0, FakeDF([{"order_id": "1"}]))})
+    api, _ = client(fake)
+    api.place_order(
+        1, "REAL", "HK", code="HK.00700", trd_side="SELL", qty=100, price=300.04
+    )
+    call = [c for c in calls if c[0] == "place_order"][0][2]
+    assert call["trd_env"] == "REAL"
+    assert call["price"] == 300.0  # HK 0.2 tick band
+
+
+def test_modify_and_cancel_use_modify_order_ops():
+    fake, calls, _ = make_fake_futu({"modify_order": (0, FakeDF([{"order_id": "1"}]))})
+    api, _ = client(fake)
+    modified = api.modify_order(
+        1, "SIMULATE", "US", order_id="55", qty=2, price=10.004, idempotency_key="k2"
+    )
+    assert modified["price"] == 10.0
+    assert modified["idempotency_key"] == "k2"
+    cancelled = api.cancel_order(
+        1, "SIMULATE", "US", order_id="55", idempotency_key="k3"
+    )
+    assert cancelled["op"] == "CANCEL"
+    assert cancelled["idempotency_key"] == "k3"
+    ops = [c[2]["modify_order_op"] for c in calls if c[0] == "modify_order"]
+    assert ops == ["NORMAL", "CANCEL"]
+
+
+# --- MCP envelope ----------------------------------------------------------
+
+
+def test_mcp_tool_wraps_success_and_error_envelopes(monkeypatch):
+    fake, _, _ = make_fake_futu(
+        {
+            "get_acc_list": (0, FakeDF([{"acc_id": 7, "trd_env": "SIMULATE"}])),
+            "place_order": (-1, "模拟交易不支持成交数据"),
+        }
+    )
+    monkeypatch.setattr(
+        "mcp_servers.futu_opend.server._client",
+        lambda: FutuOpenD(OpenDConfig(timeout_seconds=1), futu_module=fake),
+    )
+    ok = futu_list_accounts()
+    assert ok == {"ok": True, "data": [{"acc_id": 7, "trd_env": "SIMULATE"}]}
+    failed = futu_place_order(
+        7, "SIMULATE", "US", code="US.AAPL", trd_side="BUY", qty=1, price=1
+    )
+    assert failed["ok"] is False
+    assert failed["error"]["code"] == "unsupported"
+    assert failed["error"]["retryable"] is False
