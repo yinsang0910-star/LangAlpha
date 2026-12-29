@@ -408,8 +408,13 @@ class FutuOpenD:
                 )
                 try:
                     # OpenD keeps unlock state per connection, so unlock inside
-                    # the same context the call runs on when a password is set.
-                    if auto_unlock and self.config.unlock_password_md5:
+                    # the same context the call runs on. Writes only: a bad
+                    # password must not break read queries.
+                    if (
+                        auto_unlock
+                        and not read_only
+                        and self.config.unlock_password_md5
+                    ):
                         self._unlock_ctx(ctx, self.config.unlock_password_md5)
                     return invoke(ctx)
                 finally:
@@ -519,8 +524,9 @@ class FutuOpenD:
 
         The MD5 comes from the argument or ``FUTU_TRADE_UNLOCK_PASSWORD_MD5``;
         it is never echoed, logged or put into an error. OpenD keeps unlock
-        state per connection, so each trade call unlocks its own context
-        automatically when the config carries the MD5.
+        state per connection, so each write (place/modify/cancel) unlocks its
+        own context automatically when the config carries the MD5; read calls
+        never unlock and never fail because the password is wrong.
         """
         md5 = (password_md5 or self.config.unlock_password_md5 or "").strip()
         if not md5:

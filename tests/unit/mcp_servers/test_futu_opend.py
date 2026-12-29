@@ -842,3 +842,31 @@ def test_unlock_failure_is_classified_without_leaking_md5():
         )
     assert err.value.code == "trade_locked"
     assert _MD5 not in str(err.value.as_dict())
+
+
+def test_read_call_does_not_unlock_and_is_not_blocked_by_bad_password():
+    fake, calls, _ = make_fake_futu(
+        {
+            "unlock_trade": (-1, "解锁失败：密码错误"),
+            "get_acc_list": (0, FakeDF([{"acc_id": 1}])),
+        }
+    )
+    api, _ = client(fake, unlock_password_md5=_MD5)
+    assert api.list_accounts() == [{"acc_id": 1}]
+    assert not [c for c in calls if c[0] == "unlock_trade"]
+
+
+def test_write_stops_when_auto_unlock_fails():
+    fake, calls, _ = make_fake_futu(
+        {
+            "unlock_trade": (-1, "解锁失败：密码错误"),
+            "place_order": (0, FakeDF([{"order_id": "1"}])),
+        }
+    )
+    api, _ = client(fake, unlock_password_md5=_MD5)
+    with pytest.raises(FutuAdapterError) as err:
+        api.place_order(
+            7, "REAL", "US", code="US.AAPL", trd_side="BUY", qty=1, price=10.0
+        )
+    assert err.value.code == "trade_locked"
+    assert not [c for c in calls if c[0] == "place_order"]

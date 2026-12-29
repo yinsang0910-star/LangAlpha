@@ -89,10 +89,18 @@ Error codes: `sdk_missing`, `timeout`, `connection`, `login_required`,
   per call, so the unlock is performed inside that same context whenever
   `FUTU_TRADE_UNLOCK_PASSWORD_MD5` (or `OpenDConfig.unlock_password_md5`) is
   set; `FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS=1` is still the only gate for
-  order tools. No password is hardcoded, logged, echoed in results or shown in
-  `repr(config)`. With no password configured every call runs exactly as
-  before (no hard block, REAL included); an OpenD "未解锁/unlock" rejection
-  comes back as `trade_locked`, non-retryable, with a hint naming the env var.
+  order tools. Auto-unlock runs on writes only (`place_order`, `modify_order`,
+  `cancel_order`): read queries (`accounts`, `positions`, `orders`, `deals`)
+  never unlock and never fail because the password is wrong. No password is
+  hardcoded, logged, echoed in results or shown in `repr(config)`. With no
+  password configured every call runs exactly as before (no hard block, REAL
+  included); an OpenD "未解锁/unlock" rejection comes back as `trade_locked`,
+  non-retryable, with a hint naming the env var.
+
+  With docker compose (`--profile futu-opend`), `docker-compose.yml` passes
+  `FUTU_TRADE_UNLOCK_PASSWORD_MD5` through from the shell/.env (empty when
+  unset), so export it before `docker compose ... up -d futu-opend-adapter`
+  to enable auto-unlock there too.
   `FutuOpenD.unlock_trade(password_md5=None, is_unlock=True)` is available for
   direct/verification use. **No `futu_unlock_trade` MCP tool** is exposed:
   unlocking one short-lived connection would not affect the next call, and
