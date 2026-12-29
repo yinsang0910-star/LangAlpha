@@ -399,7 +399,8 @@ class FakeDb:
     async def search_assets(
         self, *, owner_id, query, as_of, kinds=None, scope=None, limit=50
     ):
-        terms = [t for t in re.split(r"\W+", query.lower()) if t]
+        branches = re.split(r"\s+or\s+", query.lower())
+        groups = [[t for t in re.split(r"\W+", b) if t] for b in branches]
         out = []
         for asset_id, a in self.assets.items():
             if a["owner"] != owner_id or not self._matches(a, kinds, scope):
@@ -408,7 +409,7 @@ class FakeDb:
             if v is None:
                 continue
             text = html.unescape(_TAG.sub(" ", f"{v['title']} {v['body']}")).lower()
-            if all(term in text for term in terms):
+            if any(group and all(term in text for term in group) for group in groups):
                 out.append(
                     {
                         **{k: v2 for k, v2 in a.items() if k != "search_text"},

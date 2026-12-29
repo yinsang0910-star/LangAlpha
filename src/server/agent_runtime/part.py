@@ -21,6 +21,7 @@ from harness.agent.parts import (
     PlacedSkill,
     ProfilePart,
     RouteBuild,
+    RowBuild,
     ToolBuild,
     ToolSet,
     WebTools,
@@ -61,7 +62,9 @@ def default_engine(config_data: Mapping[str, Any], *, autodetect: bool = True) -
     the search that runs."""
     from src.tools.web.search import resolve_engine
 
-    return resolve_engine(str(config_data.get("search_api") or "tavily"), autodetect=autodetect)
+    return resolve_engine(
+        str(config_data.get("search_api") or "tavily"), autodetect=autodetect
+    )
 
 
 @dataclass(frozen=True)
@@ -88,10 +91,20 @@ def _tool_sets(build: ToolBuild) -> tuple[ToolSet, ...]:
     from src.tools.comments.reply import create_reply_to_comment_tool
     from src.tools.messaging import build_conversation_tools, build_messaging_tools
     from src.tools.preview.tool import create_preview_url_tool
+    from src.tools.private_assets.tool import (
+        get_private_asset,
+        propose_private_asset,
+        search_private_assets,
+    )
     from src.tools.thread_status.tool import build_thread_status_tool
     from src.tools.wakeups.tool import build_schedule_wakeup_tool
     from src.tools.widgets.show_widget import create_show_widget_tool
 
+    private_asset_tools = (
+        search_private_assets,
+        get_private_asset,
+        propose_private_asset,
+    )
     sets: list[ToolSet] = [
         # A service the agent runs on the computer, and an HTML view inline
         # in the chat. Both read the computer, so neither skips the gate.
@@ -107,6 +120,19 @@ def _tool_sets(build: ToolBuild) -> tuple[ToolSet, ...]:
             ),
             place=LEAD,
         ),
+        # The owner's approved rules, read-only search/get plus a candidate
+        # proposal; all run on the server, none touches the computer. Reads
+        # are allowed on a turn that saves nothing; a proposal writes a row.
+        ToolSet(
+            name="private_assets",
+            tools=private_asset_tools,
+            free_of_computer=tuple(tool.name for tool in private_asset_tools),
+            saves_nothing=tuple(
+                tool.name
+                for tool in private_asset_tools
+                if tool.name != "propose_private_asset"
+            ),
+        ),
     ]
     # Messaging the user (send_message), present only when a channel gateway
     # is configured. Never without the sender's own data: the tool acts as
@@ -116,7 +142,9 @@ def _tool_sets(build: ToolBuild) -> tuple[ToolSet, ...]:
     # and reaches the chat apps on the same terms. A send to an app attaches
     # files from the computer; where a message can go is `la message targets`.
     messaging = None
-    inputs = build.inputs if isinstance(build.inputs, RuntimeInputs) else RuntimeInputs()
+    inputs = (
+        build.inputs if isinstance(build.inputs, RuntimeInputs) else RuntimeInputs()
+    )
     if inputs.own_chat is not None:
         messaging, free = build_conversation_tools(
             build.role,
@@ -219,6 +247,17 @@ def _tool_sets(build: ToolBuild) -> tuple[ToolSet, ...]:
     return tuple(sets)
 
 
+def _row_writers(build: RowBuild) -> tuple[Any, ...]:
+    """Pre-fetch the private assets relevant to each user message into a row."""
+    if "private_assets" not in build.tool_sets:
+        return ()
+    from src.server.agent_runtime.private_assets import (
+        PrivateAssetsContextMiddleware,
+    )
+
+    return (PrivateAssetsContextMiddleware(),)
+
+
 def _main_middleware(build: ToolBuild) -> tuple[Any, ...]:
     """The hand-offs the user approved in advance, read where the Chief of
     Staff proposes one."""
@@ -268,6 +307,7 @@ def _profile() -> ProfilePart:
 RUNTIME = AgentPart(
     name="runtime",
     tool_sets=_tool_sets,
+    row_writers=_row_writers,
     main_middleware=_main_middleware,
     file_routes=_file_routes,
     prompt_defaults=_prompt_defaults,

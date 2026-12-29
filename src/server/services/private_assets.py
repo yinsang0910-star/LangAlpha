@@ -20,11 +20,29 @@ from src.server.database import private_assets as db
 KINDS = (
     "principle",
     "framework_rule",
+    "framework",
     "parameter_threshold",
+    "parameter",
     "strategy_version",
     "hypothesis",
     "review_case",
+    "review",
     "private_note",
+    "note",
+    "constraint",
+    "policy",
+)
+#: Kinds that are operating constraints/rules a strategy must obey. Read by
+#: strategy-side callers through ``active_policies`` and injected into a turn.
+CONSTRAINT_KINDS = (
+    "principle",
+    "framework_rule",
+    "framework",
+    "parameter_threshold",
+    "parameter",
+    "strategy_version",
+    "constraint",
+    "policy",
 )
 ROLES = ("owner", "system", "agent")
 
@@ -352,3 +370,30 @@ async def record_usage(
         used_at=_utc(used_at),
     )
     return _refuse(result)
+
+
+async def active_policies(
+    owner_id: str,
+    *,
+    as_of: datetime | None = None,
+    kinds: list[str] | None = None,
+    scope: dict | None = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Every approved constraint/rule in force at ``as_of`` (now by default).
+
+    Strategy-side backend callers use this instead of hardcoding any rule:
+    only active, approved private assets within their effective window are
+    returned; candidates and rejected versions never are.
+    """
+    chosen = kinds if kinds is not None else list(CONSTRAINT_KINDS)
+    for kind in chosen:
+        if kind not in KINDS:
+            raise _invalid(f"unknown kind: {kind}")
+    return await db.list_assets(
+        owner_id=owner_id,
+        as_of=_as_of(as_of),
+        kinds=chosen,
+        scope=scope,
+        limit=limit,
+    )

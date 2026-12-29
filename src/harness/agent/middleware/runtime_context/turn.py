@@ -58,7 +58,14 @@ from harness.agent.middleware.runtime_context.durable import (
     last_stated,
     rows_in_view,
 )
+from harness.agent.middleware.runtime_context.persistent import (
+    PERSISTENT_TIME_ROW_KIND,
+    persistent_paragraph,
+    persistent_time_row,
+)
+from harness.agent.middleware.runtime_context.run_line import reports_back, started_by
 from harness.agent.middleware.runtime_context.state import STATE_BASELINE, state_get
+
 # BUILT_IN_SURFACES is also read from here by callers outside this package.
 from harness.agent.middleware.runtime_context.surface import (
     BUILT_IN_SURFACES,
@@ -66,14 +73,12 @@ from harness.agent.middleware.runtime_context.surface import (
     names_chat_app,
     parse_surface,
 )
-from harness.agent.middleware.runtime_context.persistent import (
-    PERSISTENT_TIME_ROW_KIND,
-    persistent_paragraph,
-    persistent_time_row,
-)
 from harness.agent.middleware.runtime_context.templates import render_template
-from harness.agent.middleware.runtime_context.turn_context import ForkNotice, HomeAway, PersistentTurn
-from harness.agent.middleware.runtime_context.run_line import reports_back, started_by
+from harness.agent.middleware.runtime_context.turn_context import (
+    ForkNotice,
+    HomeAway,
+    PersistentTurn,
+)
 from harness.agent.wire import Device, TurnOrigin
 
 logger = logging.getLogger(__name__)
@@ -151,6 +156,11 @@ WAKEUP_CANCELLED_ROW_KIND = "wakeup_cancelled"
 #: the same way.
 COMMENT_GUIDANCE_ROW_KIND = "comment_guidance"
 
+#: Row kind of the approved private assets prefetched for a user message
+#: (``server/agent_runtime/private_assets.py``), which writes its own rendered
+#: block and is restated on the next user message rather than carried.
+PRIVATE_ASSETS_ROW_KIND = "private_assets"
+
 #: Rows that speak for no block, so a rebuild neither folds them in nor
 #: retires them, but a summary carries them: nobody states them again, the
 #: user's cancel of a wakeup holds whatever the blocks say, and a carried step
@@ -182,6 +192,7 @@ NON_CHANGE_ROW_KINDS = frozenset(
         PERSISTENT_TIME_ROW_KIND,
         MARKET_WATCH_ROW_KIND,
         COMMENT_GUIDANCE_ROW_KIND,
+        PRIVATE_ASSETS_ROW_KIND,
     }
 )
 
@@ -524,7 +535,7 @@ class TurnContextMiddleware(AgentMiddleware):
                 created_at=now,
             )
             return {"messages": [build_update_message(row)]}
-        except Exception:  # noqa: BLE001 - context is never worth failing a turn for
+        except Exception:
             logger.warning(
                 "[Turn] anchor row failed; the turn opens without one", exc_info=True
             )

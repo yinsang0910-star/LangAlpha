@@ -10,11 +10,17 @@ from pydantic import BaseModel, Field
 AssetKind = Literal[
     "principle",
     "framework_rule",
+    "framework",
     "parameter_threshold",
+    "parameter",
     "strategy_version",
     "hypothesis",
     "review_case",
+    "review",
     "private_note",
+    "note",
+    "constraint",
+    "policy",
 ]
 VersionStatus = Literal[
     "candidate", "approved", "rejected", "active", "superseded", "expired"
