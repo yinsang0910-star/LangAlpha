@@ -287,6 +287,9 @@ services:
       FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS: ${FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS:-0}
       FUTU_OPEND_HOST: ${FUTU_OPEND_HOST:-host.docker.internal}
       FUTU_OPEND_PORT: ${FUTU_OPEND_PORT:-11111}
+      # Trade password MD5 for unlock before real-money order writes; empty
+      # leaves auto-unlock off (read tools and SIMULATE are unaffected).
+      FUTU_TRADE_UNLOCK_PASSWORD_MD5: ${FUTU_TRADE_UNLOCK_PASSWORD_MD5:-}
       APP_ENV: ${APP_ENV:-}
     entrypoint:
       - "uv"
