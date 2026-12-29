@@ -9,7 +9,12 @@ import httpx
 import pytest
 
 from mcp_servers.futu_opend.adapter import FutuOpenD, OpenDConfig
-from src.server.futu_opend_adapter.server import DEFAULT_LISTEN, MCP_PATH, build_app
+from src.server.futu_opend_adapter.server import (
+    DEFAULT_LISTEN,
+    MCP_PATH,
+    _listen,
+    build_app,
+)
 from tests.unit.mcp_servers.test_futu_opend import FakeDF, make_fake_futu
 
 pytestmark = pytest.mark.asyncio
@@ -30,8 +35,8 @@ def _text(response: httpx.Response) -> dict:
     return json.loads(response.json()["result"]["content"][0]["text"])
 
 
-async def test_tools_list_over_loopback_http() -> None:
-    app = build_app()
+async def _listed_tool_names(**kwargs) -> set[str]:
+    app = build_app(**kwargs)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7783"
@@ -40,18 +45,47 @@ async def test_tools_list_over_loopback_http() -> None:
                 client, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
             )
     assert listed.status_code == 200, listed.text
-    names = {tool["name"] for tool in listed.json()["result"]["tools"]}
-    assert names == {
-        "futu_list_accounts",
-        "futu_account_info",
-        "futu_positions",
-        "futu_orders",
-        "futu_order_history",
-        "futu_deals",
-        "futu_deal_history",
-        "futu_market_snapshot",
-        *_ORDER_TOOLS,
-    }
+    return {tool["name"] for tool in listed.json()["result"]["tools"]}
+
+
+_READ_TOOLS = {
+    "futu_list_accounts",
+    "futu_account_info",
+    "futu_positions",
+    "futu_orders",
+    "futu_order_history",
+    "futu_deals",
+    "futu_deal_history",
+    "futu_market_snapshot",
+}
+
+
+async def test_tools_list_over_loopback_http_hides_order_tools_by_default(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS", raising=False)
+    assert await _listed_tool_names() == _READ_TOOLS
+
+
+async def test_order_tools_need_the_explicit_opt_in(monkeypatch) -> None:
+    monkeypatch.setenv("FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS", "1")
+    assert await _listed_tool_names() == _READ_TOOLS | _ORDER_TOOLS
+
+
+async def test_listen_refuses_a_non_loopback_bind(monkeypatch) -> None:
+    monkeypatch.setenv("FUTU_OPEND_ADAPTER_LISTEN", "0.0.0.0:7783")
+    with pytest.raises(ValueError, match="loopback"):
+        _listen()
+    monkeypatch.setenv("FUTU_OPEND_ADAPTER_LISTEN", "127.0.0.1:7783")
+    assert _listen() == ("127.0.0.1", 7783)
+
+
+async def test_finance_agent_ships_the_bundle() -> None:
+    from src.packs.finance.agent import _bundles
+
+    manifest = json.loads((_BUNDLE / "plugin.json").read_text(encoding="utf-8"))
+    assert manifest["name"] == "futu-opend"
+    assert "futu-opend" in _bundles()
 
 
 async def test_read_tool_call_reaches_the_adapter(monkeypatch) -> None:

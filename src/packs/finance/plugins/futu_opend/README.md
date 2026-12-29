@@ -11,4 +11,12 @@ Only the read tools are offered (`tools` in `plugin.json`). The three order
 tools (`futu_place_order`, `futu_modify_order`, `futu_cancel_order`) are
 withheld until they can run on the governed direct path: a sandbox tool call is
 not one interceptable event and carries no execution token, so offering them
-here would bypass the order approval flow.
+here would bypass the order approval flow. The adapter does not register them
+either unless `FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS=1` is set (the loopback
+server has no credential of its own, so a local process could otherwise call
+them directly).
+
+Run it with `uv run --with "futu-api==10.11.7108" --with "protobuf==6.33.6"
+python -m src.server.futu_opend_adapter`, or in compose with the opt-in profile
+(`docker compose --profile futu-opend up -d futu-opend-adapter`), which fetches
+`futu-api` on first start rather than baking it into the backend image.

@@ -260,9 +260,13 @@ services:
   # names. It shares the backend's network so that address reaches it here as
   # on a host-networked server. OpenD stays wherever the user runs it
   # (FUTU_OPEND_HOST, normally the host machine; on Docker Desktop that is
-  # host.docker.internal). Optional: without OpenD the server still lists its
-  # read tools and answers sdk_missing/connection errors.
+  # host.docker.internal). Opt-in via its profile so `make up` does not fetch
+  # futu-api from PyPI on every stack start:
+  #   docker compose --profile futu-opend up -d futu-opend-adapter
+  # Without OpenD the server still lists its read tools and answers
+  # sdk_missing/connection errors.
   futu-opend-adapter:
+    profiles: ["futu-opend"]
     build:
       context: .
       dockerfile: deploy/Dockerfile.dev
@@ -278,6 +282,9 @@ services:
         restart: true
     environment:
       FUTU_OPEND_ADAPTER_LISTEN: 127.0.0.1:7783
+      # Order tools stay unregistered unless this is set to 1 (see the bundle
+      # README: they need the governed direct path first).
+      FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS: ${FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS:-0}
       FUTU_OPEND_HOST: ${FUTU_OPEND_HOST:-host.docker.internal}
       FUTU_OPEND_PORT: ${FUTU_OPEND_PORT:-11111}
       APP_ENV: ${APP_ENV:-}
