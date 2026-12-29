@@ -246,6 +246,7 @@ def _http() -> HttpPart:
     from src.server.app.news import router as news_router
     from src.server.app.orders import router as orders_router
     from src.server.app.portfolio import router as portfolio_router
+    from src.server.app.rotation import router as rotation_router
     from src.server.app.sec_proxy import router as sec_proxy_router
     from src.server.app.strategy_trials import router as strategy_trials_router
     from src.server.app.thread_market_watch import router as thread_market_watch_router
@@ -269,6 +270,7 @@ def _http() -> HttpPart:
             insights_router,  # /api/v1/insights/* - AI market insights
             orders_router,  # /api/v1/orders/* - Order attempt ledger (read-only, user-scoped)
             strategy_trials_router,  # /api/v1/validation/* - Strategy trials and validation runs
+            rotation_router,  # /api/v1/rotation/* - Dynamic selection and rotation runs
             mcp_brokerages_router,  # /api/v1/mcp/brokerages - Shipped brokerage connectors
             _market_data_ws_router(),  # /ws/v1/market-data/* - Real-time WS proxy, or its status alone
         ),
