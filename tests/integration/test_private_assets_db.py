@@ -392,3 +392,24 @@ async def test_reject_expiry_naive_times_and_usage_rules(seed_user):
             used_by="decision:y",
         )
     assert pending.value.code == "invalid_request"
+
+
+async def test_expanded_kinds_and_active_policies(seed_user):
+    owner = seed_user["user_id"]
+    now = _now()
+    started = now - timedelta(days=1)
+
+    constraint = await _propose(owner, "Position cap", "Max 10%.", kind="constraint")
+    policy = await _propose(owner, "Risk policy", "Cut losses.", kind="policy")
+    hypothesis = await _propose(owner, "A guess", "Maybe up.", kind="hypothesis")
+    note = await _propose(owner, "A note", "Remember this.", kind="note")
+    for asset in (constraint, policy, hypothesis, note):
+        await _approve(owner, asset["asset_id"], started)
+
+    policies = await service.active_policies(owner, as_of=now)
+    assert {p["asset_id"] for p in policies} == {
+        constraint["asset_id"],
+        policy["asset_id"],
+    }
+    assert {p["kind"] for p in policies} == {"constraint", "policy"}
+    assert await service.active_policies(owner, as_of=started - timedelta(days=1)) == []
