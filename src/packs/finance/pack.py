@@ -434,7 +434,7 @@ def _credential_kinds() -> Mapping[str, Any]:
     """
     import os
 
-    from src.server.services.egress.builtin_parts import Credential, CredentialKind
+    from src.server.pack_api.relay import Credential, CredentialKind
 
     async def bearer() -> Credential:
         token = os.environ.get("FUTU_OPEND_ADAPTER_TOKEN", "").strip()
