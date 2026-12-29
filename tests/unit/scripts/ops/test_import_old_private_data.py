@@ -235,6 +235,53 @@ def _fixture(tmp_path):
                 "reasons": "受控样本：验证到期路径，不构成交易建议。",
                 "created_at": "2026-11-25T02:00:00+00:00",
                 "confidence": "0.50",
+                "event_id": "evt-ctrl",
+                "citations": "[]",
+            },
+            {
+                # No marker text: controlled by sharing the controlled event.
+                "judgment_id": "j-event",
+                "plan_id": "pl1",
+                "decision": "watch",
+                "reasons": "后次判断：按观察窗执行。",
+                "created_at": "2026-11-25T03:00:00+00:00",
+                "confidence": "0.50",
+                "event_id": "evt-ctrl",
+                "citations": "[]",
+            },
+            {
+                # No marker text and its own event: reaches control via citation.
+                "judgment_id": "j-cite",
+                "plan_id": "pl1",
+                "decision": "watch",
+                "reasons": "后次判断：按观察窗执行。",
+                "created_at": "2026-11-25T04:00:00+00:00",
+                "confidence": "0.50",
+                "event_id": None,
+                "citations": json.dumps([{"kind": "review", "id": "j-event"}]),
+            },
+            {
+                # No marker text, reached through previous_judgment_id.
+                "judgment_id": "j-prev",
+                "plan_id": "pl1",
+                "decision": "watch",
+                "reasons": "后次判断：按观察窗执行。",
+                "created_at": "2026-11-25T05:00:00+00:00",
+                "confidence": "0.50",
+                "event_id": None,
+                "previous_judgment_id": "j-ctrl",
+                "citations": "[]",
+            },
+            {
+                # No relation, caught by the broader marker text alone.
+                "judgment_id": "j-text",
+                "plan_id": "pl1",
+                "decision": "watch",
+                "reasons": "后次判断：不构成交易建议。",
+                "created_at": "2026-11-25T06:00:00+00:00",
+                "confidence": "0.50",
+                "event_id": None,
+                "citations": "[]",
             },
         ],
     )
@@ -260,6 +307,16 @@ def _fixture(tmp_path):
                 "revision": 1,
                 "applicability": '{"conditions":[],"domains":[],"symbols":["HK.02800"]}',
                 "at": "2026-11-27T11:59:36Z",
+            },
+            {
+                "judgment_id": "j-cite",
+                "work_id": "w6",
+                "event_review_id": "evr3",
+                "candidate_id": "c3",
+                "asset_id": "a3",
+                "revision": 1,
+                "applicability": '{"conditions":[],"domains":[],"symbols":["HK.02800"]}',
+                "at": "2026-11-28T11:59:36Z",
             },
         ],
     )
@@ -436,11 +493,13 @@ def test_specific_mappings(tmp_path):
 
     judgment = {it.source_id: it for it in _by_table(items, "research_judgments")}
     assert judgment["j1"].candidate is False
-    assert judgment["j-ctrl"].candidate is True
+    for sid in ("j-ctrl", "j-event", "j-cite", "j-prev", "j-text"):
+        assert judgment[sid].candidate is True, sid
 
     learning = {it.source_id: it for it in _by_table(items, "review_judgment_learning")}
     assert learning["j2"].candidate is False
     assert learning["j-ctrl"].candidate is True
+    assert learning["j-cite"].candidate is True
 
     seeds = {it.source_id: it for it in _by_table(items, "living_seeds")}
     assert set(seeds) == {"s1", "s-draft"}  # empty insufficient shell dropped

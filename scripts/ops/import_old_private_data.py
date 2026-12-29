@@ -37,8 +37,9 @@ strategy_reviews                   review       observation.assessment as body; 
 execution_reports                  review       instruction/status summary; binding+value
 execution_reviews                  review       verdict + one_line_reason; value parsed
 research_judgments                 review       decision in title; reasons as body;
-                                                controlled samples ("受控样本"/"非市场事实")
-                                                are imported as candidates, not active
+                                                controlled samples ("受控样本"/"不构成交易建议"
+                                                text, same event_id, or citing/linked to a
+                                                controlled judgment) are candidates, not active
 review_judgment_learning           review       links to event review/candidate/asset;
                                                 candidate when it references a controlled
                                                 research judgment
@@ -117,8 +118,9 @@ _TRIM_DEPTH = 4
 _TRIM_ITEMS = 20
 _TRIM_STR = 1000
 _NULLISH = (None, "None", "null")
-#: Rough markers of synthetic/controlled samples (not market knowledge).
-_CONTROLLED_MARKERS = ("受控样本", "非市场事实")
+#: Rough markers of synthetic/controlled samples (not market knowledge). The
+#: relationship rules below catch linked rows that lack these words.
+_CONTROLLED_MARKERS = ("受控样本", "非市场事实", "不构成交易建议", "受控")
 #: Living-seed states that are unverified claims: import as candidates.
 _SEED_CANDIDATE_STATES = ("draft", "insufficient")
 #: Market-cache keys stripped from any nested JSON.
@@ -618,12 +620,58 @@ def _execution_reviews(rows: list[dict], _src: Path) -> list[Item]:
     return out
 
 
-def _is_controlled_judgment(r: dict) -> bool:
-    return _is_controlled(f"{_s(r.get('decision'))} {_s(r.get('reasons'))}")
+def _citation_ids(raw: Any) -> set[str]:
+    citations = _json(raw, [])
+    if not isinstance(citations, list):
+        return set()
+    ids = set()
+    for c in citations:
+        cid = _s(c.get("id") if isinstance(c, dict) else c)
+        if cid:
+            ids.add(cid)
+    return ids
+
+
+def _controlled_judgment_ids(rows: list[dict]) -> set[str]:
+    """Ids tied to a controlled sample: marker text, same event, or linked judgment."""
+    by_id = {_s(r.get("judgment_id")): r for r in rows if _s(r.get("judgment_id"))}
+    controlled = {
+        sid
+        for sid, r in by_id.items()
+        if _is_controlled(json.dumps(r, ensure_ascii=False))
+    }
+    links: dict[str, set[str]] = {sid: set() for sid in by_id}
+    events: dict[str, set[str]] = {}
+    for sid, r in by_id.items():
+        event = _s(r.get("event_id"))
+        if event:
+            events.setdefault(event, set()).add(sid)
+        # A row citing/continuing a controlled judgment inherits control.
+        for other in _citation_ids(r.get("citations")):
+            if other in by_id:
+                links[other].add(sid)
+        prev = _s(r.get("previous_judgment_id"))
+        if prev in by_id:
+            links[prev].add(sid)
+        # A controlled judgment passes control forward to the one superseding it.
+        sup = _s(r.get("superseded_by"))
+        if sup in by_id:
+            links[sid].add(sup)
+    for group in events.values():
+        for sid in group:
+            links[sid] |= group
+    stack = list(controlled)
+    while stack:
+        for other in links.get(stack.pop(), ()):
+            if other not in controlled:
+                controlled.add(other)
+                stack.append(other)
+    return controlled
 
 
 def _research_judgments(rows: list[dict], _src: Path) -> list[Item]:
     table = "research_judgments"
+    controlled = _controlled_judgment_ids(rows)
     out = []
     for r in rows:
         sid = _s(r.get("judgment_id"))
@@ -639,26 +687,22 @@ def _research_judgments(rows: list[dict], _src: Path) -> list[Item]:
                 body=reasons or f"研究判读 {sid}（{decision}）",
                 structured={str(k): v for k, v in r.items()},
                 evidence=_evidence(table, sid, plan_id=r.get("plan_id")),
-                candidate=_is_controlled_judgment(r),
+                candidate=sid in controlled,
             )
         )
     return out
 
 
-def _controlled_judgment_ids(src: Path) -> set[str]:
+def _reachable_controlled_ids(src: Path) -> set[str]:
     path = src / "research_judgments.jsonl"
     if not path.exists():
         return set()
-    return {
-        _s(r.get("judgment_id"))
-        for r in _read_jsonl(path)
-        if _is_controlled_judgment(r)
-    }
+    return _controlled_judgment_ids(_read_jsonl(path))
 
 
 def _review_judgment_learning(rows: list[dict], src: Path) -> list[Item]:
     table = "review_judgment_learning"
-    controlled = _controlled_judgment_ids(src)
+    controlled = _reachable_controlled_ids(src)
     out = []
     for r in rows:
         sid = _s(r.get("judgment_id"))
