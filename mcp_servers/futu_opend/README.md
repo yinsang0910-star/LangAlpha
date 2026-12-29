@@ -40,6 +40,7 @@ Environment variables (all optional):
 | `FUTU_OPEND_LOGIN_RETRIES` | `2` | Backoff retries for `login_required` on reads (mutations never auto-retry) |
 | `FUTU_HISTORY_DIR` | `./data/futu_history` | Local history K-line cache directory (`futu_history_kline`) |
 | `FUTU_HISTORY_MAX_BYTES` | `268435456` (256 MiB) | Cache size cap; oldest series are evicted first (`0` disables eviction) |
+| `FUTU_TRADE_UNLOCK_PASSWORD_MD5` | unset | Trade password MD5 for `unlock_trade`; never logged, echoed or shown in `repr`; unset = no auto-unlock (reads/writes proceed as before) |
 
 Run the server with a Python environment that has both `futu-api` and `mcp`:
 
@@ -77,9 +78,25 @@ Envelope: `{"ok": true, "data": ...}` or
 
 Error codes: `sdk_missing`, `timeout`, `connection`, `login_required`,
 `outcome_unknown`, `invalid_argument`, `not_found`, `unsupported`,
-`quota_exhausted`, `not_subscribed`, `no_rights`, `rejected`, `source_error`.
+`quota_exhausted`, `not_subscribed`, `no_rights`, `trade_locked`, `rejected`,
+`source_error`.
 
 ## Contracts and quirks
+
+- **Trade unlock.** OpenD requires `unlock_trade(password_md5=..., is_unlock=True)`
+  on the trade connection before real-money trade APIs succeed, and it keeps
+  that state per connection. The adapter opens a fresh `OpenSecTradeContext`
+  per call, so the unlock is performed inside that same context whenever
+  `FUTU_TRADE_UNLOCK_PASSWORD_MD5` (or `OpenDConfig.unlock_password_md5`) is
+  set; `FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS=1` is still the only gate for
+  order tools. No password is hardcoded, logged, echoed in results or shown in
+  `repr(config)`. With no password configured every call runs exactly as
+  before (no hard block, REAL included); an OpenD "未解锁/unlock" rejection
+  comes back as `trade_locked`, non-retryable, with a hint naming the env var.
+  `FutuOpenD.unlock_trade(password_md5=None, is_unlock=True)` is available for
+  direct/verification use. **No `futu_unlock_trade` MCP tool** is exposed:
+  unlocking one short-lived connection would not affect the next call, and
+  keeping it env-only avoids handing the credential to the model.
 
 - **`trd_env` is verbatim.** `REAL` / `SIMULATE` are passed exactly as given;
   the adapter has no allow/deny policy and does not default or rewrite it.
@@ -158,8 +175,6 @@ Error codes: `sdk_missing`, `timeout`, `connection`, `login_required`,
 - Parquet storage (JSONL is used; swap in Parquet if bar volume grows).
 - History K-line subscription limit enforcement / auth policy — belongs to
   the private-assets governance layer, not this adapter.
-- Unlock-trade credentials: if OpenD requires unlocking trade for a real order,
-  the caller unlocks it in OpenD; the adapter never handles passwords.
 - Brokerage governance / order approval (`brokerage_capabilities`,
   `order_governance`) and brokerage catalog registration — next item.
 - Simulated accounts do not support deal queries in OpenD

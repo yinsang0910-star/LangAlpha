@@ -755,3 +755,90 @@ def test_mcp_history_kline_tool_uses_the_cache(monkeypatch, tmp_path):
         }
     )
     assert len(calls) == 1
+
+
+# --- trade unlock -----------------------------------------------------------
+
+_MD5 = "9f86d081884c7d659a2feaa0c55ad015"
+
+
+def test_config_reads_unlock_md5_from_env_and_hides_it(monkeypatch):
+    monkeypatch.setenv("FUTU_TRADE_UNLOCK_PASSWORD_MD5", f"  {_MD5} ")
+    cfg = OpenDConfig.from_env()
+    assert cfg.unlock_password_md5 == _MD5
+    assert _MD5 not in repr(cfg)
+    monkeypatch.delenv("FUTU_TRADE_UNLOCK_PASSWORD_MD5")
+    assert OpenDConfig.from_env().unlock_password_md5 is None
+
+
+def test_place_order_auto_unlocks_when_password_configured():
+    fake, calls, _ = make_fake_futu(
+        {
+            "unlock_trade": (0, None),
+            "place_order": (0, FakeDF([{"order_id": "1"}])),
+        }
+    )
+    api, _ = client(fake, unlock_password_md5=_MD5)
+    result = api.place_order(
+        7, "REAL", "US", code="US.AAPL", trd_side="BUY", qty=1, price=10.0
+    )
+    names = [c[0] for c in calls if c[1] == "trade" and c[0] != "init"]
+    assert names == ["unlock_trade", "place_order"]
+    unlock = [c for c in calls if c[0] == "unlock_trade"][0][2]
+    assert unlock == {"password_md5": _MD5, "is_unlock": True}
+    assert result["orders"][0]["order_id"] == "1"
+    assert _MD5 not in str(result)
+
+
+def test_no_password_skips_unlock_and_does_not_block_real():
+    fake, calls, _ = make_fake_futu({"place_order": (0, FakeDF([{"order_id": "1"}]))})
+    api, _ = client(fake)
+    api.place_order(7, "REAL", "US", code="US.AAPL", trd_side="BUY", qty=1, price=10.0)
+    assert not [c for c in calls if c[0] == "unlock_trade"]
+    assert [c[0] for c in calls if c[1] == "trade" and c[0] != "init"] == [
+        "place_order"
+    ]
+
+
+def test_trade_locked_error_is_classified_and_actionable():
+    fake, _, _ = make_fake_futu({"place_order": (-1, "交易未解锁，请先解锁")})
+    api, _ = client(fake)
+    with pytest.raises(FutuAdapterError) as err:
+        api.place_order(
+            7, "REAL", "US", code="US.AAPL", trd_side="BUY", qty=1, price=10.0
+        )
+    assert err.value.code == "trade_locked"
+    assert err.value.retryable is False
+    assert "FUTU_TRADE_UNLOCK_PASSWORD_MD5" in err.value.message
+
+
+def test_unlock_trade_uses_explicit_or_config_md5_and_never_leaks():
+    fake, calls, _ = make_fake_futu({"unlock_trade": (0, None)})
+    api, _ = client(fake)
+    assert api.unlock_trade(_MD5) == {"unlocked": True}
+    assert calls[-1][0] == "unlock_trade"
+    assert calls[-1][2] == {"password_md5": _MD5, "is_unlock": True}
+
+    api2, _ = client(fake, unlock_password_md5=_MD5)
+    assert api2.unlock_trade(is_unlock=False) == {"unlocked": False}
+    assert calls[-1][2] == {"password_md5": _MD5, "is_unlock": False}
+
+    with pytest.raises(FutuAdapterError) as err:
+        api.unlock_trade()
+    assert err.value.code == "invalid_argument"
+    assert _MD5 not in str(err.value.as_dict())
+
+
+def test_unlock_failure_is_classified_without_leaking_md5():
+    fake, _, _ = make_fake_futu({"unlock_trade": (-1, "解锁失败：密码错误")})
+    api, _ = client(fake, unlock_password_md5=_MD5)
+    with pytest.raises(FutuAdapterError) as err:
+        api.unlock_trade()
+    assert err.value.code == "trade_locked"
+    assert _MD5 not in str(err.value.as_dict())
+    with pytest.raises(FutuAdapterError) as err:
+        api.place_order(
+            7, "REAL", "US", code="US.AAPL", trd_side="BUY", qty=1, price=10.0
+        )
+    assert err.value.code == "trade_locked"
+    assert _MD5 not in str(err.value.as_dict())

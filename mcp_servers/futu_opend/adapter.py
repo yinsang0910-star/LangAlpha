@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
@@ -50,9 +50,12 @@ class OpenDConfig:
     timeout_seconds: float = _DEFAULT_TIMEOUT
     login_retries: int = _DEFAULT_LOGIN_RETRIES
     login_backoff_base: float = _DEFAULT_BACKOFF_BASE
+    #: MD5 of the trade password; never logged, echoed or shown in repr.
+    unlock_password_md5: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls) -> OpenDConfig:
+        unlock_md5 = (os.environ.get("FUTU_TRADE_UNLOCK_PASSWORD_MD5") or "").strip()
         return cls(
             host=os.environ.get("FUTU_OPEND_HOST", _DEFAULT_HOST),
             port=int(os.environ.get("FUTU_OPEND_PORT", _DEFAULT_PORT)),
@@ -62,6 +65,7 @@ class OpenDConfig:
             login_retries=int(
                 os.environ.get("FUTU_OPEND_LOGIN_RETRIES", _DEFAULT_LOGIN_RETRIES)
             ),
+            unlock_password_md5=unlock_md5 or None,
         )
 
 
@@ -154,7 +158,15 @@ _CONNECTION_HINTS = (
     "connectionclosed",
     "abnormal event timeout",
 )
-_LOGIN_HINTS = ("login_required", "login required", "未登录", "登录", "unlock", "解锁")
+_LOGIN_HINTS = ("login_required", "login required", "未登录", "登录")
+_LOCKED_HINTS = (
+    "unlock_trade",
+    "unlock trade",
+    "trade not unlocked",
+    "未解锁",
+    "解锁",
+    "unlock",
+)
 _QUOTA_HINTS = ("额度", "quota")
 _NOT_SUBSCRIBED_HINTS = ("请先订阅", "未订阅", "not subscribed", "subscribe")
 _NO_RIGHTS_HINTS = (
@@ -197,6 +209,12 @@ def classify_error(message: str, ret_code: int | None = None) -> FutuAdapterErro
             retryable=True,
             ret_code=ret_code,
             retry_after_seconds=1.0,
+        )
+    if any(h in lowered for h in _LOCKED_HINTS):
+        return FutuAdapterError(
+            "trade_locked",
+            f"{text} (set FUTU_TRADE_UNLOCK_PASSWORD_MD5 or call unlock_trade)",
+            ret_code=ret_code,
         )
     if any(h in lowered for h in _LOGIN_HINTS):
         return FutuAdapterError(
@@ -375,6 +393,7 @@ class FutuOpenD:
         invoke: Callable[[Any], Any],
         *,
         read_only: bool = True,
+        auto_unlock: bool = True,
     ) -> list[dict[str, Any]]:
         futu = self._futu()
         attempts = self.config.login_retries if read_only else 0
@@ -388,6 +407,10 @@ class FutuOpenD:
                     security_firm="N/A",
                 )
                 try:
+                    # OpenD keeps unlock state per connection, so unlock inside
+                    # the same context the call runs on when a password is set.
+                    if auto_unlock and self.config.unlock_password_md5:
+                        self._unlock_ctx(ctx, self.config.unlock_password_md5)
                     return invoke(ctx)
                 finally:
                     ctx.close()
@@ -474,6 +497,45 @@ class FutuOpenD:
         if value is None or (isinstance(value, str) and not value.strip()):
             raise FutuAdapterError("invalid_argument", f"{name} is required")
         return str(value)
+
+    def _unlock_ctx(self, ctx: Any, password_md5: str) -> None:
+        res = ctx.unlock_trade(password_md5=password_md5, is_unlock=True)
+        if not isinstance(res, tuple) or len(res) < 2:
+            raise FutuAdapterError("source_error", f"unexpected OpenD return: {res!r}")
+        ret, data = res[0], res[1]
+        if ret != 0:
+            raise classify_error(
+                str(data), ret_code=int(ret) if isinstance(ret, int) else None
+            )
+
+    def unlock_trade(
+        self,
+        password_md5: str | None = None,
+        *,
+        is_unlock: bool = True,
+        market: str = "N/A",
+    ) -> dict[str, Any]:
+        """Unlock (or lock) trade on a fresh trade context with the password MD5.
+
+        The MD5 comes from the argument or ``FUTU_TRADE_UNLOCK_PASSWORD_MD5``;
+        it is never echoed, logged or put into an error. OpenD keeps unlock
+        state per connection, so each trade call unlocks its own context
+        automatically when the config carries the MD5.
+        """
+        md5 = (password_md5 or self.config.unlock_password_md5 or "").strip()
+        if not md5:
+            raise FutuAdapterError(
+                "invalid_argument",
+                "unlock password MD5 is not configured: set "
+                "FUTU_TRADE_UNLOCK_PASSWORD_MD5",
+            )
+        self._trade_call(
+            market,
+            lambda ctx: ctx.unlock_trade(password_md5=md5, is_unlock=bool(is_unlock)),
+            read_only=False,
+            auto_unlock=False,
+        )
+        return {"unlocked": bool(is_unlock)}
 
     # -- accounts / reads --------------------------------------------------
 
