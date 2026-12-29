@@ -3,6 +3,10 @@
 五层验证引擎与真实费率模型（纯 Python，无表、无网络）。
 """
 
+from src.packs.finance.validation.backtest import (
+    TEMPLATE_DEFAULTS,
+    run_backtest,
+)
 from src.packs.finance.validation.fees import (
     DEFAULT_FEE_SCHEDULE,
     FeeBreakdown,
@@ -49,6 +53,7 @@ __all__ = [
     "HkOptionRates",
     "HkStockRates",
     "PboResult",
+    "TEMPLATE_DEFAULTS",
     "UsOptionRates",
     "UsStockRates",
     "block_bootstrap_ci",
@@ -62,6 +67,7 @@ __all__ = [
     "mean_return",
     "merge_config",
     "pbo_cscv",
+    "run_backtest",
     "sharpe_ratio",
     "us_option_fee",
     "us_option_settlement",
