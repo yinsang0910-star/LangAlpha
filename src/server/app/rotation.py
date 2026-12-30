@@ -6,6 +6,7 @@ tokens. The first version takes its market data from the request body
 (``snapshots`` and ``bars_by_code``); no data provider is wired yet.
 
 - POST /api/v1/rotation/run
+- POST /api/v1/rotation/compare
 - GET  /api/v1/rotation/runs
 - GET  /api/v1/rotation/runs/{run_id}
 """
@@ -13,18 +14,20 @@ tokens. The first version takes its market data from the request body
 from __future__ import annotations
 
 import logging
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from src.server.dependencies.principal import CurrentPrincipal, Principal
 from src.server.models.rotation import (
+    RotationCompareIn,
     RotationRunDetailOut,
     RotationRunIn,
     RotationRunListOut,
     RotationRunOut,
 )
 from src.server.services import rotation as service
+from src.server.services import rotation_review as review
 from src.server.services.rotation import RotationError
 from src.server.utils.api import handle_api_exceptions
 
@@ -97,6 +100,26 @@ async def run_rotation(
     except RotationError as exc:
         raise _http_error(exc) from None
     return RotationRunDetailOut.model_validate(row)
+
+
+@router.post("/compare")
+@handle_api_exceptions("compare rotation", logger)
+async def compare_rotation(
+    principal: CurrentPrincipal, body: RotationCompareIn
+) -> dict[str, Any]:
+    """Compare executing the given rotation vs holding the initial portfolio."""
+    try:
+        return review.compare_rotation(
+            body.initial_holdings,
+            body.actions,
+            body.prices_start,
+            body.prices_end,
+            body.cash_start,
+            budget=body.budget,
+            cost_bps=body.cost_bps,
+        )
+    except RotationError as exc:
+        raise _http_error(exc) from None
 
 
 @router.get("/runs", response_model=RotationRunListOut)

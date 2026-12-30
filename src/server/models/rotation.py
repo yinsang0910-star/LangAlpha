@@ -47,3 +47,16 @@ class RotationRunDetailOut(RotationRunOut):
 
 class RotationRunListOut(BaseModel):
     runs: list[RotationRunOut] = Field(default_factory=list)
+
+
+class RotationCompareIn(BaseModel):
+    """Inputs for an inline "execute rotation vs hold" comparison."""
+
+    initial_holdings: dict[str, float] = Field(default_factory=dict)
+    actions: list[dict[str, Any]] = Field(default_factory=list)
+    prices_start: dict[str, float] = Field(default_factory=dict)
+    prices_end: dict[str, float] = Field(default_factory=dict)
+    cash_start: float = 0.0
+    #: Per-position cash number, or {code: weight of initial equity}; null splits equally.
+    budget: float | dict[str, float] | None = None
+    cost_bps: float = 0.0
