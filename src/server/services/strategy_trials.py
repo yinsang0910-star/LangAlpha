@@ -12,9 +12,10 @@ unless the owner's active private assets override them: scope
 No business threshold is hardcoded here and no trial is auto-promoted.
 
 L2 reads the whole family's completed run series (losing trials included);
-L4 reads ``paper`` when the caller supplies one. When that data is absent the
-layer is stored with status ``insufficient`` (its gate gaps say why), not a
-made-up pass.
+L4 reads ``paper`` when the caller supplies one, otherwise the newest
+``paper_trial`` the owner linked to this strategy trial (open positions, closed
+trade returns and the derived OOS series). When neither exists the layer is
+stored with status ``insufficient`` (its gate gaps say why), not a made-up pass.
 """
 
 from __future__ import annotations
@@ -488,6 +489,10 @@ async def run_trial(
         candidate["strategy_returns"] = strategy_returns
         if len(series) >= 1:
             candidate["trials"] = series
+        if paper is None:
+            from src.server.services import paper_trials
+
+            paper = await paper_trials.linked_candidate(owner_id, tid)
         if paper:
             candidate["paper"] = dict(paper)
 
