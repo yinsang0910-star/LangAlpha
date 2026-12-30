@@ -1046,6 +1046,17 @@ async def import_items(
 
 
 async def _run(args: argparse.Namespace) -> int:
+    from src.server.database import pool as db_pool
+
+    pool = db_pool.get_or_create_pool()
+    await pool.open()
+    try:
+        return await _run_open(args)
+    finally:
+        await pool.close()
+
+
+async def _run_open(args: argparse.Namespace) -> int:
     items = build_items(
         Path(args.src),
         tables=_split(args.tables),
