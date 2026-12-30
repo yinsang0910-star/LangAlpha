@@ -4,8 +4,10 @@
 summary JSONB, error). ``autopilot_order`` is one order intent produced by a
 cycle (symbol, market, side BUY/SELL, qty, price, order_type, trd_env,
 account_id, action enter/exit) and its state machine:
-``proposed -> awaiting_approval -> approved -> submitted | deduped | failed``,
-``proposed -> denied``, ``awaiting_approval -> rejected``.
+``proposed -> awaiting_approval -> approved -> submitted | deduped | outcome_unknown | failed``,
+``proposed -> denied``, ``awaiting_approval -> rejected``. ``outcome_unknown`` marks a
+write whose answer was lost (order may exist) and blocks the symbol until
+reconciled.
 ``idempotency_key`` is unique and equals the order id, so the broker dedupes a
 retried send for the same intent. Every row is owner-scoped by ``owner_id``.
 
@@ -63,7 +65,7 @@ def upgrade() -> None:
             action TEXT NOT NULL CHECK (action IN ('enter', 'exit')),
             state TEXT NOT NULL DEFAULT 'proposed' CHECK (state IN (
                 'proposed', 'awaiting_approval', 'approved', 'submitted',
-                'deduped', 'failed', 'rejected', 'denied'
+                'deduped', 'outcome_unknown', 'failed', 'rejected', 'denied'
             )),
             policy_verdict JSONB NOT NULL DEFAULT '{}'::jsonb,
             futu_order_id TEXT,

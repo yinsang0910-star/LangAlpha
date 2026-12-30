@@ -5,11 +5,23 @@
   private asset with scope ``{"autopilot": "config"}`` (structured) or an
   explicit ``config`` argument (tests / callers). Nothing is hardcoded and a
   missing config raises ``AutopilotConfigMissing`` instead of guessing.
-- No business cooldown or hard rejection lives here: whether an order may be
-  placed without asking is decided only by the owner's policy assets through
-  ``policy_evaluator.evaluate(action="place_order", ...)``. The one safety
-  guard is REAL without ``FUTU_TRADE_UNLOCK_PASSWORD_MD5`` in the environment,
-  which refuses to send and marks the order ``failed``.
+- Authorization / 授权口径: constraints live only in the owner's private
+  assets, and ``policy_evaluator`` is deliberately allow-by-default (no
+  matching asset -> ``allow``). Autopilot adds no hard "no policy => deny"
+  rule: an action no asset covers is allowed. To get per-order confirmation
+  ("授权甲"), approve a global ``require_approval`` fallback policy asset
+  (empty scope, low priority); higher-priority scoped ``allow``/``deny``
+  assets then override it where the owner wants. Evaluation follows the
+  evaluator's convention: ``action="order.place"`` and context keys
+  ``account`` (= config.account_id) and ``tool="place_order"``, plus
+  symbol/market/side/qty/price/trd_env/cash/subject. A policy read error or
+  malformed asset is fail-closed (order ``denied``).
+- No business cooldown or hard rejection lives here. The safety guards are:
+  REAL without a valid 32-hex ``FUTU_TRADE_UNLOCK_PASSWORD_MD5`` in the
+  environment is refused and marked ``failed``; and the same owner/symbol
+  cannot get a second order while one is still open (``proposed`` ..
+  ``submitted`` / ``deduped`` / ``outcome_unknown``) or while the symbol is
+  in ``holdings``.
 - Market data is passed in (``snapshots``, ``bars_by_code``) so the cycle is
   testable without OpenD; ``scripts/ops/aodink_autopilot.py`` feeds live data.
 
@@ -41,14 +53,23 @@ Cycle / 一轮流程:
 4. ``exit`` actions need ``config.holdings``; without a holding they are
    skipped. With one, qty is ``floor(holding / lot) * lot`` (SELL, never above
    the holding).
-5. Each intent creates an ``autopilot_order`` (``proposed``) whose
+5. Before creating an order the cycle checks that the owner has no blocking
+   order for the same symbol in ``BLOCKING_STATES`` and that an ``enter``
+   symbol is not already in ``holdings``; otherwise the intent is skipped with
+   a reason (no row is created), so repeated cycles never re-buy the same
+   symbol.
+6. Each remaining intent creates an ``autopilot_order`` (``proposed``) whose
    ``idempotency_key`` equals its own id, then calls
-   ``policy_evaluator.evaluate``: ``allow`` -> ``approved`` (and submitted
-   when ``place=True``), ``require_approval`` -> ``awaiting_approval``,
-   ``deny`` (or a policy read error, fail closed) -> ``denied``.
-6. Submission claims ``approved -> submitted`` with a guarded update before
+   ``policy_evaluator.evaluate(action="order.place", ...)``: ``allow`` ->
+   ``approved`` (and submitted when ``place=True``), ``require_approval`` ->
+   ``awaiting_approval``, ``deny`` (or a policy read error, fail closed) ->
+   ``denied``.
+7. Submission claims ``approved -> submitted`` with a guarded update before
    calling ``FutuOpenD.place_order``, so the same order can never be sent
-   twice; the result lands ``submitted`` / ``deduped`` / ``failed``.
+   twice; the result lands ``submitted`` / ``deduped``. A timeout/connection
+   failure classified ``outcome_unknown`` lands in ``outcome_unknown`` (not
+   ``failed``) and keeps blocking new orders for that symbol until
+   ``reconcile_order`` finds the broker order; other errors land ``failed``.
 """
 
 from __future__ import annotations
@@ -56,6 +77,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
@@ -72,10 +94,21 @@ STATES = (
     "approved",
     "submitted",
     "deduped",
+    "outcome_unknown",
     "failed",
     "rejected",
     "denied",
 )
+#: States that block a new order for the same owner+symbol (open/submitted).
+BLOCKING_STATES = (
+    "proposed",
+    "awaiting_approval",
+    "approved",
+    "submitted",
+    "deduped",
+    "outcome_unknown",
+)
+_MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _CONFIG_KEYS = frozenset(
     {
         "enabled",
@@ -502,6 +535,29 @@ async def sync_cycle(
         summary["skipped_intents"] = skipped
 
         for intent in intents:
+            if intent["action"] == "enter" and float(
+                holdings.get(intent["symbol"]) or 0.0
+            ) > 0:
+                skipped.append(
+                    {
+                        "symbol": intent["symbol"],
+                        "action": intent["action"],
+                        "reason": "already in config.holdings",
+                    }
+                )
+                continue
+            existing = await db.blocking_order(
+                owner_id, intent["symbol"], states=BLOCKING_STATES
+            )
+            if existing is not None:
+                skipped.append(
+                    {
+                        "symbol": intent["symbol"],
+                        "action": intent["action"],
+                        "reason": f"existing order {existing['id']} is {existing['state']}",
+                    }
+                )
+                continue
             order_id = str(uuid.uuid4())
             order = await db.create_order(
                 owner_id,
@@ -521,18 +577,20 @@ async def sync_cycle(
                 created_at=_now(),
             )
             context = {
+                "subject": "owner",
                 "symbol": intent["symbol"],
                 "market": intent["market"],
                 "side": intent["side"],
                 "qty": intent["qty"],
                 "price": intent["price"],
                 "trd_env": cfg["trd_env"],
-                "account_id": cfg["account_id"],
+                "account": cfg["account_id"],
+                "tool": "place_order",
                 "cash": cfg["total_capital"],
             }
             try:
                 evaluation = await policy_evaluator.evaluate(
-                    action="place_order", context=context, owner_id=owner_id
+                    action="order.place", context=context, owner_id=owner_id
                 )
                 verdict = evaluation.verdict
                 verdict_json = evaluation.model_dump(mode="json")
@@ -669,19 +727,29 @@ async def submit_order(
         raise AutopilotConflict(
             f"order is {order['state']}; only an approved order can be submitted"
         )
-    if order["trd_env"] == "REAL" and not (
-        os.environ.get("FUTU_TRADE_UNLOCK_PASSWORD_MD5") or ""
-    ).strip():
-        return await db.update_order(
-            owner_id,
-            order["id"],
-            from_states=("approved",),
-            values={
-                "state": "failed",
-                "submitted_at": _now(),
-                "error": "REAL order refused: FUTU_TRADE_UNLOCK_PASSWORD_MD5 is not set",
-            },
-        )
+    if order["trd_env"] == "REAL":
+        md5 = (os.environ.get("FUTU_TRADE_UNLOCK_PASSWORD_MD5") or "").strip()
+        md5_error = None
+        if not md5:
+            md5_error = (
+                "REAL order refused: FUTU_TRADE_UNLOCK_PASSWORD_MD5 is not set"
+            )
+        elif not _MD5_RE.match(md5):
+            md5_error = (
+                "REAL order refused: FUTU_TRADE_UNLOCK_PASSWORD_MD5 must be a "
+                "32-character hex MD5"
+            )
+        if md5_error is not None:
+            return await db.update_order(
+                owner_id,
+                order["id"],
+                from_states=("approved",),
+                values={
+                    "state": "failed",
+                    "submitted_at": _now(),
+                    "error": md5_error,
+                },
+            )
     try:
         account_id = int(str(order["account_id"]).strip())
     except ValueError:
@@ -717,11 +785,17 @@ async def submit_order(
             idempotency_key=str(claimed["id"]),
         )
     except Exception as exc:
+        # A timeout/connection loss on a write may already have placed the
+        # order: keep it open for reconciliation instead of failed (retryable).
+        unknown = getattr(exc, "code", None) == "outcome_unknown"
         return await db.update_order(
             owner_id,
             order["id"],
             from_states=("submitted",),
-            values={"state": "failed", "error": f"{type(exc).__name__}: {exc}"},
+            values={
+                "state": "outcome_unknown" if unknown else "failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            },
         )
     deduped = bool(result.get("deduplicated"))
     return await db.update_order(
@@ -731,6 +805,86 @@ async def submit_order(
         values={
             "state": "deduped" if deduped else "submitted",
             "futu_order_id": _futu_order_id(result.get("orders")),
+        },
+    )
+
+
+async def reconcile_order(
+    order_id: Any,
+    owner_id: str,
+    *,
+    adapter: Any | None = None,
+    db_module: Any | None = None,
+) -> dict[str, Any]:
+    """Resolve an ``outcome_unknown`` order against today's broker orders.
+
+    Looks for a broker row whose ``remark`` equals the order's
+    ``idempotency_key`` (or whose ``order_id`` equals a recorded
+    ``futu_order_id``). Found -> ``submitted`` with that broker id. Not found
+    -> stays ``outcome_unknown`` (still blocking the symbol) with a note; the
+    owner decides manually. A query error also leaves it ``outcome_unknown``.
+    """
+    db = db_module or _db()
+    order = await _require_order(db, owner_id, order_id)
+    if order["state"] != "outcome_unknown":
+        raise AutopilotConflict(
+            f"order is {order['state']}; only outcome_unknown can be reconciled"
+        )
+    api = adapter if adapter is not None else _adapter()
+    try:
+        account_id = int(str(order["account_id"]).strip())
+        rows = await asyncio.to_thread(
+            api.orders,
+            account_id,
+            str(order["trd_env"]),
+            str(order["market"]),
+            refresh_cache=True,
+        )
+    except Exception as exc:
+        return (
+            await db.update_order(
+                owner_id,
+                order["id"],
+                from_states=("outcome_unknown",),
+                values={
+                    "error": f"reconcile failed: {type(exc).__name__}: {exc}"
+                },
+            )
+            or order
+        )
+    match = None
+    for row in rows or []:
+        if not isinstance(row, Mapping):
+            continue
+        remark = row.get("remark")
+        broker_id = row.get("order_id")
+        if remark in (order["idempotency_key"], order["id"]) or (
+            order.get("futu_order_id") is not None
+            and str(broker_id) == str(order["futu_order_id"])
+        ):
+            match = row
+            break
+    if match is None:
+        return (
+            await db.update_order(
+                owner_id,
+                order["id"],
+                from_states=("outcome_unknown",),
+                values={
+                    "error": "outcome_unknown: not found in today's orders; "
+                    "resolve manually before re-ordering"
+                },
+            )
+            or order
+        )
+    return await db.update_order(
+        owner_id,
+        order["id"],
+        from_states=("outcome_unknown",),
+        values={
+            "state": "submitted",
+            "futu_order_id": _futu_order_id([match]),
+            "error": None,
         },
     )
 
@@ -805,6 +959,7 @@ async def list_orders(
 
 
 __all__ = [
+    "BLOCKING_STATES",
     "CONFIG_SCOPE",
     "STATES",
     "TRD_ENVS",
@@ -818,6 +973,7 @@ __all__ = [
     "list_orders",
     "list_runs",
     "load_config",
+    "reconcile_order",
     "reject_order",
     "submit_order",
     "sync_cycle",

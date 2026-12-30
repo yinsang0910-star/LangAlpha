@@ -215,6 +215,18 @@ class FakeAutopilotDb:
         row = self.orders.get(order_id)
         return row["owner_id"] if row else None
 
+    async def blocking_order(
+        self, owner_id: str, symbol: str, *, states
+    ) -> dict | None:
+        rows = [
+            r
+            for r in self.orders.values()
+            if r["owner_id"] == owner_id
+            and r["symbol"] == symbol
+            and r["state"] in states
+        ]
+        return dict(rows[-1]) if rows else None
+
     async def list_orders(
         self, owner_id: str, *, state: str | None = None, limit: int = 100
     ) -> list[dict]:
@@ -240,21 +252,40 @@ class FakeAutopilotDb:
 
 
 class FakeAdapter:
-    """Mock broker: records place_order keyword arguments, never dials OpenD."""
+    """Mock broker: records place_order/orders calls, never dials OpenD."""
 
-    def __init__(self, *, result: dict | None = None, error: Exception | None = None):
+    def __init__(
+        self,
+        *,
+        result: dict | None = None,
+        error: Exception | None = None,
+        broker_orders: list[dict] | None = None,
+    ):
         self.calls: list[dict] = []
+        self.order_queries: list[dict] = []
         self.result = result or {
             "orders": [{"order_id": "FUTU-1"}],
             "deduplicated": False,
         }
         self.error = error
+        self.broker_orders = list(broker_orders or [])
 
     def place_order(self, **kwargs) -> dict:
         self.calls.append(kwargs)
         if self.error is not None:
             raise self.error
         return self.result
+
+    def orders(self, account_id, trd_env, market, **kwargs) -> list[dict]:
+        self.order_queries.append(
+            {
+                "account_id": account_id,
+                "trd_env": trd_env,
+                "market": market,
+                **kwargs,
+            }
+        )
+        return list(self.broker_orders)
 
 
 def policy_asset(effect: str, *, priority: int = 0, scope=None, reason: str = "") -> dict:
@@ -554,7 +585,7 @@ async def test_real_requires_unlock_env_and_then_submits(env, monkeypatch):
         adapter=adapter,
     )
     approved_id = dry["orders"][0]["id"]
-    monkeypatch.setenv("FUTU_TRADE_UNLOCK_PASSWORD_MD5", "md5-value")
+    monkeypatch.setenv("FUTU_TRADE_UNLOCK_PASSWORD_MD5", "a" * 32)
     submitted = await service.submit_order(
         approved_id, OWNER, adapter=adapter, db_module=env["db"]
     )
@@ -714,12 +745,14 @@ async def test_api_config_runs_orders_and_decisions(api_app, monkeypatch):
         orders = await client.get("/api/v1/autopilot/orders", params={"state": "awaiting_approval"})
         assert orders.status_code == 200
         assert orders.json()["orders"][0]["state"] == "awaiting_approval"
+        assert orders.json()["orders"][0]["account_id"] == "****0001"
         assert service.list_orders.await_args.kwargs["state"] == "awaiting_approval"
         assert service.list_orders.await_args.args[0] == OWNER
 
         approved = await client.post(f"/api/v1/autopilot/orders/{order['id']}/approve")
         assert approved.status_code == 200
         assert approved.json()["state"] == "submitted"
+        assert approved.json()["account_id"] == "****0001"
         assert service.approve_order.await_args.args[1] == OWNER
 
         rejected = await client.post(f"/api/v1/autopilot/orders/{order['id']}/reject")
@@ -787,3 +820,195 @@ async def test_owner_scoped_listing_and_not_found(env):
     with pytest.raises(service.AutopilotInvalid):
         await service.list_orders(OWNER, state="bogus", db_module=env["db"])
     assert [o["id"] for o in await service.list_orders(OWNER, state="submitted", db_module=env["db"])] == [order_id]
+
+
+# -- review follow-ups: policy convention, duplicate guard, outcome_unknown --
+
+
+@pytest.mark.asyncio
+async def test_scoped_policy_matches_convention_keys(env):
+    # Policy assets written per policy_evaluator's convention: scope keys
+    # action="order.place", account=<account_id>, tool="place_order".
+    env["policies"].append(
+        policy_asset(
+            "deny",
+            scope={
+                "action": "order.place",
+                "account": "90000001",
+                "tool": "place_order",
+                "symbol": "AAA.US",
+            },
+            reason="scoped block",
+        )
+    )
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "denied"
+    assert "scoped block" in order["error"]
+    assert order["policy_verdict"]["matched"][0]["effect"] == "deny"
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_scoped_require_approval_matches_account_and_tool(env):
+    env["policies"].append(
+        policy_asset(
+            "require_approval",
+            scope={"account": "90000001", "tool": "place_order"},
+            reason="confirm per order",
+        )
+    )
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "awaiting_approval"
+    assert any(
+        "confirm per order" in reason
+        for reason in order["policy_verdict"].get("reasons", [])
+    )
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_scope_for_another_account_does_not_match_and_uncovered_allows(env):
+    # Allow-by-default: a policy scoped to a different account does not match,
+    # and autopilot adds no "no policy => deny" rule of its own.
+    env["policies"].append(
+        policy_asset("deny", scope={"account": "other-account"}, reason="elsewhere")
+    )
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert result["orders"][0]["state"] == "submitted"
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_second_cycle_does_not_duplicate_enter_order(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    first = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert first["orders"][0]["state"] == "submitted"
+    assert len(adapter.calls) == 1
+
+    second = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert second["orders"] == []
+    assert any(
+        item["symbol"] == "AAA.US" and "existing order" in item["reason"]
+        for item in second["summary"]["skipped_intents"]
+    )
+    assert len(env["db"].orders) == 1
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_awaiting_order_also_blocks_next_cycle(env):
+    env["policies"].append(policy_asset("require_approval"))
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    first = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert first["orders"][0]["state"] == "awaiting_approval"
+    second = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert second["orders"] == []
+    assert len(env["db"].orders) == 1
+    approved = await service.approve_order(
+        first["orders"][0]["id"], OWNER, adapter=adapter, db_module=env["db"]
+    )
+    assert approved["state"] == "submitted"
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_outcome_unknown_blocks_new_orders_and_reconciles(env):
+    from mcp_servers.futu_opend.adapter import FutuAdapterError
+
+    snaps, bars = universe()
+    adapter = FakeAdapter(error=FutuAdapterError("outcome_unknown", "write timeout"))
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "outcome_unknown"
+    assert "write timeout" in order["error"]
+    assert len(adapter.calls) == 1
+
+    again = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert again["orders"] == []
+    assert len(env["db"].orders) == 1
+    assert len(adapter.calls) == 1
+
+    reconcile_adapter = FakeAdapter(
+        broker_orders=[{"order_id": "B-77", "remark": order["id"]}]
+    )
+    reconciled = await service.reconcile_order(
+        order["id"], OWNER, adapter=reconcile_adapter, db_module=env["db"]
+    )
+    assert reconciled["state"] == "submitted"
+    assert reconciled["futu_order_id"] == "B-77"
+    assert reconcile_adapter.order_queries[0]["account_id"] == 90000001
+    assert reconcile_adapter.order_queries[0]["trd_env"] == "SIMULATE"
+    assert reconcile_adapter.order_queries[0]["market"] == "US"
+    assert reconcile_adapter.order_queries[0]["refresh_cache"] is True
+
+
+@pytest.mark.asyncio
+async def test_reconcile_not_found_stays_outcome_unknown(env):
+    from mcp_servers.futu_opend.adapter import FutuAdapterError
+
+    snaps, bars = universe()
+    adapter = FakeAdapter(error=FutuAdapterError("outcome_unknown", "timeout"))
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order_id = result["orders"][0]["id"]
+    reconcile_adapter = FakeAdapter(broker_orders=[])
+    row = await service.reconcile_order(
+        order_id, OWNER, adapter=reconcile_adapter, db_module=env["db"]
+    )
+    assert row["state"] == "outcome_unknown"
+    assert "not found" in row["error"]
+    # Reconciling again is safe and still blocks the symbol.
+    again = await service.reconcile_order(
+        order_id, OWNER, adapter=reconcile_adapter, db_module=env["db"]
+    )
+    assert again["state"] == "outcome_unknown"
+
+
+@pytest.mark.asyncio
+async def test_real_rejects_malformed_unlock_md5_without_leaking(env, monkeypatch):
+    secret = "not-a-valid-md5-value"
+    monkeypatch.setenv("FUTU_TRADE_UNLOCK_PASSWORD_MD5", secret)
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config={**CONFIG, "trd_env": "REAL"},
+        adapter=adapter,
+    )
+    order = result["orders"][0]
+    assert order["state"] == "failed"
+    assert "32-character hex MD5" in order["error"]
+    assert secret not in order["error"]
+    assert adapter.calls == []

@@ -17,6 +17,13 @@ Usage:
     uv run python scripts/ops/aodink_autopilot.py --owner-id <user_id> --approve <order_id>
     uv run python scripts/ops/aodink_autopilot.py --owner-id <user_id> --reject <order_id>
 
+Authorization / 授权口径: constraints live only in the owner's private assets;
+policy_evaluator is allow-by-default (no matching asset -> allow), so to ask
+for per-order confirmation add a global ``require_approval`` policy asset
+(empty scope) and higher-priority scoped ``allow``/``deny`` assets on top.
+Autopilot evaluates with action ``order.place`` and context keys ``account``
+and ``tool=place_order``.
+
 Every cycle (and every loop iteration) opens and closes its own DB pool and
 catches its own errors, so a transient database or OpenD outage never stops
 the loop.
@@ -236,6 +243,8 @@ async def run(args: argparse.Namespace, adapter: Any | None = None) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.dry_run and (args.approve or args.reject):
+        parser.error("--dry-run cannot be combined with --approve or --reject")
     try:
         point_app_pool_at(args.dsn or build_db_uri())
         return asyncio.run(run(args))

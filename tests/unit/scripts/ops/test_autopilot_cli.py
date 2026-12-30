@@ -47,3 +47,13 @@ def test_parser_errors_are_clear(argv, message, capsys):
         parser.parse_args(argv)
     assert exc.value.code == 2
     assert message in capsys.readouterr().err
+
+
+def test_main_rejects_dry_run_with_approve_or_reject(capsys):
+    for flag in ("--approve", "--reject"):
+        with pytest.raises(SystemExit) as exc:
+            aodink_autopilot.main(
+                ["--owner-id", "owner-1", flag, "some-id", "--dry-run"]
+            )
+        assert exc.value.code == 2
+        assert "--dry-run cannot be combined" in capsys.readouterr().err

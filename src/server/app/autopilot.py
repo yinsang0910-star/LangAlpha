@@ -69,6 +69,10 @@ def _masked_account(account_id: str) -> str:
     return "*" * max(0, len(account_id) - len(tail)) + tail
 
 
+def _public_order(row: dict) -> dict:
+    return {**row, "account_id": _masked_account(str(row["account_id"]))}
+
+
 @router.get("/config", response_model=AutopilotConfigOut)
 @handle_api_exceptions("read autopilot config", logger)
 async def get_config(principal: CurrentPrincipal) -> AutopilotConfigOut:
@@ -105,7 +109,7 @@ async def list_orders(
     except AutopilotError as exc:
         raise _http_error(exc) from None
     return AutopilotOrderListOut(
-        orders=[AutopilotOrderOut.model_validate(r) for r in rows]
+        orders=[AutopilotOrderOut.model_validate(_public_order(r)) for r in rows]
     )
 
 
@@ -119,7 +123,7 @@ async def approve_order(
         row = await service.approve_order(order_id, principal.user_id)
     except AutopilotError as exc:
         raise _http_error(exc) from None
-    return AutopilotOrderOut.model_validate(row)
+    return AutopilotOrderOut.model_validate(_public_order(row))
 
 
 @router.post("/orders/{order_id}/reject", response_model=AutopilotOrderOut)
@@ -130,4 +134,4 @@ async def reject_order(principal: SessionOwner, order_id: str) -> AutopilotOrder
         row = await service.reject_order(order_id, principal.user_id)
     except AutopilotError as exc:
         raise _http_error(exc) from None
-    return AutopilotOrderOut.model_validate(row)
+    return AutopilotOrderOut.model_validate(_public_order(row))

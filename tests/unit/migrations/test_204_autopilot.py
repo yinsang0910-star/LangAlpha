@@ -87,7 +87,7 @@ def test_upgrade_creates_tables_indexes_and_bounds_its_lock(migration):
         "action TEXT NOT NULL CHECK (action IN ('enter', 'exit'))",
         "state TEXT NOT NULL DEFAULT 'proposed' CHECK (state IN ( "
         "'proposed', 'awaiting_approval', 'approved', 'submitted', "
-        "'deduped', 'failed', 'rejected', 'denied' ))",
+        "'deduped', 'outcome_unknown', 'failed', 'rejected', 'denied' ))",
         "policy_verdict JSONB NOT NULL DEFAULT '{}'::jsonb",
         "futu_order_id TEXT",
         "error TEXT",
