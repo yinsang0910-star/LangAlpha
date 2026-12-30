@@ -15,7 +15,7 @@ from harness.agent.parts import AgentPart, PromptBuild, installed, merge_by_part
 from harness.agent.prompts.formatter import workspace_path_vars
 from harness.core.paths import DEFAULT_SANDBOX_ROOT
 from src.config.product import get_product
-from src.utils.timezone_utils import get_timezone_label, zone_or_none
+from src.utils.timezone_utils import get_timezone_label, strftime_unpadded, zone_or_none
 
 _SLOTS = "slots"
 # The default that follows the product's identity on the prompt's first line.
@@ -373,4 +373,4 @@ def format_current_time(dt: datetime, timezone_str: str | None = None) -> str:
     if zone is not None:
         dt = dt.astimezone(zone)
     tz_label = get_timezone_label(dt)
-    return dt.strftime("%-I:%M %p") + f" {tz_label}, " + dt.strftime("%A, %B %-d, %Y")
+    return strftime_unpadded(dt, "%-I:%M %p") + f" {tz_label}, " + strftime_unpadded(dt, "%A, %B %-d, %Y")

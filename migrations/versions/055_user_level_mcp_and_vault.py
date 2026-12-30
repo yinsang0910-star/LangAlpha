@@ -788,7 +788,7 @@ def _bundled_server_names() -> frozenset[str]:
     root = Path(__file__).resolve().parents[2] / "plugins"
     for manifest in sorted(root.glob("*/mcp.json")):
         try:
-            servers = json.loads(manifest.read_text()).get("mcpServers") or {}
+            servers = json.loads(manifest.read_text(encoding="utf-8")).get("mcpServers") or {}
             names.update(name for name in servers if isinstance(name, str))
         except (OSError, ValueError, AttributeError, TypeError):
             continue
@@ -829,7 +829,7 @@ def _agent_config() -> Any:
     path = next((p for p in candidates if os.path.isfile(p)), None)
     if path is None:
         return None
-    return _substituted(_with_overlay(path, yaml.safe_load(path.read_text())))
+    return _substituted(_with_overlay(path, yaml.safe_load(path.read_text(encoding="utf-8"))))
 
 
 def _with_overlay(path: Path, config: Any) -> Any:
@@ -839,7 +839,7 @@ def _with_overlay(path: Path, config: Any) -> Any:
     overlay = path.with_name(f"{path.stem}.{app_env}{path.suffix}")
     if not app_env or not overlay.is_file():
         return config
-    return _merged(config, yaml.safe_load(overlay.read_text()) or {})
+    return _merged(config, yaml.safe_load(overlay.read_text(encoding="utf-8")) or {})
 
 
 def _merged(base: Any, overlay: Any) -> Any:

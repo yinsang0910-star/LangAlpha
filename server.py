@@ -133,6 +133,23 @@ if __name__ == "__main__":
         os.close(fd)
         os.environ["LANGALPHA_STARTUP_REFUSALS"] = refusals
 
+    if os.name == "nt":
+        # uvicorn 0.47 picks ProactorEventLoop for a single Windows process,
+        # which psycopg's async mode refuses. The app is written for
+        # SelectorEventLoop (src/server/app/setup.py), so pick it here.
+        import asyncio as _asyncio
+
+        import uvicorn.config as _uvicorn_config
+
+        _orig_loop_factory = _uvicorn_config.Config.get_loop_factory
+
+        def _win_loop_factory(self, _orig=_orig_loop_factory):
+            if self.loop in ("auto", "asyncio"):
+                return _asyncio.SelectorEventLoop
+            return _orig(self)
+
+        _uvicorn_config.Config.get_loop_factory = _win_loop_factory
+
     try:
         logger.info(f"Starting server on {args.host}:{args.port}")
         uvicorn.run(

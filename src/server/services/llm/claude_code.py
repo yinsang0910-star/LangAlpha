@@ -33,6 +33,7 @@ from src.llms.claude_code import (
 from src.llms.error_classification import iter_exception_chain
 from src.config.product import get_product
 from src.config.settings import get_claude_code_config
+from src.utils.timezone_utils import strftime_unpadded
 from src.server.database.claude_code_hosted import (
     CLAUDE_CODE_TURN, CLI_COMPUTER, CLOUD_TURN, STORED_TURN, live_cloud_turns,
 )
@@ -197,10 +198,10 @@ def _plan_time(until: datetime, zone: str | None) -> str:
     from src.server.contracts.wakeup_clock import user_zone_of
 
     if zone is None:
-        return until.astimezone(UTC).strftime("%b %-d, %H:%M UTC")
+        return strftime_unpadded(until.astimezone(UTC), "%b %-d, %H:%M UTC")
     local = until.astimezone(user_zone_of(zone))
     today = local.date() == datetime.now(local.tzinfo).date()
-    return local.strftime("%-I:%M %p %Z" if today else "%a %b %-d, %-I:%M %p %Z")
+    return strftime_unpadded(local, "%-I:%M %p %Z" if today else "%a %b %-d, %-I:%M %p %Z")
 
 
 def plan_detail(exc: BaseException) -> dict[str, Any] | None:

@@ -20,6 +20,7 @@ import asyncio
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    import src.utils.win_compat  # noqa: F401  # POSIX-only stdlib shims
 
 # ============================================================================
 # Imports and Global Variables

@@ -19,6 +19,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from src.config.settings import get_config, get_langsmith_metadata
+from src.utils.timezone_utils import strftime_unpadded
 from src.llms.reply_end import early_end
 from src.packs.finance.database import market_insight as insight_db
 from src.packs.finance.insight_translation import add_translations
@@ -75,12 +76,12 @@ Include 4-8 news_items and 3-5 topics. Respond with ONLY the JSON object.
 
 def _build_instruction(insight_type: str, now_et: datetime) -> str:
     """Build the research instruction for the given job type."""
-    time_str = now_et.strftime("%A, %B %-d, %Y %-I:%M %p ET")
-    today_date = now_et.strftime("%A, %B %-d, %Y")
+    time_str = strftime_unpadded(now_et, "%A, %B %-d, %Y %-I:%M %p ET")
+    today_date = strftime_unpadded(now_et, "%A, %B %-d, %Y")
 
     if insight_type == "pre_market":
         yesterday = now_et - timedelta(days=1)
-        yesterday_date = yesterday.strftime("%A, %B %-d, %Y")
+        yesterday_date = strftime_unpadded(yesterday, "%A, %B %-d, %Y")
         return (
             f"Current time: {time_str}\n\n"
             f"Curate the most significant US financial market news "
@@ -90,8 +91,8 @@ def _build_instruction(insight_type: str, now_et: datetime) -> str:
         )
 
     if insight_type == "market_update":
-        window_end = now_et.strftime("%-I:%M %p")
-        window_start = (now_et - timedelta(hours=1)).strftime("%-I:%M %p")
+        window_end = strftime_unpadded(now_et, "%-I:%M %p")
+        window_start = strftime_unpadded(now_et - timedelta(hours=1), "%-I:%M %p")
         return (
             f"Current time: {time_str}\n\n"
             f"Curate the most significant US financial market news from the "
@@ -114,7 +115,7 @@ def _build_personalized_instruction(
     symbols_context: str, now_et: datetime
 ) -> str:
     """Build a personalized insight prompt with watchlist/portfolio context."""
-    time_str = now_et.strftime("%A, %B %-d, %Y %-I:%M %p ET")
+    time_str = strftime_unpadded(now_et, "%A, %B %-d, %Y %-I:%M %p ET")
     return (
         f"Current time: {time_str}\n\n"
         f"Generate a personalized market brief focused on the user's portfolio "

@@ -53,7 +53,7 @@ def _backfill_config() -> dict:
                             if os.path.isfile(p / "agent_config.yaml")), None)
     if not config_path:
         return {}
-    return _with_overlay(config_path, yaml.safe_load(config_path.read_text()) or {})
+    return _with_overlay(config_path, yaml.safe_load(config_path.read_text(encoding="utf-8")) or {})
 
 
 def _with_overlay(path: Path, config: dict) -> dict:
@@ -64,7 +64,7 @@ def _with_overlay(path: Path, config: dict) -> dict:
     overlay = path.with_name(f"{path.stem}.{app_env}{path.suffix}")
     if not app_env or not overlay.is_file():
         return config
-    return _merged(config, yaml.safe_load(overlay.read_text()) or {})
+    return _merged(config, yaml.safe_load(overlay.read_text(encoding="utf-8")) or {})
 
 
 def _merged(base, overlay):
