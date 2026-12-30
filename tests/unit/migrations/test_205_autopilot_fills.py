@@ -3,16 +3,9 @@
 from importlib import import_module
 from unittest.mock import Mock
 
-from src.server.services.pack_migrations import BASE_HEAD
-
-
 def test_205_follows_204_and_extends_the_order_check(monkeypatch):
     migration = import_module("migrations.versions.205_autopilot_fills")
-    assert (BASE_HEAD, migration.revision, migration.down_revision) == (
-        "205",
-        "205",
-        "204",
-    )
+    assert (migration.revision, migration.down_revision) == ("205", "204")
     op = Mock()
     monkeypatch.setattr(migration, "op", op)
     migration.upgrade()

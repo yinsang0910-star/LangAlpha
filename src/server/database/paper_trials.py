@@ -113,6 +113,20 @@ async def list_trials(
         return list(await cur.fetchall())
 
 
+async def latest_trial_by_template(
+    owner_id: str, template: str, *, state: str | None = None
+) -> dict[str, Any] | None:
+    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            f"SELECT {_TRIAL_COLS} FROM paper_trial "
+            "WHERE owner_id = %s AND template = %s "
+            "AND (%s::text IS NULL OR state = %s::text) "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (owner_id, template, state, state),
+        )
+        return await cur.fetchone()
+
+
 async def set_state(
     owner_id: str,
     trial_id: str,

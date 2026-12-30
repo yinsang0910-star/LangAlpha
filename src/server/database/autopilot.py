@@ -37,6 +37,7 @@ _UPDATABLE = frozenset(
         "decided_at",
         "submitted_at",
         "dealt_qty",
+        "paper_recorded_at",
     }
 )
 _JSON_COLS = frozenset({"policy_verdict"})
@@ -184,6 +185,18 @@ async def orders_in_states(
             f"SELECT {_ORDER_COLS} FROM autopilot_order "
             "WHERE owner_id = %s AND state = ANY(%s::text[])",
             (owner_id, list(states)),
+        )
+        return list(await cur.fetchall())
+
+
+async def filled_orders_unrecorded(owner_id: str) -> list[dict[str, Any]]:
+    """Filled orders whose paper-trial write has not happened yet."""
+    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            f"SELECT {_ORDER_COLS} FROM autopilot_order "
+            "WHERE owner_id = %s AND state = 'filled' "
+            "AND paper_recorded_at IS NULL ORDER BY updated_at, id",
+            (owner_id,),
         )
         return list(await cur.fetchall())
 

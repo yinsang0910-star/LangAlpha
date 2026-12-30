@@ -19,6 +19,7 @@ from httpx import ASGITransport, AsyncClient
 from src.server.app.autopilot import router
 from src.server.dependencies.principal import Principal, get_principal
 from src.server.services import autopilot as service
+from src.server.services import paper_trials as paper_service
 from src.server.services import policy_evaluator, private_assets, rotation as rotation_service
 
 pytestmark = pytest.mark.pack("finance")
@@ -198,6 +199,7 @@ class FakeAutopilotDb:
             "futu_order_id": None,
             "error": None,
             "idempotency_key": idempotency_key,
+            "paper_recorded_at": None,
             "created_at": created_at,
             "updated_at": created_at,
             "decided_at": None,
@@ -235,6 +237,15 @@ class FakeAutopilotDb:
             if row["owner_id"] == owner_id and row["state"] in states
         ]
 
+    async def filled_orders_unrecorded(self, owner_id: str) -> list[dict]:
+        return [
+            dict(row)
+            for row in self.orders.values()
+            if row["owner_id"] == owner_id
+            and row["state"] == "filled"
+            and row.get("paper_recorded_at") is None
+        ]
+
     async def list_orders(
         self, owner_id: str, *, state: str | None = None, limit: int = 100
     ) -> list[dict]:
@@ -257,6 +268,145 @@ class FakeAutopilotDb:
         row.update(values)
         row["updated_at"] = NOW
         return dict(row)
+
+
+class FakePaperLedger:
+    """In-memory stand-in for ``src.server.database.paper_trials``."""
+
+    def __init__(self) -> None:
+        self.trials: dict[str, dict] = {}
+        self.positions: dict[str, dict] = {}
+        self.trades: dict[str, dict] = {}
+
+    def _owned(self, owner_id: str, trial_id: str) -> dict | None:
+        row = self.trials.get(trial_id)
+        if row is None or row["owner_id"] != owner_id:
+            return None
+        return row
+
+    async def create_trial(self, owner_id: str, **fields) -> dict:
+        row = {
+            "id": str(uuid.uuid4()),
+            "owner_id": owner_id,
+            "state": "running",
+            "ended_at": None,
+            "created_at": fields["started_at"],
+            "updated_at": fields["started_at"],
+            **fields,
+        }
+        self.trials[row["id"]] = row
+        return dict(row)
+
+    async def get_trial(self, owner_id: str, trial_id: str) -> dict | None:
+        row = self._owned(owner_id, trial_id)
+        return dict(row) if row else None
+
+    async def trial_owner(self, trial_id: str) -> str | None:
+        row = self.trials.get(trial_id)
+        return row["owner_id"] if row else None
+
+    async def list_trials(
+        self, owner_id: str, *, state: str | None = None, limit: int = 100
+    ) -> list[dict]:
+        rows = [
+            dict(r)
+            for r in self.trials.values()
+            if r["owner_id"] == owner_id and (state is None or r["state"] == state)
+        ]
+        rows.sort(key=lambda r: r["created_at"], reverse=True)
+        return rows[:limit]
+
+    async def latest_trial_by_template(
+        self, owner_id: str, template: str, *, state: str | None = None
+    ) -> dict | None:
+        rows = [
+            dict(r)
+            for r in self.trials.values()
+            if r["owner_id"] == owner_id
+            and r.get("template") == template
+            and (state is None or r["state"] == state)
+        ]
+        rows.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+        return rows[0] if rows else None
+
+    async def create_position(
+        self, owner_id: str, trial_id: str, **fields
+    ) -> dict | None:
+        if self._owned(owner_id, trial_id) is None:
+            return None
+        at = fields.pop("at")
+        row = {
+            "id": str(uuid.uuid4()),
+            "paper_trial_id": trial_id,
+            "status": "open",
+            "exit_price": None,
+            "exit_time": None,
+            "net_return": None,
+            "updated_at": at,
+            **fields,
+        }
+        self.positions[row["id"]] = row
+        return dict(row)
+
+    async def get_position(
+        self, owner_id: str, trial_id: str, position_id: str
+    ) -> dict | None:
+        row = self.positions.get(position_id)
+        if row is None or row["paper_trial_id"] != trial_id:
+            return None
+        if self._owned(owner_id, trial_id) is None:
+            return None
+        return dict(row)
+
+    async def list_positions(
+        self, owner_id: str, trial_id: str, *, status: str | None = None
+    ) -> list[dict]:
+        if self._owned(owner_id, trial_id) is None:
+            return []
+        rows = [
+            dict(p)
+            for p in self.positions.values()
+            if p["paper_trial_id"] == trial_id
+            and (status is None or p["status"] == status)
+        ]
+        rows.sort(key=lambda p: (p["entry_time"], p["id"]))
+        return rows
+
+    async def list_trades(self, owner_id: str, trial_id: str) -> list[dict]:
+        if self._owned(owner_id, trial_id) is None:
+            return []
+        rows = [dict(t) for t in self.trades.values() if t["paper_trial_id"] == trial_id]
+        rows.sort(key=lambda t: (t["exit_time"], t["id"]))
+        return rows
+
+    async def close_position(
+        self, owner_id: str, trial_id: str, position_id: str, **fields
+    ) -> dict | None:
+        position = self.positions.get(position_id)
+        if position is None or position["paper_trial_id"] != trial_id:
+            return None
+        if self._owned(owner_id, trial_id) is None or position["status"] != "open":
+            return None
+        at = fields.pop("at")
+        position.update(
+            status="closed",
+            exit_price=fields["exit_price"],
+            exit_time=fields["exit_time"],
+            net_return=fields["net_return"],
+            updated_at=at,
+        )
+        trade = {
+            "id": str(uuid.uuid4()),
+            "paper_trial_id": trial_id,
+            "symbol": position["symbol"],
+            "market": position["market"],
+            "side": position["side"],
+            "qty": position["qty"],
+            "entry_price": position["entry_price"],
+            **fields,
+        }
+        self.trades[trade["id"]] = trade
+        return {"position": dict(position), "trade": dict(trade)}
 
 
 class FakeAdapter:
@@ -311,15 +461,22 @@ def policy_asset(effect: str, *, priority: int = 0, scope=None, reason: str = ""
 def env(monkeypatch):
     db = FakeAutopilotDb()
     rotation_db = FakeRotationDb()
+    paper_db = FakePaperLedger()
     policies: list[dict] = []
     monkeypatch.setattr(service, "_db", lambda: db)
     monkeypatch.setattr(rotation_service, "_db", lambda: rotation_db)
+    monkeypatch.setattr(paper_service, "_db", lambda: paper_db)
 
     async def fake_policies(owner_id: str, as_of):
         return list(policies)
 
     monkeypatch.setattr(policy_evaluator, "_load_policies", fake_policies)
-    return {"db": db, "rotation_db": rotation_db, "policies": policies}
+    return {
+        "db": db,
+        "rotation_db": rotation_db,
+        "paper_db": paper_db,
+        "policies": policies,
+    }
 
 
 # -- config -----------------------------------------------------------------
@@ -442,7 +599,7 @@ async def test_enter_rounds_qty_with_allocation_budget_and_submits_once(env):
 
 
 @pytest.mark.asyncio
-async def test_dry_run_leaves_order_approved_without_placing(env):
+async def test_dry_run_records_non_blocking_state_without_placing(env):
     snaps, bars = universe()
     adapter = FakeAdapter()
     result = await service.sync_cycle(
@@ -454,8 +611,38 @@ async def test_dry_run_leaves_order_approved_without_placing(env):
         place=False,
         adapter=adapter,
     )
-    assert result["orders"][0]["state"] == "approved"
+    assert result["orders"][0]["state"] == "dry_run"
     assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_dry_run_twice_then_real_run_still_places_order(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    for _ in range(2):
+        dry = await service.sync_cycle(
+            OWNER,
+            snapshots=snaps,
+            bars_by_code=bars,
+            as_of=AS_OF,
+            config=CONFIG,
+            place=False,
+            adapter=adapter,
+        )
+        assert [o["state"] for o in dry["orders"]] == ["dry_run"]
+    assert adapter.calls == []
+
+    real = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config=CONFIG,
+        place=True,
+        adapter=adapter,
+    )
+    assert [o["state"] for o in real["orders"]] == ["submitted"]
+    assert len(adapter.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -582,22 +769,14 @@ async def test_real_requires_unlock_env_and_then_submits(env, monkeypatch):
     assert "FUTU_TRADE_UNLOCK_PASSWORD_MD5" in order["error"]
     assert adapter.calls == []
 
-    # Dry-run leaves one approved; with the env var set, submit sends REAL.
-    dry = await service.sync_cycle(
-        OWNER,
-        snapshots=snaps,
-        bars_by_code=bars,
-        as_of=AS_OF,
-        config=real_config,
-        place=False,
-        adapter=adapter,
-    )
-    approved_id = dry["orders"][0]["id"]
+    # The failed REAL order does not block; with the env var set a new cycle
+    # creates and submits a REAL order.
     monkeypatch.setenv("FUTU_TRADE_UNLOCK_PASSWORD_MD5", "a" * 32)
-    submitted = await service.submit_order(
-        approved_id, OWNER, adapter=adapter, db_module=env["db"]
+    submitted = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config=real_config, adapter=adapter,
     )
-    assert submitted["state"] == "submitted"
+    assert submitted["orders"][0]["state"] == "submitted"
     assert adapter.calls[0]["trd_env"] == "REAL"
 
 
@@ -1168,8 +1347,11 @@ async def test_receipts_match_once_by_remark_and_leave_unresolved_orders_alone(e
     assert [(r["id"], r["state"], r["dealt_qty"]) for r in updated] == [
         (order["id"], "filled", 20)
     ]
+    assert env["paper_db"].trials != {}
     assert await service.sync_broker_orders(OWNER, rows) == []
-    db.update_order.assert_awaited_once()
+    # fill transition + paper_recorded_at marker
+    assert db.update_order.await_count == 2
+    assert len(env["paper_db"].positions) == 1
 
 
 @pytest.mark.asyncio
@@ -1208,3 +1390,144 @@ async def test_exit_uses_same_holdings_as_rotation(env, monkeypatch, positions, 
     else:
         assert adapter.calls == []
         assert "no holding" in result["summary"]["skipped_intents"][0]["reason"]
+
+
+# -- paper-trial ledger writeback -------------------------------------------
+
+
+def _fill_row(broker_id: str, status: str, qty: float, price: float | None = None) -> dict:
+    row = {"order_id": broker_id, "order_status": status, "dealt_qty": qty}
+    if price is not None:
+        row["dealt_avg_price"] = price
+    return row
+
+
+@pytest.mark.asyncio
+async def test_validate_config_accepts_optional_paper_trial_id():
+    trial_id = str(uuid.uuid4())
+    assert service.validate_config(CONFIG)["paper_trial_id"] is None
+    cfg = service.validate_config({**CONFIG, "paper_trial_id": trial_id})
+    assert cfg["paper_trial_id"] == trial_id
+    with pytest.raises(service.AutopilotInvalid):
+        service.validate_config({**CONFIG, "paper_trial_id": "not-a-uuid"})
+
+
+@pytest.mark.asyncio
+async def test_filled_buy_opens_paper_position_once(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    first = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config=CONFIG, adapter=adapter,
+    )
+    order_id = first["orders"][0]["id"]
+    rows = [_fill_row("FUTU-1", "FILLED_ALL", 20, 9.5)]
+    await service.sync_broker_orders(OWNER, rows)
+
+    paper_db = env["paper_db"]
+    assert len(paper_db.trials) == 1
+    trial = next(iter(paper_db.trials.values()))
+    assert (trial["name"], trial["template"]) == ("autopilot", "autopilot")
+    positions = await paper_db.list_positions(OWNER, trial["id"])
+    assert len(positions) == 1
+    pos = positions[0]
+    assert (pos["symbol"], pos["market"], pos["side"]) == ("AAA.US", "US", "long")
+    assert pos["qty"] == 20.0 and pos["entry_price"] == 9.5
+    assert pos["new_risk"] is None and pos["status"] == "open"
+    assert env["db"].orders[order_id]["paper_recorded_at"] is not None
+
+    # Replaying the same broker snapshot never writes a second position.
+    assert await service.sync_broker_orders(OWNER, rows) == []
+    assert len(await paper_db.list_positions(OWNER, trial["id"])) == 1
+
+
+@pytest.mark.asyncio
+async def test_filled_sell_closes_paper_position_with_net_return(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config=CONFIG, adapter=adapter,
+    )
+    await service.sync_broker_orders(OWNER, [_fill_row("FUTU-1", "FILLED_ALL", 20, 10.0)])
+    paper_db = env["paper_db"]
+    trial_id = next(iter(paper_db.trials))
+
+    sell_id = str(uuid.uuid4())
+    await env["db"].create_order(
+        OWNER,
+        order_id=sell_id,
+        run_id=None,
+        symbol="AAA.US",
+        market="US",
+        side="SELL",
+        qty=20,
+        price=12.0,
+        order_type="NORMAL",
+        trd_env="SIMULATE",
+        account_id="90000001",
+        action="exit",
+        state="submitted",
+        idempotency_key=sell_id,
+        created_at=NOW,
+    )
+    await env["db"].update_order(
+        OWNER, sell_id, from_states=("submitted",), values={"futu_order_id": "FUTU-SELL"}
+    )
+    updated = await service.sync_broker_orders(
+        OWNER, [_fill_row("FUTU-SELL", "FILLED_ALL", 20, 12.0)]
+    )
+    assert [o["state"] for o in updated] == ["filled"]
+    positions = await paper_db.list_positions(OWNER, trial_id)
+    assert positions[0]["status"] == "closed"
+    trades = await paper_db.list_trades(OWNER, trial_id)
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade["exit_price"] == 12.0 and trade["fees"] == 0.0
+    assert trade["net_return"] == pytest.approx(0.2)
+    assert sell_id in trade["note"]
+    summary = await paper_service.summary(OWNER, trial_id)
+    assert summary["closed_count"] == 1
+    assert summary["total_return"] == pytest.approx(0.2)
+
+
+@pytest.mark.asyncio
+async def test_partial_fill_is_not_written_until_filled(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config=CONFIG, adapter=adapter,
+    )
+    await service.sync_broker_orders(OWNER, [_fill_row("FUTU-1", "FILLED_PART", 5, 10.0)])
+    assert env["paper_db"].trials == {}
+    assert env["paper_db"].positions == {}
+
+    await service.sync_broker_orders(OWNER, [_fill_row("FUTU-1", "FILLED_ALL", 20, 10.0)])
+    trial = next(iter(env["paper_db"].trials.values()))
+    positions = await env["paper_db"].list_positions(OWNER, trial["id"])
+    assert [(p["qty"], p["entry_price"]) for p in positions] == [(20.0, 10.0)]
+
+
+@pytest.mark.asyncio
+async def test_configured_paper_trial_id_receives_fill(env):
+    paper_db = env["paper_db"]
+    configured = await paper_service.create_trial(
+        OWNER,
+        {"name": "mine", "template": "manual", "symbols": ["AAA.US"], "account_id": "90000001"},
+        db_module=paper_db,
+    )
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config={**CONFIG, "paper_trial_id": configured["id"]}, adapter=adapter,
+    )
+    await service.sync_broker_orders(
+        OWNER,
+        [_fill_row("FUTU-1", "FILLED_ALL", 20, 10.0)],
+        paper_trial_id=configured["id"],
+    )
+    assert list(paper_db.trials) == [configured["id"]]
+    positions = await paper_db.list_positions(OWNER, configured["id"])
+    assert len(positions) == 1 and positions[0]["symbol"] == "AAA.US"
