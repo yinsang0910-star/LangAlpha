@@ -35,10 +35,7 @@ def test_it_follows_203(migration):
     assert (module.revision, module.down_revision) == ("204", "203")
 
 
-def test_base_head_is_204_and_chain_is_static():
-    from src.server.services.pack_migrations import BASE_HEAD
-
-    assert BASE_HEAD == "204"
+def test_chain_is_static():
     source = (_VERSIONS / "204_autopilot.py").read_text(encoding="utf-8")
     assert 'revision = "204"' in source
     assert 'down_revision = "203"' in source

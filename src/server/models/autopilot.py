@@ -43,6 +43,7 @@ class AutopilotOrderOut(BaseModel):
     market: str
     side: str
     qty: float
+    dealt_qty: float = 0
     price: float | None = None
     order_type: str
     trd_env: str

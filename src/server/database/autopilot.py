@@ -24,12 +24,20 @@ _RUN_COLS = """
 """
 _ORDER_COLS = """
     id::text AS id, owner_id, run_id::text AS run_id, symbol, market, side,
-    qty, price, order_type, trd_env, account_id, action, state,
+    qty, dealt_qty, price, order_type, trd_env, account_id, action, state,
     policy_verdict, futu_order_id, error, idempotency_key, created_at,
     updated_at, decided_at, submitted_at
 """
 _UPDATABLE = frozenset(
-    {"state", "policy_verdict", "futu_order_id", "error", "decided_at", "submitted_at"}
+    {
+        "state",
+        "policy_verdict",
+        "futu_order_id",
+        "error",
+        "decided_at",
+        "submitted_at",
+        "dealt_qty",
+    }
 )
 _JSON_COLS = frozenset({"policy_verdict"})
 
@@ -166,6 +174,18 @@ async def blocking_order(
             (owner_id, symbol, list(states), side, side),
         )
         return await cur.fetchone()
+
+
+async def orders_in_states(
+    owner_id: str, states: Sequence[str]
+) -> list[dict[str, Any]]:
+    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            f"SELECT {_ORDER_COLS} FROM autopilot_order "
+            "WHERE owner_id = %s AND state = ANY(%s::text[])",
+            (owner_id, list(states)),
+        )
+        return list(await cur.fetchall())
 
 
 async def list_orders(

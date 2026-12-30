@@ -22,8 +22,8 @@
   blocked per direction (BUY: any blocking order or holding on that symbol;
   SELL: only a blocking SELL on that symbol). ``BLOCKING_STATES`` is
   ``proposed`` / ``awaiting_approval`` / ``approved`` / ``submitted`` /
-  ``deduped`` / ``outcome_unknown``; because v1 has no fill/close advance,
-  a submitted order keeps blocking same-direction orders until resolved.
+  ``deduped`` / ``outcome_unknown``. Broker fills, cancellations and
+  failures release submitted/deduped orders before rotation.
   Concurrency: the partial unique index ``uq_autopilot_order_open_side`` on
   ``(owner_id, symbol, side)`` for blocking states closes the concurrent
   check-then-create window for the same direction; a simultaneous BUY vs
@@ -44,20 +44,19 @@ Config shape / 配置形状 (unknown keys rejected; all required unless noted):
   "days": 90,                       // optional bar lookback for the CLI, default 90
   "rotation_config": { ... },       // optional; else owner's rotation config asset
   "allocation_config": { ... },     // optional; else owner's allocation config asset
-  "holdings": {"HK.00700": 100}     // optional symbol -> qty held, used for exits
+  "holdings": {"HK.00700": 100}     // optional symbol -> qty held, fallback without positions
 }
 ```
 
 Cycle / 一轮流程:
 1. ``enabled`` false -> a ``done`` run with ``summary.skipped = true``.
 2. ``rotation.run_rotation`` scores the universe; ``current_symbols`` is the
-   set of configured holdings so held codes can receive ``exit``/``hold``.
+   set of account holdings (config if omitted) so held codes can receive ``exit``/``hold``.
 3. Per-position budget for ``enter`` actions: ``allocation.plan_allocation``
    with ``total_capital``; the budget is the smallest ``per_position_cap``
    among enabled strategies. ``qty = floor(budget / price / lot) * lot``; a
    non-positive qty is skipped with a reason, not ordered.
-4. ``exit`` actions need ``config.holdings``; without a holding they are
-   skipped. With one, qty is ``floor(holding / lot) * lot`` (SELL, never above
+4. Skip ``exit`` without a holding. Otherwise qty is ``floor(holding / lot) * lot`` (SELL, never above
    the holding).
 5. Before creating an order the cycle applies direction-aware blocking:
    ``enter`` (BUY) is skipped when the symbol is already in ``holdings`` or
@@ -92,6 +91,7 @@ from decimal import ROUND_FLOOR, Decimal
 from typing import Any
 
 from src.server.services import allocation, policy_evaluator, rotation
+from src.server.services.brokerage_orders.futu import _status as futu_status
 
 CONFIG_SCOPE = {"autopilot": "config"}
 TRD_ENVS = ("SIMULATE", "REAL")
@@ -105,7 +105,10 @@ STATES = (
     "failed",
     "rejected",
     "denied",
+    "filled",
+    "cancelled",
 )
+_BROKER_STATES = ("submitted", "deduped")
 #: States that block a new order for the same owner+symbol (open/submitted).
 BLOCKING_STATES = (
     "proposed",
@@ -425,7 +428,7 @@ def _intents(
         else:
             held = float(holdings.get(code) or 0.0)
             if held <= 0:
-                reason = "no holding in config.holdings"
+                reason = "no holding"
             else:
                 qty = float(
                     (
@@ -453,6 +456,52 @@ def _intents(
     return intents, skipped
 
 
+async def sync_broker_orders(
+    owner_id: str,
+    broker_orders: Sequence[Mapping[str, Any]],
+    *,
+    db_module: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Apply one cumulative broker snapshot per open order, never sum fills."""
+    db = db_module or _db()
+    updated = []
+    for order in await db.orders_in_states(owner_id, _BROKER_STATES):
+        best = None
+        for row in broker_orders:
+            broker_id = row.get("order_id") or row.get("order_id_ex")
+            if not (
+                (broker_id is not None and str(broker_id) == order["futu_order_id"])
+                or row.get("remark") in (order["idempotency_key"], order["id"])
+            ):
+                continue
+            status = futu_status(row.get("order_status"))
+            if status is None:
+                continue
+            state = (
+                status.value if status in ("filled", "cancelled", "failed") else "submitted"
+            )
+            raw_qty = row.get("dealt_qty")
+            qty = Decimal(str(order["dealt_qty"] if raw_qty is None else raw_qty))
+            # A terminal row wins over an older working snapshot, even on a tie.
+            candidate = (state == "filled", state != "submitted", qty, state)
+            if best is None or candidate > best:
+                best = candidate
+        if best is None:
+            continue
+        _, _, qty, state = best
+        if state == order["state"] and qty == order["dealt_qty"]:
+            continue
+        result = await db.update_order(
+            owner_id,
+            order["id"],
+            from_states=_BROKER_STATES,
+            values={"state": state, "dealt_qty": qty},
+        )
+        if result is not None:
+            updated.append(result)
+    return updated
+
+
 async def sync_cycle(
     owner_id: str,
     *,
@@ -460,6 +509,8 @@ async def sync_cycle(
     bars_by_code: Mapping[str, Any],
     as_of: date | str | datetime,
     config: Mapping[str, Any] | None = None,
+    positions: Sequence[Mapping[str, Any]] | None = None,
+    broker_orders: Sequence[Mapping[str, Any]] | None = None,
     place: bool = True,
     trigger: str = "manual",
     adapter: Any | None = None,
@@ -502,7 +553,17 @@ async def sync_cycle(
                 "summary": summary,
             }
 
+        if broker_orders is not None:
+            await sync_broker_orders(owner_id, broker_orders, db_module=db)
+        if positions is not None:
+            cfg["holdings"] = {}
+            for row in positions:
+                code = str(row.get("code") or "").strip().upper()
+                qty = float(row.get("qty") or 0)
+                if code and qty > 0:
+                    cfg["holdings"][code] = qty
         holdings = cfg["holdings"]
+        summary["holdings"] = holdings
         rotation_run = await rotation.run_rotation(
             owner_id,
             [symbol for symbol, qty in holdings.items() if qty > 0],
@@ -551,7 +612,7 @@ async def sync_cycle(
                     {
                         "symbol": intent["symbol"],
                         "action": intent["action"],
-                        "reason": "already in config.holdings",
+                        "reason": "already in holdings",
                     }
                 )
                 continue
@@ -996,6 +1057,7 @@ __all__ = [
     "reconcile_order",
     "reject_order",
     "submit_order",
+    "sync_broker_orders",
     "sync_cycle",
     "validate_config",
 ]
