@@ -236,6 +236,7 @@ async def _brokerage_marks() -> AsyncIterator[None]:
 
 def _http() -> HttpPart:
     from src.packs.finance.market_layouts import router as market_layouts_router
+    from src.server.app.allocation import router as allocation_router
     from src.server.app.bars import router as bars_router
     from src.server.app.calendar import router as calendar_router
     from src.server.app.chart_annotations import router as chart_annotations_router
@@ -245,6 +246,7 @@ def _http() -> HttpPart:
     from src.server.app.mcp_brokerages import router as mcp_brokerages_router
     from src.server.app.news import router as news_router
     from src.server.app.orders import router as orders_router
+    from src.server.app.paper_trials import router as paper_trials_router
     from src.server.app.portfolio import router as portfolio_router
     from src.server.app.rotation import router as rotation_router
     from src.server.app.sec_proxy import router as sec_proxy_router
@@ -271,6 +273,8 @@ def _http() -> HttpPart:
             orders_router,  # /api/v1/orders/* - Order attempt ledger (read-only, user-scoped)
             strategy_trials_router,  # /api/v1/validation/* - Strategy trials and validation runs
             rotation_router,  # /api/v1/rotation/* - Dynamic selection and rotation runs
+            paper_trials_router,  # /api/v1/paper-trials/* - Simulated paper trial ledger
+            allocation_router,  # /api/v1/allocation/* - Private-asset-driven capital allocation
             mcp_brokerages_router,  # /api/v1/mcp/brokerages - Shipped brokerage connectors
             _market_data_ws_router(),  # /ws/v1/market-data/* - Real-time WS proxy, or its status alone
         ),

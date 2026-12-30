@@ -192,6 +192,11 @@ def no_policies(monkeypatch):
         "src.server.services.private_assets.active_policies",
         AsyncMock(return_value=[]),
     )
+    # No linked paper trial unless a test wires one.
+    monkeypatch.setattr(
+        "src.server.services.paper_trials.linked_candidate",
+        AsyncMock(return_value=None),
+    )
 
 
 @pytest.mark.asyncio

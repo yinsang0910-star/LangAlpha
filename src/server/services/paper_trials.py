@@ -1,0 +1,505 @@
+"""Paper trial ledger: simulated positions, closed trades and their summary.
+
+A paper trial is one simulated run (optionally linked to a ``strategy_trial``
+through ``strategy_trial_id``) and is owned by one user. Every operation filters
+by ``owner_id``; another owner's trial answers ``PaperTrialForbidden`` and a
+missing one ``PaperTrialNotFound``.
+
+Accounting / 口径:
+- ``net_return`` of a closed trade is ``net_pnl / (entry_price * qty)`` where
+  ``net_pnl`` is the directional price PnL minus **all** fees (opening fees
+  stored on the position plus closing fees passed to ``record_close``).
+- ``summary.total_return`` compounds the closed-trade ``net_return`` series.
+- ``summary.max_drawdown`` is the peak-to-trough drawdown of that compounded
+  equity curve as a positive fraction.
+- ``summary.expectancy`` is the mean net PnL in currency per closed trade
+  (``entry_price * qty * net_return``); ``mean_net_return`` is the mean
+  fractional return.
+- ``open_positions[].new_risk`` handed to the L4 gate is the fraction of the
+  position's entry value at risk: ``new_risk`` when supplied, else
+  ``abs(entry_price - stop_price) / entry_price`` when a stop is supplied, else
+  0.0. The L4 thresholds (``max_new_risk_per_position`` = 0.5%,
+  ``max_total_new_risk`` = 1.5% by default) compare against this fraction.
+- ``oos_returns`` handed to L4 is the closed-trade net_return series in exit
+  order; with no closed trades it is empty and L4 fails ``min_closed_trades``
+  rather than reporting insufficient data.
+
+The ledger never places a real order.
+"""
+
+from __future__ import annotations
+
+import math
+import statistics
+import uuid
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+STATES = ("running", "stopped", "completed")
+SIDES = ("long", "short")
+
+
+class PaperTrialError(Exception):
+    """A refused paper-trial operation; ``code`` picks the HTTP status."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class PaperTrialForbidden(PaperTrialError):
+    def __init__(self, message: str = "Paper trial belongs to another owner"):
+        super().__init__("forbidden", message)
+
+
+class PaperTrialNotFound(PaperTrialError):
+    def __init__(self, message: str = "Paper trial not found"):
+        super().__init__("not_found", message)
+
+
+class PaperTrialInvalid(PaperTrialError):
+    def __init__(self, message: str):
+        super().__init__("invalid", message)
+
+
+def _db():
+    from src.server.database import paper_trials as db
+
+    return db
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _uuid_or_not_found(value: Any, message: str = "Paper trial not found") -> str:
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, AttributeError):
+        raise PaperTrialNotFound(message) from None
+
+
+def _text(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise PaperTrialInvalid(f"{field} must be a non-empty string")
+    return value.strip()
+
+
+def _number(
+    value: Any,
+    field: str,
+    *,
+    positive: bool = False,
+    non_negative: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if isinstance(value, str):
+            try:
+                value = float(value)
+            except ValueError:
+                raise PaperTrialInvalid(f"{field} must be a number") from None
+        else:
+            raise PaperTrialInvalid(f"{field} must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise PaperTrialInvalid(f"{field} must be finite")
+    if positive and number <= 0:
+        raise PaperTrialInvalid(f"{field} must be > 0")
+    if non_negative and number < 0:
+        raise PaperTrialInvalid(f"{field} must be >= 0")
+    return number
+
+
+def _decimal(value: Any) -> Decimal:
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise PaperTrialInvalid(f"invalid number: {value!r}") from None
+
+
+def _utc(value: datetime) -> datetime:
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _parse_time(value: Any, field: str, *, default: datetime | None = None) -> datetime:
+    if value is None:
+        if default is not None:
+            return default
+        raise PaperTrialInvalid(f"{field} is required")
+    if isinstance(value, datetime):
+        return _utc(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            raise PaperTrialInvalid(f"{field} must be an ISO datetime") from None
+        return _utc(parsed)
+    raise PaperTrialInvalid(f"{field} must be an ISO datetime")
+
+
+def _normalize_side(value: Any) -> str:
+    side = str(value or "long").strip().lower()
+    if side not in SIDES:
+        raise PaperTrialInvalid(f"side must be one of: {', '.join(SIDES)}")
+    return side
+
+
+def _normalize_symbols(value: Any) -> list[str]:
+    if not isinstance(value, (list, tuple)) or not value:
+        raise PaperTrialInvalid("symbols must be a non-empty list")
+    out: list[str] = []
+    for item in value:
+        text = _text(item, "symbols[]")
+        out.append(text)
+    return list(dict.fromkeys(out))
+
+
+async def create_trial(
+    owner_id: str,
+    data: Mapping[str, Any],
+    *,
+    db_module: Any | None = None,
+) -> dict[str, Any]:
+    """Create a running paper trial, optionally linked to a strategy trial."""
+    db = db_module or _db()
+    if not isinstance(data, Mapping):
+        raise PaperTrialInvalid("paper trial body must be an object")
+    name = _text(data.get("name"), "name")
+    template = _text(data.get("template"), "template")
+    params = data.get("params", {})
+    if params is None:
+        params = {}
+    if not isinstance(params, Mapping):
+        raise PaperTrialInvalid("params must be an object")
+    symbols = _normalize_symbols(data.get("symbols"))
+    account_id = data.get("account_id")
+    if account_id is not None:
+        account_id = _text(account_id, "account_id")
+    raw_link = data.get("strategy_trial_id")
+    link: str | None = None
+    if raw_link is not None and str(raw_link).strip() != "":
+        try:
+            link = str(uuid.UUID(str(raw_link)))
+        except (ValueError, AttributeError):
+            raise PaperTrialInvalid("strategy_trial_id must be a UUID") from None
+        link_owner = await db.strategy_trial_owner(link)
+        if link_owner is None:
+            raise PaperTrialInvalid("strategy_trial_id does not exist")
+        if link_owner != owner_id:
+            raise PaperTrialForbidden("Strategy trial belongs to another owner")
+    now = _now()
+    return await db.create_trial(
+        owner_id,
+        name=name,
+        template=template,
+        params=dict(params),
+        symbols=symbols,
+        account_id=account_id,
+        strategy_trial_id=link,
+        started_at=now,
+    )
+
+
+async def _require_trial(db: Any, owner_id: str, trial_id: Any) -> dict[str, Any]:
+    tid = _uuid_or_not_found(trial_id)
+    row = await db.get_trial(owner_id, tid)
+    if row is not None:
+        return row
+    owner = await db.trial_owner(tid)
+    if owner is not None and owner != owner_id:
+        raise PaperTrialForbidden()
+    raise PaperTrialNotFound()
+
+
+async def list_trials(
+    owner_id: str,
+    *,
+    state: str | None = None,
+    limit: int = 100,
+    db_module: Any | None = None,
+) -> list[dict[str, Any]]:
+    if state is not None and state not in STATES:
+        raise PaperTrialInvalid(f"state must be one of: {', '.join(STATES)}")
+    return await (db_module or _db()).list_trials(
+        owner_id, state=state, limit=max(1, min(int(limit), 500))
+    )
+
+
+def compute_summary(
+    trades: Sequence[Mapping[str, Any]], open_count: int = 0
+) -> dict[str, Any]:
+    """Summary over closed trades (in chronological order) and open count."""
+    returns = [float(t["net_return"]) for t in trades]
+    closed_count = len(returns)
+    if closed_count == 0:
+        return {
+            "closed_count": 0,
+            "win_rate": 0.0,
+            "mean_net_return": 0.0,
+            "total_return": 0.0,
+            "max_drawdown": 0.0,
+            "expectancy": 0.0,
+            "open_count": int(open_count),
+        }
+    equity = 1.0
+    peak = 1.0
+    max_dd = 0.0
+    pnls: list[float] = []
+    for trade, net_return in zip(trades, returns, strict=True):
+        equity *= max(0.0, 1.0 + net_return)
+        peak = max(peak, equity)
+        if peak > 0:
+            max_dd = max(max_dd, 1.0 - equity / peak)
+        notional = float(trade.get("entry_price") or 0.0) * float(
+            trade.get("qty") or 0.0
+        )
+        pnls.append(notional * net_return)
+    return {
+        "closed_count": closed_count,
+        "win_rate": sum(1 for r in returns if r > 0) / closed_count,
+        "mean_net_return": statistics.fmean(returns),
+        "total_return": equity - 1.0,
+        "max_drawdown": max_dd,
+        "expectancy": statistics.fmean(pnls),
+        "open_count": int(open_count),
+    }
+
+
+async def summary(
+    owner_id: str,
+    trial_id: Any,
+    *,
+    db_module: Any | None = None,
+) -> dict[str, Any]:
+    """Summary for one owner-scoped trial."""
+    db = db_module or _db()
+    trial = await _require_trial(db, owner_id, trial_id)
+    positions = await db.list_positions(owner_id, trial["id"])
+    trades = await db.list_trades(owner_id, trial["id"])
+    open_count = sum(1 for p in positions if p.get("status") == "open")
+    return compute_summary(trades, open_count=open_count)
+
+
+async def get_trial(
+    owner_id: str,
+    trial_id: Any,
+    *,
+    db_module: Any | None = None,
+) -> dict[str, Any]:
+    """One trial with its positions, closed trades and summary."""
+    db = db_module or _db()
+    trial = await _require_trial(db, owner_id, trial_id)
+    positions = await db.list_positions(owner_id, trial["id"])
+    trades = await db.list_trades(owner_id, trial["id"])
+    open_count = sum(1 for p in positions if p.get("status") == "open")
+    return {
+        **trial,
+        "positions": positions,
+        "trades": trades,
+        "summary": compute_summary(trades, open_count=open_count),
+    }
+
+
+def _position_new_risk(
+    *,
+    entry_price: Any,
+    stop_price: Any,
+    new_risk: Any,
+) -> float | None:
+    if new_risk is not None:
+        return float(new_risk)
+    if stop_price is not None:
+        entry = float(entry_price)
+        if entry > 0:
+            return abs(entry - float(stop_price)) / entry
+    return None
+
+
+async def record_open(
+    owner_id: str,
+    trial_id: Any,
+    data: Mapping[str, Any],
+    *,
+    db_module: Any | None = None,
+) -> dict[str, Any]:
+    """Open one simulated position in a running owner-scoped trial."""
+    db = db_module or _db()
+    trial = await _require_trial(db, owner_id, trial_id)
+    if trial["state"] != "running":
+        raise PaperTrialInvalid("paper trial is not running")
+    if not isinstance(data, Mapping):
+        raise PaperTrialInvalid("open body must be an object")
+    symbol = _text(data.get("symbol"), "symbol")
+    market = _text(data.get("market"), "market")
+    side = _normalize_side(data.get("side"))
+    qty = _number(data.get("qty"), "qty", positive=True)
+    entry_price = _number(data.get("entry_price"), "entry_price", positive=True)
+    fees = _number(data.get("fees", 0.0), "fees", non_negative=True)
+    stop_price = data.get("stop_price")
+    if stop_price is not None:
+        stop_price = _number(stop_price, "stop_price", positive=True)
+    new_risk = data.get("new_risk")
+    if new_risk is not None:
+        new_risk = _number(new_risk, "new_risk", non_negative=True)
+    new_risk = _position_new_risk(
+        entry_price=entry_price, stop_price=stop_price, new_risk=new_risk
+    )
+    now = _now()
+    entry_time = _parse_time(data.get("entry_time"), "entry_time", default=now)
+    row = await db.create_position(
+        owner_id,
+        trial["id"],
+        symbol=symbol,
+        market=market,
+        side=side,
+        qty=qty,
+        entry_price=entry_price,
+        entry_time=entry_time,
+        stop_price=stop_price,
+        new_risk=new_risk,
+        fees=fees,
+        at=now,
+    )
+    if row is None:
+        raise PaperTrialNotFound()
+    return row
+
+
+async def record_close(
+    owner_id: str,
+    trial_id: Any,
+    position_id: Any,
+    data: Mapping[str, Any],
+    *,
+    db_module: Any | None = None,
+) -> dict[str, Any]:
+    """Close one open position, append a paper_trade and return that trade."""
+    db = db_module or _db()
+    trial = await _require_trial(db, owner_id, trial_id)
+    if trial["state"] != "running":
+        raise PaperTrialInvalid("paper trial is not running")
+    pid = _uuid_or_not_found(position_id, "Position not found")
+    position = await db.get_position(owner_id, trial["id"], pid)
+    if position is None:
+        raise PaperTrialNotFound("Position not found")
+    if position["status"] != "open":
+        raise PaperTrialInvalid("position is not open")
+    if not isinstance(data, Mapping):
+        raise PaperTrialInvalid("close body must be an object")
+    exit_price = _number(data.get("exit_price"), "exit_price", positive=True)
+    close_fees = _number(data.get("fees", 0.0), "fees", non_negative=True)
+    now = _now()
+    exit_time = _parse_time(data.get("exit_time"), "exit_time", default=now)
+    entry_time = _utc(position["entry_time"])
+    if exit_time < entry_time:
+        raise PaperTrialInvalid("exit_time must not be before entry_time")
+    note = data.get("note", "")
+    if not isinstance(note, str):
+        raise PaperTrialInvalid("note must be a string")
+    side = position["side"]
+    entry = _decimal(position["entry_price"])
+    exit_ = _decimal(exit_price)
+    qty = _decimal(position["qty"])
+    open_fees = _decimal(position["fees"] or 0)
+    total_fees = open_fees + _decimal(close_fees)
+    gross = (exit_ - entry) * qty if side == "long" else (entry - exit_) * qty
+    net_pnl = gross - total_fees
+    notional = entry * qty
+    if notional <= 0:
+        raise PaperTrialInvalid("position entry value must be > 0")
+    net_return = float(net_pnl / notional)
+    holding_days = (exit_time - entry_time).total_seconds() / 86400.0
+    result = await db.close_position(
+        owner_id,
+        trial["id"],
+        pid,
+        exit_price=exit_price,
+        exit_time=exit_time,
+        fees=float(total_fees),
+        net_return=net_return,
+        holding_days=holding_days,
+        note=note.strip(),
+        at=now,
+    )
+    if result is None:
+        raise PaperTrialInvalid("position is not open")
+    return result["trade"]
+
+
+async def set_state(
+    owner_id: str,
+    trial_id: Any,
+    state: str,
+    *,
+    db_module: Any | None = None,
+) -> dict[str, Any]:
+    """Move a trial to running, stopped or completed."""
+    if state not in STATES:
+        raise PaperTrialInvalid(f"state must be one of: {', '.join(STATES)}")
+    db = db_module or _db()
+    trial = await _require_trial(db, owner_id, trial_id)
+    now = _now()
+    row = await db.set_state(
+        owner_id,
+        trial["id"],
+        state,
+        at=now,
+        ended_at=now if state == "completed" else None,
+    )
+    if row is None:
+        raise PaperTrialNotFound()
+    return row
+
+
+def build_candidate(
+    positions: Sequence[Mapping[str, Any]],
+    trades: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Build the L4 ``candidate['paper']`` payload from ledger rows."""
+    open_positions = []
+    for position in positions:
+        if position.get("status") != "open":
+            continue
+        risk = _position_new_risk(
+            entry_price=position["entry_price"],
+            stop_price=position.get("stop_price"),
+            new_risk=position.get("new_risk"),
+        )
+        open_positions.append(
+            {
+                "symbol": position["symbol"],
+                "market": position["market"],
+                "new_risk": float(risk) if risk is not None else 0.0,
+            }
+        )
+    closed = [float(trade["net_return"]) for trade in trades]
+    return {
+        "open_positions": open_positions,
+        "closed_trades": closed,
+        "oos_returns": list(closed),
+    }
+
+
+async def linked_candidate(
+    owner_id: str,
+    strategy_trial_id: str,
+    *,
+    db_module: Any | None = None,
+) -> dict[str, Any] | None:
+    """L4 paper payload of the newest paper trial linked to a strategy trial.
+
+    Returns None when the owner has no paper trial pointing at this strategy
+    trial, so the gate receives no ``paper`` and reports ``insufficient``.
+    """
+    db = db_module or _db()
+    trial = await db.latest_for_strategy_trial(owner_id, strategy_trial_id)
+    if trial is None:
+        return None
+    positions = await db.list_positions(
+        owner_id, trial["id"], status="open"
+    )
+    trades = await db.list_trades(owner_id, trial["id"])
+    return build_candidate(positions, trades)
