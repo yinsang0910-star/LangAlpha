@@ -187,6 +187,7 @@ class FakeAutopilotDb:
             "market": market,
             "side": side,
             "qty": qty,
+            "dealt_qty": 0,
             "price": price,
             "order_type": order_type,
             "trd_env": trd_env,
@@ -227,6 +228,12 @@ class FakeAutopilotDb:
             and (side is None or r["side"] == side)
         ]
         return dict(rows[-1]) if rows else None
+
+    async def orders_in_states(self, owner_id, states):
+        return [
+            dict(row) for row in self.orders.values()
+            if row["owner_id"] == owner_id and row["state"] in states
+        ]
 
     async def list_orders(
         self, owner_id: str, *, state: str | None = None, limit: int = 100
@@ -718,7 +725,7 @@ async def test_api_config_runs_orders_and_decisions(api_app, monkeypatch):
     cfg = service.validate_config(CONFIG)
     monkeypatch.setattr(service, "load_config", AsyncMock(return_value=cfg))
     run = _run_row()
-    order = _order_row()
+    order = _order_row(dealt_qty=3)
     monkeypatch.setattr(service, "list_runs", AsyncMock(return_value=[run]))
     monkeypatch.setattr(service, "list_orders", AsyncMock(return_value=[order]))
     monkeypatch.setattr(
@@ -756,6 +763,7 @@ async def test_api_config_runs_orders_and_decisions(api_app, monkeypatch):
 
         orders = await client.get("/api/v1/autopilot/orders", params={"state": "awaiting_approval"})
         assert orders.status_code == 200
+        assert orders.json()["orders"][0]["dealt_qty"] == 3
         assert orders.json()["orders"][0]["state"] == "awaiting_approval"
         assert orders.json()["orders"][0]["account_id"] == "****0001"
         assert service.list_orders.await_args.kwargs["state"] == "awaiting_approval"
@@ -1089,3 +1097,114 @@ async def test_real_rejects_malformed_unlock_md5_without_leaking(env, monkeypatc
     assert "32-character hex MD5" in order["error"]
     assert secret not in order["error"]
     assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "state", "qty"),
+    [
+        ("FILLED_ALL", "filled", 20),
+        ("CANCELLED_ALL", "cancelled", 0),
+        ("CANCELLED_PART", "cancelled", 3),
+        ("DELETED", "cancelled", 0),
+        ("DISABLED", "cancelled", 0),
+        ("FAILED", "failed", 0),
+        ("TIMEOUT", "failed", 0),
+        ("FILLED_PART", "submitted", 5),
+    ],
+)
+async def test_cycle_syncs_before_checking_for_duplicates(env, status, state, qty):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    args = dict(
+        snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    first = await service.sync_cycle(OWNER, **args)
+    order_id = first["orders"][0]["id"]
+    second = await service.sync_cycle(
+        OWNER,
+        **args,
+        positions=[],
+        broker_orders=[
+            {"order_id_ex": "FUTU-1", "order_status": status, "dealt_qty": qty}
+        ],
+    )
+    order = env["db"].orders[order_id]
+    assert (order["state"], order["dealt_qty"]) == (state, qty)
+    if state == "submitted":
+        assert second["orders"] == []
+        assert "is submitted" in second["summary"]["skipped_intents"][0]["reason"]
+        assert len(adapter.calls) == 1
+    else:
+        assert second["orders"][0]["symbol"] == order["symbol"]
+        assert len(adapter.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_receipts_match_once_by_remark_and_leave_unresolved_orders_alone(env):
+    db = env["db"]
+    order = _order_row(
+        owner_id=OWNER, state="deduped", idempotency_key="key", dealt_qty=0
+    )
+    db.orders[order["id"]] = order
+    for oid, owner, state in [
+        ("other", OTHER, "submitted"),
+        ("lost", OWNER, "outcome_unknown"),
+    ]:
+        db.orders[oid] = {**order, "owner_id": owner, "state": state, "id": oid}
+    db.update_order = AsyncMock(wraps=db.update_order)
+    rows = [{"remark": "key", "order_status": word} for word in (None, "", "UNKNOWN")]
+    rows.append({"order_status": "FILLED_ALL"})
+    assert await service.sync_broker_orders(OWNER, rows) == []
+    db.update_order.assert_not_awaited()
+    rows.extend(
+        [
+            {"remark": "key", "order_status": "FILLED_PART", "dealt_qty": 2},
+            {"remark": order["id"], "order_status": "FILLED_ALL", "dealt_qty": "20"},
+            {"remark": "key", "order_status": "SUBMITTED"},
+        ]
+    )
+    updated = await service.sync_broker_orders(OWNER, rows)
+    assert [(r["id"], r["state"], r["dealt_qty"]) for r in updated] == [
+        (order["id"], "filled", 20)
+    ]
+    assert await service.sync_broker_orders(OWNER, rows) == []
+    db.update_order.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("positions", "held"),
+    [
+        ([{"code": " us.aapl ", "qty": 5}, {"code": "US.MSFT", "qty": 0}], 5),
+        ([], 0),
+        (None, 9),
+    ],
+)
+async def test_exit_uses_same_holdings_as_rotation(env, monkeypatch, positions, held):
+    code = "US.AAPL"
+    rotate = AsyncMock(return_value={"items": [{"action": "exit", "code": code}]})
+    monkeypatch.setattr(rotation_service, "run_rotation", rotate)
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=[{**snapshot(code), "market": "US"}],
+        bars_by_code={},
+        as_of=AS_OF,
+        config={
+            **CONFIG,
+            "symbols": [code],
+            "lot_size": {"US": 1},
+            "holdings": {code: 9},
+        },
+        positions=positions,
+        adapter=adapter,
+    )
+    holdings = {code: held} if held else {}
+    assert result["run"]["summary"]["holdings"] == holdings
+    assert rotate.await_args.args[1] == list(holdings)
+    if held:
+        assert [(c["trd_side"], c["qty"]) for c in adapter.calls] == [("SELL", held)]
+    else:
+        assert adapter.calls == []
+        assert "no holding" in result["summary"]["skipped_intents"][0]["reason"]

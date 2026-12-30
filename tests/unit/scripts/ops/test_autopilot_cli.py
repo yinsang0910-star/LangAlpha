@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, Mock, call
+
 import pytest
 
 from scripts.ops import aodink_autopilot
+from src.server.services import autopilot as service
 
 
 def test_parser_parses_each_mode_and_defaults():
@@ -60,3 +63,40 @@ def test_main_rejects_dry_run_with_approve_or_reject(capsys):
             )
         assert exc.value.code == 2
         assert "--dry-run cannot be combined" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("place", [True, False])
+async def test_cycle_fetches_account_data_once_per_market_only_when_placing(monkeypatch, place):
+    cfg = {
+        "enabled": True,
+        "symbols": ["US.AAPL", "HK.00700", "US.MSFT"],
+        "days": 90,
+        "account_id": "123",
+        "trd_env": "SIMULATE",
+    }
+    monkeypatch.setattr(aodink_autopilot, "_with_pool", lambda fn: fn())
+    monkeypatch.setattr(aodink_autopilot, "fetch_snapshots", Mock(return_value=[]))
+    monkeypatch.setattr(aodink_autopilot, "fetch_daily_bars", Mock(return_value={}))
+    monkeypatch.setattr(service, "load_config", AsyncMock(return_value=cfg))
+    sync = AsyncMock()
+    monkeypatch.setattr(service, "sync_cycle", sync)
+    api = Mock()
+    api.orders.side_effect = [[{"order_id": 1}], [{"order_id": 2}]]
+    api.positions.side_effect = [[{"code": "US.AAPL"}], [{"code": "HK.00700"}]]
+    await aodink_autopilot._run_cycle("owner", place=place, adapter=api)
+    args = sync.await_args.kwargs
+    assert args["place"] is place
+    if place:
+        expected = [call(123, "SIMULATE", m, refresh_cache=True) for m in ("US", "HK")]
+        assert api.orders.call_args_list == api.positions.call_args_list == expected
+        assert args["broker_orders"] == [{"order_id": 1}, {"order_id": 2}]
+        assert args["positions"] == [{"code": "US.AAPL"}, {"code": "HK.00700"}]
+        api.orders.side_effect = OSError("OpenD offline")
+        with pytest.raises(OSError, match="OpenD offline"):
+            await aodink_autopilot._run_cycle("owner", place=True, adapter=api)
+        sync.assert_awaited_once()
+    else:
+        api.orders.assert_not_called()
+        api.positions.assert_not_called()
+        assert "broker_orders" not in args and "positions" not in args

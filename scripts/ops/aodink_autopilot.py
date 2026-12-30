@@ -194,6 +194,26 @@ async def _run_cycle(
         bars = await asyncio.to_thread(
             fetch_daily_bars, symbols, cfg["days"], api, as_of=as_of
         )
+        account_data = {}
+        if place:
+            account_id = int(cfg["account_id"])
+            markets = dict.fromkeys(code.split(".", 1)[0].upper() for code in symbols)
+            for key, query in (
+                ("broker_orders", api.orders),
+                ("positions", api.positions),
+            ):
+                rows = []
+                for market in markets:
+                    rows.extend(
+                        await asyncio.to_thread(
+                            query,
+                            account_id,
+                            cfg["trd_env"],
+                            market,
+                            refresh_cache=True,
+                        )
+                    )
+                account_data[key] = rows
         return await service.sync_cycle(
             owner_id,
             snapshots=snapshots,
@@ -202,6 +222,8 @@ async def _run_cycle(
             config=cfg,
             place=place,
             trigger="cli",
+            adapter=api,
+            **account_data,
         )
 
     return await _with_pool(call)
