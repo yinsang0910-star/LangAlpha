@@ -395,6 +395,18 @@ def test_l4_missing_paper_fails() -> None:
     assert "paper_missing" in l4["gaps"]
 
 
+def test_l4_missing_new_risk_fails_not_zero() -> None:
+    candidate = full_candidate()
+    candidate["paper"] = make_paper(
+        open_positions=[{"symbol": "A", "market": "HK"}]
+    )
+    l4 = evaluate_layers(candidate)["L4"]
+    assert not l4["passed"]
+    assert "new_risk_missing:0" in l4["gaps"]
+    assert l4["metrics"]["missing_new_risk"] == 1
+    assert l4["metrics"]["total_new_risk"] == 0.0
+
+
 def test_l4_position_limits_and_risk_budget() -> None:
     candidate = full_candidate()
     candidate["paper"] = make_paper(

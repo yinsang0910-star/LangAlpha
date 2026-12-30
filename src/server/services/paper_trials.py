@@ -15,11 +15,15 @@ Accounting / 口径:
 - ``summary.expectancy`` is the mean net PnL in currency per closed trade
   (``entry_price * qty * net_return``); ``mean_net_return`` is the mean
   fractional return.
+- ``paper_position.fees`` is the opening fee. Closing fees are recorded only on
+  the appended ``paper_trade``, whose ``fees`` is the round-trip total; the
+  position's ``net_return`` and the trade's ``net_return`` both include both.
 - ``open_positions[].new_risk`` handed to the L4 gate is the fraction of the
   position's entry value at risk: ``new_risk`` when supplied, else
   ``abs(entry_price - stop_price) / entry_price`` when a stop is supplied, else
-  0.0. The L4 thresholds (``max_new_risk_per_position`` = 0.5%,
-  ``max_total_new_risk`` = 1.5% by default) compare against this fraction.
+  ``None`` (unknown). L4 fails ``new_risk_missing`` when risk is unknown instead
+  of treating it as zero. The L4 thresholds (``max_new_risk_per_position`` =
+  0.5%, ``max_total_new_risk`` = 1.5% by default) compare against this fraction.
 - ``oos_returns`` handed to L4 is the closed-trade net_return series in exit
   order; with no closed trades it is empty and L4 fails ``min_closed_trades``
   rather than reporting insufficient data.
@@ -436,11 +440,15 @@ async def set_state(
     *,
     db_module: Any | None = None,
 ) -> dict[str, Any]:
-    """Move a trial to running, stopped or completed."""
+    """Move a trial to running, stopped or completed; completed is terminal."""
     if state not in STATES:
         raise PaperTrialInvalid(f"state must be one of: {', '.join(STATES)}")
     db = db_module or _db()
     trial = await _require_trial(db, owner_id, trial_id)
+    if trial["state"] == "completed":
+        if state != "completed":
+            raise PaperTrialInvalid("completed paper trial cannot be reopened")
+        return trial
     now = _now()
     row = await db.set_state(
         owner_id,
@@ -458,7 +466,11 @@ def build_candidate(
     positions: Sequence[Mapping[str, Any]],
     trades: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Build the L4 ``candidate['paper']`` payload from ledger rows."""
+    """Build the L4 ``candidate['paper']`` payload from ledger rows.
+
+    An open position with neither ``new_risk`` nor ``stop_price`` keeps
+    ``new_risk: None`` so the L4 gate faults it as missing rather than zero.
+    """
     open_positions = []
     for position in positions:
         if position.get("status") != "open":
@@ -472,7 +484,7 @@ def build_candidate(
             {
                 "symbol": position["symbol"],
                 "market": position["market"],
-                "new_risk": float(risk) if risk is not None else 0.0,
+                "new_risk": float(risk) if risk is not None else None,
             }
         )
     closed = [float(trade["net_return"]) for trade in trades]

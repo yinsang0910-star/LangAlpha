@@ -2,7 +2,8 @@
 
 Every query is scoped by ``paper_trial.owner_id``; positions and trades are
 only reachable through a trial the owner owns. A close updates the open
-position and appends one ``paper_trade`` row in one transaction.
+position and appends one ``paper_trade`` row in one transaction. The position
+keeps its opening fees; the trade's ``fees`` is the opening + closing total.
 """
 
 from __future__ import annotations
@@ -253,7 +254,7 @@ async def close_position(
                 f"""
                 UPDATE paper_position
                 SET status = 'closed', exit_price = %s, exit_time = %s,
-                    fees = %s, net_return = %s, updated_at = %s
+                    net_return = %s, updated_at = %s
                 WHERE paper_trial_id = %s AND id = %s AND status = 'open'
                   AND EXISTS (
                       SELECT 1 FROM paper_trial t
@@ -265,7 +266,6 @@ async def close_position(
                 (
                     exit_price,
                     exit_time,
-                    fees,
                     net_return,
                     at,
                     trial_id,

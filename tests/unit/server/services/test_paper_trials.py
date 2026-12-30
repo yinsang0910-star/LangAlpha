@@ -168,7 +168,6 @@ class FakePaperDb:
             status="closed",
             exit_price=exit_price,
             exit_time=exit_time,
-            fees=fees,
             net_return=net_return,
             updated_at=at,
         )
@@ -287,8 +286,13 @@ async def test_create_get_list_state_and_owner_isolation(db):
         OWNER, created["id"], "completed", db_module=db
     )
     assert completed["state"] == "completed" and completed["ended_at"] is not None
-    running = await service.set_state(OWNER, created["id"], "running", db_module=db)
-    assert running["ended_at"] is None
+    ended_at = completed["ended_at"]
+    # completed is terminal; it cannot be reopened or moved to stopped/running.
+    for state in ("running", "stopped"):
+        with pytest.raises(service.PaperTrialInvalid):
+            await service.set_state(OWNER, created["id"], state, db_module=db)
+    same = await service.set_state(OWNER, created["id"], "completed", db_module=db)
+    assert same["state"] == "completed" and same["ended_at"] == ended_at
     with pytest.raises(service.PaperTrialInvalid):
         await service.set_state(OWNER, created["id"], "bogus", db_module=db)
 
@@ -397,6 +401,9 @@ async def test_open_close_summary_and_validation(db):
     closed_pos = next(p for p in detail["positions"] if p["id"] == long_open["id"])
     assert closed_pos["status"] == "closed"
     assert closed_pos["net_return"] == pytest.approx(0.09)
+    # Position keeps its opening fee; the trade carries round-trip fees.
+    assert closed_pos["fees"] == pytest.approx(5.0)
+    assert long_trade["fees"] == pytest.approx(10.0)
     assert len(detail["trades"]) == 3
     assert (await service.summary(OWNER, tid, db_module=db)) == summary
 
@@ -625,6 +632,27 @@ async def test_gates_l4_real_default_thresholds_pass_and_fail(db):
     assert short["passed"] is False
     assert "min_closed_trades" in short["gaps"]
     assert "paper_missing" not in short["gaps"]
+
+    # Missing both new_risk and stop_price is unknown risk, not zero: fails L4
+    # even with 30 profitable closed trades and all other limits satisfied.
+    unknown = service.build_candidate(
+        [
+            {
+                "status": "open",
+                "symbol": "UNKNOWN.HK",
+                "market": "HK",
+                "entry_price": 100.0,
+                "stop_price": None,
+                "new_risk": None,
+            }
+        ],
+        detail["trades"],
+    )
+    assert unknown["open_positions"][0]["new_risk"] is None
+    unknown_l4 = evaluate_layers({"paper": unknown})["L4"]
+    assert unknown_l4["passed"] is False
+    assert "new_risk_missing:0" in unknown_l4["gaps"]
+    assert unknown_l4["metrics"]["missing_new_risk"] == 1
 
     # Risk above DEFAULT max_new_risk_per_position (0.005) fails.
     risky = evaluate_layers(

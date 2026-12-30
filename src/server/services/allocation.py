@@ -15,8 +15,8 @@ Config shape / 配置形状 (all keys required unless noted; unknown keys reject
   "strategies": [
     {
       "name": "trend",             // unique non-empty name
-      "weight": 3,                 // >= 0; positive for an enabled strategy
-      "max_weight": 0.50,          // 0 < x <= 1 cap on normalized weight
+      "weight": 3,                 // >= 0; > 0 when enabled
+      "max_weight": 0.50,          // enabled: 0 < x <= 1 cap; disabled: ignored (>= 0)
       "enabled": true,             // disabled strategies get 0 allocation
       "max_positions": 5           // optional int >= 1; caps per-position size
     }
@@ -35,7 +35,9 @@ Rules / 规则:
   ``min(per_position_max_pct * total_capital,
        allocated_amount / max_positions)`` when ``max_positions`` is set, else
   the global ``per_position_max_amount``.
-- Disabled strategies remain in the output with zero weight/allocation/cap.
+- Disabled strategies remain in the output with zero weight/allocation/cap and
+  do not take part in normalization; their ``max_weight`` is only checked to be
+  a finite number >= 0 (it has no ``(0, 1]`` bound when disabled).
 - ``allocated_total + reserve_amount`` never exceeds ``total_capital``; the
   check is done in ``Decimal`` and exposed as ``within_total_capital``.
 """
@@ -155,17 +157,22 @@ def validate_config(config: Any) -> dict[str, Any]:
         if not isinstance(enabled, bool):
             raise AllocationInvalid(f"{field}.enabled must be true or false")
         weight = _number(raw["weight"], f"{field}.weight", minimum=Decimal("0"))
-        if enabled and weight <= 0:
-            raise AllocationInvalid(
-                f"{field}.weight must be > 0 for an enabled strategy"
+        if enabled:
+            if weight <= 0:
+                raise AllocationInvalid(
+                    f"{field}.weight must be > 0 for an enabled strategy"
+                )
+            max_weight = _number(
+                raw["max_weight"],
+                f"{field}.max_weight",
+                minimum=Decimal("0"),
+                maximum=_ONE,
+                minimum_exclusive=True,
             )
-        max_weight = _number(
-            raw["max_weight"],
-            f"{field}.max_weight",
-            minimum=Decimal("0"),
-            maximum=_ONE,
-            minimum_exclusive=True,
-        )
+        else:
+            max_weight = _number(
+                raw["max_weight"], f"{field}.max_weight", minimum=Decimal("0")
+            )
         max_positions = raw.get("max_positions")
         if max_positions is not None:
             if isinstance(max_positions, bool) or not isinstance(max_positions, int):

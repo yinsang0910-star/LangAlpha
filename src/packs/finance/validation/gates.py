@@ -785,13 +785,39 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
     per_market: dict[str, int] = {}
     symbols: list[str] = []
     risks: list[float] = []
-    for pos in positions:
+    missing_risk = 0
+    for pos_i, pos in enumerate(positions):
         market = str(pos.get("market", "unknown"))
         per_market[market] = per_market.get(market, 0) + 1
         sym = pos.get("symbol")
         if sym is not None:
             symbols.append(str(sym))
-        risks.append(_num(pos.get("new_risk")))
+        raw_risk = pos.get("new_risk")
+        risk: float | None = None
+        if raw_risk is not None and not isinstance(raw_risk, bool):
+            try:
+                risk = float(raw_risk)
+            except (TypeError, ValueError):
+                risk = None
+        if risk is None or not math.isfinite(risk) or risk < 0:
+            missing_risk += 1
+            actual = (
+                float(raw_risk)
+                if isinstance(raw_risk, (int, float))
+                and not isinstance(raw_risk, bool)
+                and math.isfinite(float(raw_risk))
+                else (None if raw_risk is None else str(raw_risk))
+            )
+            _fail(
+                gaps,
+                reasons,
+                f"new_risk_missing:{pos_i}",
+                actual,
+                "finite number >= 0",
+                f"L4: position {pos_i} new_risk is missing or invalid",
+            )
+            continue
+        risks.append(risk)
     max_mkt = int(cfg["max_positions_per_market"])
     for market, count in per_market.items():
         if count > max_mkt:
@@ -859,6 +885,7 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
         open_positions=len(positions),
         positions_per_market=per_market,
         total_new_risk=total_risk,
+        missing_new_risk=missing_risk,
         closed_trades=len(closed_returns),
     )
     if len(closed_returns) < min_closed:

@@ -30,7 +30,7 @@ CONFIG = {
             "max_positions": 4,
         },
         {"name": "sat", "weight": 1, "max_weight": 1.0, "enabled": True},
-        {"name": "off", "weight": 5, "max_weight": 1.0, "enabled": False},
+        {"name": "off", "weight": 0, "max_weight": 0, "enabled": False},
     ],
 }
 
@@ -52,8 +52,26 @@ async def test_plan_normalizes_weights_caps_redistribute_and_reserve():
     assert rows["off"]["normalized_weight"] == 0.0
     assert rows["off"]["allocated_amount"] == 0.0
     assert rows["off"]["per_position_cap"] == 0.0
+    assert rows["off"]["max_weight"] == 0.0
     assert plan["allocated_total"] == pytest.approx(80_000)
     assert plan["total_with_reserve"] == pytest.approx(100_000)
+    assert plan["within_total_capital"] is True
+
+
+@pytest.mark.asyncio
+async def test_disabled_strategy_ignores_weight_caps():
+    cfg = {
+        **CONFIG,
+        "strategies": [
+            {"name": "on", "weight": 1, "max_weight": 1.0, "enabled": True},
+            {"name": "off", "weight": 0, "max_weight": 2.5, "enabled": False},
+        ],
+    }
+    plan = await service.plan_allocation(OWNER, 100_000, config=cfg)
+    rows = {s["name"]: s for s in plan["strategies"]}
+    assert rows["on"]["allocated_amount"] == pytest.approx(80_000)
+    assert rows["off"]["allocated_amount"] == 0.0
+    assert rows["off"]["max_weight"] == pytest.approx(2.5)
     assert plan["within_total_capital"] is True
 
 
