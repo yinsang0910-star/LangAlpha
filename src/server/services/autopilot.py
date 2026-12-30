@@ -18,10 +18,16 @@
   malformed asset is fail-closed (order ``denied``).
 - No business cooldown or hard rejection lives here. The safety guards are:
   REAL without a valid 32-hex ``FUTU_TRADE_UNLOCK_PASSWORD_MD5`` in the
-  environment is refused and marked ``failed``; and the same owner/symbol
-  cannot get a second order while one is still open (``proposed`` ..
-  ``submitted`` / ``deduped`` / ``outcome_unknown``) or while the symbol is
-  in ``holdings``.
+  environment is refused and marked ``failed``; and duplicate orders are
+  blocked per direction (BUY: any blocking order or holding on that symbol;
+  SELL: only a blocking SELL on that symbol). ``BLOCKING_STATES`` is
+  ``proposed`` / ``awaiting_approval`` / ``approved`` / ``submitted`` /
+  ``deduped`` / ``outcome_unknown``; because v1 has no fill/close advance,
+  a submitted order keeps blocking same-direction orders until resolved.
+  Concurrency: the partial unique index ``uq_autopilot_order_open_side`` on
+  ``(owner_id, symbol, side)`` for blocking states closes the concurrent
+  check-then-create window for the same direction; a simultaneous BUY vs
+  SELL from two schedulers is not locked (run one scheduler per owner).
 - Market data is passed in (``snapshots``, ``bars_by_code``) so the cycle is
   testable without OpenD; ``scripts/ops/aodink_autopilot.py`` feeds live data.
 
@@ -53,11 +59,12 @@ Cycle / 一轮流程:
 4. ``exit`` actions need ``config.holdings``; without a holding they are
    skipped. With one, qty is ``floor(holding / lot) * lot`` (SELL, never above
    the holding).
-5. Before creating an order the cycle checks that the owner has no blocking
-   order for the same symbol in ``BLOCKING_STATES`` and that an ``enter``
-   symbol is not already in ``holdings``; otherwise the intent is skipped with
-   a reason (no row is created), so repeated cycles never re-buy the same
-   symbol.
+5. Before creating an order the cycle applies direction-aware blocking:
+   ``enter`` (BUY) is skipped when the symbol is already in ``holdings`` or
+   the owner has any blocking order for that symbol (either side, state in
+   ``BLOCKING_STATES``); ``exit`` (SELL) is skipped only by an existing
+   blocking SELL order for that symbol, never by a BUY. This keeps repeated
+   cycles from re-buying while still letting a submitted buy be sold later.
 6. Each remaining intent creates an ``autopilot_order`` (``proposed``) whose
    ``idempotency_key`` equals its own id, then calls
    ``policy_evaluator.evaluate(action="order.place", ...)``: ``allow`` ->
@@ -80,7 +87,7 @@ import os
 import re
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from typing import Any
 
@@ -109,6 +116,8 @@ BLOCKING_STATES = (
     "outcome_unknown",
 )
 _MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+#: Days of broker order history ``reconcile_order`` searches.
+RECONCILE_LOOKBACK_DAYS = 7
 _CONFIG_KEYS = frozenset(
     {
         "enabled",
@@ -547,7 +556,10 @@ async def sync_cycle(
                 )
                 continue
             existing = await db.blocking_order(
-                owner_id, intent["symbol"], states=BLOCKING_STATES
+                owner_id,
+                intent["symbol"],
+                states=BLOCKING_STATES,
+                side=None if intent["side"] == "BUY" else "SELL",
             )
             if existing is not None:
                 skipped.append(
@@ -816,9 +828,11 @@ async def reconcile_order(
     adapter: Any | None = None,
     db_module: Any | None = None,
 ) -> dict[str, Any]:
-    """Resolve an ``outcome_unknown`` order against today's broker orders.
+    """Resolve an ``outcome_unknown`` order against recent broker orders.
 
-    Looks for a broker row whose ``remark`` equals the order's
+    Queries the broker order list over the last ``RECONCILE_LOOKBACK_DAYS``
+    days (default 7) so an order placed near midnight is still found the next
+    day. Looks for a broker row whose ``remark`` equals the order's
     ``idempotency_key`` (or whose ``order_id`` equals a recorded
     ``futu_order_id``). Found -> ``submitted`` with that broker id. Not found
     -> stays ``outcome_unknown`` (still blocking the symbol) with a note; the
@@ -831,6 +845,9 @@ async def reconcile_order(
             f"order is {order['state']}; only outcome_unknown can be reconciled"
         )
     api = adapter if adapter is not None else _adapter()
+    today = _now().date()
+    start = (today - timedelta(days=RECONCILE_LOOKBACK_DAYS)).isoformat()
+    end = today.isoformat()
     try:
         account_id = int(str(order["account_id"]).strip())
         rows = await asyncio.to_thread(
@@ -838,6 +855,8 @@ async def reconcile_order(
             account_id,
             str(order["trd_env"]),
             str(order["market"]),
+            start=start,
+            end=end,
             refresh_cache=True,
         )
     except Exception as exc:
@@ -871,8 +890,8 @@ async def reconcile_order(
                 order["id"],
                 from_states=("outcome_unknown",),
                 values={
-                    "error": "outcome_unknown: not found in today's orders; "
-                    "resolve manually before re-ordering"
+                    "error": f"outcome_unknown: not found in broker orders "
+                    f"since {start}; resolve manually before re-ordering"
                 },
             )
             or order
@@ -961,6 +980,7 @@ async def list_orders(
 __all__ = [
     "BLOCKING_STATES",
     "CONFIG_SCOPE",
+    "RECONCILE_LOOKBACK_DAYS",
     "STATES",
     "TRD_ENVS",
     "AutopilotConfigMissing",

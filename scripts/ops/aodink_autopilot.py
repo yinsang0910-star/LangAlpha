@@ -16,6 +16,7 @@ Usage:
     uv run python scripts/ops/aodink_autopilot.py --owner-id <user_id> --once --dry-run
     uv run python scripts/ops/aodink_autopilot.py --owner-id <user_id> --approve <order_id>
     uv run python scripts/ops/aodink_autopilot.py --owner-id <user_id> --reject <order_id>
+    uv run python scripts/ops/aodink_autopilot.py --owner-id <user_id> --reconcile <order_id>
 
 Authorization / 授权口径: constraints live only in the owner's private assets;
 policy_evaluator is allow-by-default (no matching asset -> allow), so to ask
@@ -99,6 +100,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     action.add_argument("--approve", metavar="ORDER_ID", help="approve and submit an order")
     action.add_argument("--reject", metavar="ORDER_ID", help="reject an awaiting order")
+    action.add_argument(
+        "--reconcile",
+        metavar="ORDER_ID",
+        help="resolve an outcome_unknown order against recent broker orders",
+    )
     parser.add_argument(
         "--interval",
         type=_positive_int,
@@ -215,12 +221,27 @@ async def _reject(owner_id: str, order_id: str) -> dict[str, Any]:
     return await _with_pool(lambda: service.reject_order(order_id, owner_id))
 
 
+async def _reconcile(
+    owner_id: str, order_id: str, *, adapter: Any | None = None
+) -> dict[str, Any]:
+    from src.server.services import autopilot as service
+
+    return await _with_pool(
+        lambda: service.reconcile_order(order_id, owner_id, adapter=adapter)
+    )
+
+
 async def run(args: argparse.Namespace, adapter: Any | None = None) -> int:
     if args.approve:
         _print_order(await _approve(args.owner_id, args.approve, adapter=adapter))
         return 0
     if args.reject:
         _print_order(await _reject(args.owner_id, args.reject))
+        return 0
+    if args.reconcile:
+        _print_order(
+            await _reconcile(args.owner_id, args.reconcile, adapter=adapter)
+        )
         return 0
     place = not args.dry_run
     if args.once:
@@ -243,8 +264,10 @@ async def run(args: argparse.Namespace, adapter: Any | None = None) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.dry_run and (args.approve or args.reject):
-        parser.error("--dry-run cannot be combined with --approve or --reject")
+    if args.dry_run and (args.approve or args.reject or args.reconcile):
+        parser.error(
+            "--dry-run cannot be combined with --approve, --reject or --reconcile"
+        )
     try:
         point_app_pool_at(args.dsn or build_db_uri())
         return asyncio.run(run(args))

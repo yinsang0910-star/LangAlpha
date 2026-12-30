@@ -150,15 +150,20 @@ async def order_owner(order_id: str) -> str | None:
 
 
 async def blocking_order(
-    owner_id: str, symbol: str, *, states: Sequence[str]
+    owner_id: str,
+    symbol: str,
+    *,
+    states: Sequence[str],
+    side: str | None = None,
 ) -> dict[str, Any] | None:
-    """Newest order for this owner+symbol currently in ``states``, else None."""
+    """Newest order for this owner+symbol in ``states`` (optionally one side)."""
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             f"SELECT {_ORDER_COLS} FROM autopilot_order "
             "WHERE owner_id = %s AND symbol = %s AND state = ANY(%s::text[]) "
+            "AND (%s::text IS NULL OR side = %s::text) "
             "ORDER BY created_at DESC, id DESC LIMIT 1",
-            (owner_id, symbol, list(states)),
+            (owner_id, symbol, list(states), side, side),
         )
         return await cur.fetchone()
 

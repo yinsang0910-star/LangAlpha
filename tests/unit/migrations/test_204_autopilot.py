@@ -112,6 +112,12 @@ def test_upgrade_creates_tables_indexes_and_bounds_its_lock(migration):
         e.startswith("CREATE INDEX IF NOT EXISTS idx_autopilot_run_owner ")
         for e in events
     )
+    assert any(
+        e.startswith("CREATE UNIQUE INDEX IF NOT EXISTS uq_autopilot_order_open_side ")
+        and "(owner_id, symbol, side)" in e
+        and "WHERE state IN (" in e
+        for e in events
+    )
 
 
 def test_downgrade_drops_both_tables(migration):

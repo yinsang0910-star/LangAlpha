@@ -9,7 +9,10 @@ account_id, action enter/exit) and its state machine:
 write whose answer was lost (order may exist) and blocks the symbol until
 reconciled.
 ``idempotency_key`` is unique and equals the order id, so the broker dedupes a
-retried send for the same intent. Every row is owner-scoped by ``owner_id``.
+retried send for the same intent. The partial unique index
+``uq_autopilot_order_open_side`` allows at most one open order per
+(owner, symbol, side) in the blocking states. Every row is owner-scoped by
+``owner_id``.
 
 Locking: new tables only, so no existing row is rewritten. ``lock_timeout``
 bounds catalog locks. Every statement may run again.
@@ -84,6 +87,14 @@ def upgrade() -> None:
     op.execute(
         "CREATE INDEX IF NOT EXISTS idx_autopilot_order_owner_created "
         "ON autopilot_order (owner_id, created_at DESC)"
+    )
+    # One open order per (owner, symbol, side): closes the concurrent
+    # check-then-create window for same-direction duplicates.
+    op.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_autopilot_order_open_side "
+        "ON autopilot_order (owner_id, symbol, side) WHERE state IN ("
+        "'proposed', 'awaiting_approval', 'approved', 'submitted', "
+        "'deduped', 'outcome_unknown')"
     )
 
 

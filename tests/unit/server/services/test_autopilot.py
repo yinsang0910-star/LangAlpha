@@ -216,7 +216,7 @@ class FakeAutopilotDb:
         return row["owner_id"] if row else None
 
     async def blocking_order(
-        self, owner_id: str, symbol: str, *, states
+        self, owner_id: str, symbol: str, *, states, side=None
     ) -> dict | None:
         rows = [
             r
@@ -224,6 +224,7 @@ class FakeAutopilotDb:
             if r["owner_id"] == owner_id
             and r["symbol"] == symbol
             and r["state"] in states
+            and (side is None or r["side"] == side)
         ]
         return dict(rows[-1]) if rows else None
 
@@ -728,6 +729,17 @@ async def test_api_config_runs_orders_and_decisions(api_app, monkeypatch):
     monkeypatch.setattr(
         service, "reject_order", AsyncMock(return_value={**order, "state": "rejected"})
     )
+    monkeypatch.setattr(
+        service,
+        "reconcile_order",
+        AsyncMock(
+            return_value={
+                **order,
+                "state": "submitted",
+                "futu_order_id": "FUTU-1",
+            }
+        ),
+    )
 
     async with AsyncClient(
         transport=ASGITransport(app=api_app), base_url="http://test"
@@ -759,6 +771,14 @@ async def test_api_config_runs_orders_and_decisions(api_app, monkeypatch):
         assert rejected.status_code == 200
         assert rejected.json()["state"] == "rejected"
         assert service.reject_order.await_args.args[1] == OWNER
+
+        reconciled = await client.post(
+            f"/api/v1/autopilot/orders/{order['id']}/reconcile"
+        )
+        assert reconciled.status_code == 200
+        assert reconciled.json()["state"] == "submitted"
+        assert reconciled.json()["account_id"] == "****0001"
+        assert service.reconcile_order.await_args.args == (order["id"], OWNER)
 
 
 @pytest.mark.asyncio
@@ -800,6 +820,9 @@ async def test_api_maps_errors_and_requires_session(monkeypatch):
         ).status_code == 403
         assert (
             await client.post(f"/api/v1/autopilot/orders/{order_id}/reject")
+        ).status_code == 403
+        assert (
+            await client.post(f"/api/v1/autopilot/orders/{order_id}/reconcile")
         ).status_code == 403
 
 
@@ -936,6 +959,56 @@ async def test_awaiting_order_also_blocks_next_cycle(env):
 
 
 @pytest.mark.asyncio
+async def test_submitted_buy_does_not_block_exit_sell(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    first = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    buy = first["orders"][0]
+    assert (buy["side"], buy["action"], buy["state"]) == ("BUY", "enter", "submitted")
+
+    # Now hold AAA and make it drop out of ranking (no bars) -> rotation exits.
+    bars2 = {**bars, "AAA.US": []}
+    sell_config = {**CONFIG, "holdings": {"AAA.US": 20}}
+    second = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars2,
+        as_of=AS_OF,
+        config=sell_config,
+        adapter=adapter,
+    )
+    sells = [o for o in second["orders"] if o["symbol"] == "AAA.US"]
+    assert len(sells) == 1
+    sell = sells[0]
+    assert (sell["side"], sell["action"], sell["state"]) == ("SELL", "exit", "submitted")
+    assert float(sell["qty"]) == 20.0
+    sell_calls = [c for c in adapter.calls if c["code"] == "AAA.US" and c["trd_side"] == "SELL"]
+    assert len(sell_calls) == 1
+    assert sell_calls[0]["qty"] == 20.0
+    assert sell_calls[0]["idempotency_key"] == sell["id"]
+
+    # A second exit cycle is blocked by the open SELL, not by the old BUY.
+    third = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars2,
+        as_of=AS_OF,
+        config=sell_config,
+        adapter=adapter,
+    )
+    assert third["orders"] == []
+    assert any(
+        item["symbol"] == "AAA.US"
+        and item["action"] == "exit"
+        and "existing order" in item["reason"]
+        for item in third["summary"]["skipped_intents"]
+    )
+    assert len([c for c in adapter.calls if c["trd_side"] == "SELL"]) == 1
+
+
+@pytest.mark.asyncio
 async def test_outcome_unknown_blocks_new_orders_and_reconciles(env):
     from mcp_servers.futu_opend.adapter import FutuAdapterError
 
@@ -968,6 +1041,10 @@ async def test_outcome_unknown_blocks_new_orders_and_reconciles(env):
     assert reconcile_adapter.order_queries[0]["trd_env"] == "SIMULATE"
     assert reconcile_adapter.order_queries[0]["market"] == "US"
     assert reconcile_adapter.order_queries[0]["refresh_cache"] is True
+    assert reconcile_adapter.order_queries[0]["end"] == date.today().isoformat()
+    assert reconcile_adapter.order_queries[0]["start"] == (
+        date.today() - timedelta(days=service.RECONCILE_LOOKBACK_DAYS)
+    ).isoformat()
 
 
 @pytest.mark.asyncio

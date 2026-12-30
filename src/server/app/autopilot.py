@@ -9,6 +9,7 @@ order requires a person's session; reads also allow other owner tokens.
 - GET  /api/v1/autopilot/orders?state=...
 - POST /api/v1/autopilot/orders/{id}/approve
 - POST /api/v1/autopilot/orders/{id}/reject
+- POST /api/v1/autopilot/orders/{id}/reconcile
 """
 
 from __future__ import annotations
@@ -132,6 +133,19 @@ async def reject_order(principal: SessionOwner, order_id: str) -> AutopilotOrder
     """Reject an awaiting_approval order."""
     try:
         row = await service.reject_order(order_id, principal.user_id)
+    except AutopilotError as exc:
+        raise _http_error(exc) from None
+    return AutopilotOrderOut.model_validate(_public_order(row))
+
+
+@router.post("/orders/{order_id}/reconcile", response_model=AutopilotOrderOut)
+@handle_api_exceptions("reconcile autopilot order", logger)
+async def reconcile_order(
+    principal: SessionOwner, order_id: str
+) -> AutopilotOrderOut:
+    """Resolve an outcome_unknown order against recent broker orders."""
+    try:
+        row = await service.reconcile_order(order_id, principal.user_id)
     except AutopilotError as exc:
         raise _http_error(exc) from None
     return AutopilotOrderOut.model_validate(_public_order(row))

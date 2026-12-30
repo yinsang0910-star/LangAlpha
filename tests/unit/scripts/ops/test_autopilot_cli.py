@@ -30,6 +30,9 @@ def test_parser_parses_each_mode_and_defaults():
     reject = parser.parse_args(["--owner-id", "owner-1", "--reject", "abc"])
     assert reject.reject == "abc"
 
+    reconcile = parser.parse_args(["--owner-id", "owner-1", "--reconcile", "abc"])
+    assert reconcile.reconcile == "abc"
+
 
 @pytest.mark.parametrize(
     ("argv", "message"),
@@ -50,7 +53,7 @@ def test_parser_errors_are_clear(argv, message, capsys):
 
 
 def test_main_rejects_dry_run_with_approve_or_reject(capsys):
-    for flag in ("--approve", "--reject"):
+    for flag in ("--approve", "--reject", "--reconcile"):
         with pytest.raises(SystemExit) as exc:
             aodink_autopilot.main(
                 ["--owner-id", "owner-1", flag, "some-id", "--dry-run"]
