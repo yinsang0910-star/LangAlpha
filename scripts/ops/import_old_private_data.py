@@ -18,7 +18,7 @@ strategy_parameters                parameter    one asset per strategy class; th
                                                 JSON is parsed into structured.parameters;
                                                 duplicate classes merge to the newest
                                                 ``updated_at``
-trading_rule_thresholds            constraint   rule/value/updated_at; threshold values are
+trading_rule_thresholds            parameter_threshold  rule/value/updated_at; threshold values are
                                                 operating constraints a strategy must obey
 strategy_allocations               note         historical allocation snapshots (not
                                                 ``parameter``: that kind is a constraint);
@@ -322,7 +322,7 @@ def _thresholds(rows: list[dict], _src: Path) -> list[Item]:
             _item(
                 table,
                 rule,
-                kind="constraint",
+                kind="parameter_threshold",
                 title=f"交易规则阈值: {rule}",
                 body=f"{rule} = {value}（旧 Aodink 阈值，更新于 {updated}）",
                 structured={
