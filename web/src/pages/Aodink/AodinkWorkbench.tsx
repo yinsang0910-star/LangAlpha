@@ -139,12 +139,12 @@ export default function AodinkWorkbench() {
         </header>
         <main className="aod-content">
           <Routes>
-            <Route path="/aodink" element={<Navigate to="/aodink/today" replace />} />
-            <Route path="/aodink/today" element={<TodayPage />} />
-            <Route path="/aodink/strategies" element={<StrategiesPage />} />
-            <Route path="/aodink/accounts" element={<AccountsPage />} />
-            <Route path="/aodink/library" element={<LibraryPage />} />
-            <Route path="*" element={<Navigate to="/aodink/today" replace />} />
+            <Route index element={<Navigate to="today" replace />} />
+            <Route path="today" element={<TodayPage />} />
+            <Route path="strategies" element={<StrategiesPage />} />
+            <Route path="accounts" element={<AccountsPage />} />
+            <Route path="library" element={<LibraryPage />} />
+            <Route path="*" element={<Navigate to="today" replace />} />
           </Routes>
         </main>
       </div>
