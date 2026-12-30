@@ -35,7 +35,9 @@ _WALKS = 5
 # What a folder, a link or a pipe the copy makes takes of the reserve: a block,
 # so a tree of empty folders cannot fill the disk without a file to measure.
 _ENTRY_ROOM = 4096
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# Windows lacks the directory/no-follow flags; this runtime only runs on the
+# Linux sandbox, the fallbacks just keep module import working on the host.
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
 class NoRoom(Exception):

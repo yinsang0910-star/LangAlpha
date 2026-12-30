@@ -25,3 +25,10 @@ def test_an_unusable_zone_keeps_the_clock_it_was_given(zone):
     """ZoneInfo refuses the last three as ValueError or OSError rather than as
     an unknown name, and each must fall back the same way."""
     assert format_current_time(_NOW, zone) == format_current_time(_NOW)
+
+
+def test_no_padding_matches_glibc_directives():
+    """Windows' strftime lacks ``%-I``/``%-d``; the helper gives glibc's digits."""
+    from src.utils.timezone_utils import strftime_unpadded
+
+    assert strftime_unpadded(_NOW, "%-I:%M %p, %A, %B %-d, %Y") == "8:00 PM, Monday, February 23, 2026"

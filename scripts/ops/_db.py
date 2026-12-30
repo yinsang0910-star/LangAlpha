@@ -8,11 +8,19 @@ which builds the server's own connections, imports nothing of the app.
 
 from __future__ import annotations
 
+import asyncio
 import os
+import sys
 
 from psycopg.conninfo import conninfo_to_dict
 
 from src.utils.postgres_conninfo import connection_url, postgres_target
+
+# Windows: Python defaults to ProactorEventLoop, which psycopg's async mode
+# cannot use. Same fix as src/server/app/setup.py; scripts run their own loop.
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    import src.utils.win_compat  # noqa: F401  # POSIX-only stdlib shims
 
 
 def build_db_uri(prefix: str = "DB_") -> str:

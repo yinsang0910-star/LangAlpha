@@ -188,7 +188,9 @@ async def _connect() -> Any:
                 # end it. The check is the server's backstop for a holder
                 # gone while one of its statements runs.
                 await cur.execute("SET idle_session_timeout = 0")
-                await cur.execute(f"SET client_connection_check_interval = '{KEEPALIVE_INTERVAL_S}s'")
+                # Windows PostgreSQL only allows this setting at 0.
+                if os.name != "nt":
+                    await cur.execute(f"SET client_connection_check_interval = '{KEEPALIVE_INTERVAL_S}s'")
             await cur.execute(f"LISTEN {LISTEN_CHANNEL}")
     except BaseException:
         await conn.close()

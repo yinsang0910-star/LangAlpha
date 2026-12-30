@@ -11,6 +11,15 @@ from pathlib import Path
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
+# Windows: Python defaults to ProactorEventLoop, which psycopg's async mode
+# cannot use (001 creates checkpoint tables through asyncio.run). Same fix as
+# src/server/app/setup.py.
+import asyncio as _asyncio
+import sys as _sys
+
+if _sys.platform == "win32":
+    _asyncio.set_event_loop_policy(_asyncio.WindowsSelectorEventLoopPolicy())
+
 # Loaded by its path rather than imported: alembic.ini's prepend_sys_path puts
 # only the working directory on the path, and the chain runs from any.
 _spec = importlib.util.spec_from_file_location(

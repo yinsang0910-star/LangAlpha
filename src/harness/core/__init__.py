@@ -15,6 +15,8 @@ For agent implementations, see the agent package.
 
 __version__ = "0.1.0"
 
+# Windows stand-ins for POSIX-only stdlib modules (.sandbox imports fcntl etc.).
+import src.utils.win_compat  # noqa: F401
 from harness.config.core import CoreConfig
 
 from .mcp_registry import MCPRegistry, MCPToolInfo
