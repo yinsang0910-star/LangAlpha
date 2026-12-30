@@ -237,6 +237,7 @@ async def _brokerage_marks() -> AsyncIterator[None]:
 def _http() -> HttpPart:
     from src.packs.finance.market_layouts import router as market_layouts_router
     from src.server.app.allocation import router as allocation_router
+    from src.server.app.autopilot import router as autopilot_router
     from src.server.app.bars import router as bars_router
     from src.server.app.calendar import router as calendar_router
     from src.server.app.chart_annotations import router as chart_annotations_router
@@ -275,6 +276,7 @@ def _http() -> HttpPart:
             rotation_router,  # /api/v1/rotation/* - Dynamic selection and rotation runs
             paper_trials_router,  # /api/v1/paper-trials/* - Simulated paper trial ledger
             allocation_router,  # /api/v1/allocation/* - Private-asset-driven capital allocation
+            autopilot_router,  # /api/v1/autopilot/* - Trading autopilot runs and order intents
             mcp_brokerages_router,  # /api/v1/mcp/brokerages - Shipped brokerage connectors
             _market_data_ws_router(),  # /ws/v1/market-data/* - Real-time WS proxy, or its status alone
         ),

@@ -1,0 +1,1091 @@
+"""Autopilot: config, rotation -> allocation -> qty, policy verdicts, order
+state machine, idempotency, REAL safety guard, exits, owner isolation, API.
+
+All data is synthetic; the database modules are replaced by in-memory fakes
+with the same contract, the policy loader is faked, and the broker adapter is
+a mock that never reaches OpenD.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, date, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from src.server.app.autopilot import router
+from src.server.dependencies.principal import Principal, get_principal
+from src.server.services import autopilot as service
+from src.server.services import policy_evaluator, private_assets, rotation as rotation_service
+
+pytestmark = pytest.mark.pack("finance")
+
+OWNER = "owner-a"
+OTHER = "owner-b"
+NOW = datetime(2026, 12, 30, 2, 0, tzinfo=UTC)
+AS_OF = date(2026, 1, 10)
+
+ROTATION_CONFIG = {
+    "universe": {"markets": ["US"], "min_price": 1.0, "min_turnover": 1000.0},
+    "factors": {
+        "momentum": {"window": 3, "weight": 0.5},
+        "trend": {"window": 3, "weight": 0.3},
+        "volatility": {"window": 3, "weight": 0.1},
+        "volume_ratio": {"window": 3, "weight": 0.1},
+    },
+    "selection": {
+        "max_positions": 1,
+        "enter_rank": 1,
+        "exit_rank": 2,
+        "min_score": 0.0,
+    },
+}
+
+ALLOCATION_CONFIG = {
+    "reserve_pct": 0.20,
+    "per_position_max_pct": 0.25,
+    "strategies": [
+        {
+            "name": "trend",
+            "weight": 1,
+            "max_weight": 1.0,
+            "enabled": True,
+            "max_positions": 2,
+        }
+    ],
+}
+
+CONFIG = {
+    "enabled": True,
+    "trd_env": "SIMULATE",
+    "account_id": "90000001",
+    "symbols": ["AAA.US", "BBB.US", "CCC.US"],
+    "total_capital": 1000.0,
+    "lot_size": {"US": 10},
+    "rotation_config": ROTATION_CONFIG,
+    "allocation_config": ALLOCATION_CONFIG,
+}
+
+
+def make_bars(closes: list[float], start: date = date(2026, 1, 1)) -> list[dict]:
+    return [
+        {
+            "time_key": (start + timedelta(days=i)).isoformat(),
+            "open": close,
+            "high": close,
+            "low": close,
+            "close": close,
+            "volume": 1_000_000.0,
+        }
+        for i, close in enumerate(closes)
+    ]
+
+
+def snapshot(code: str, last_price: float = 10.0, turnover: float = 5000.0) -> dict:
+    return {"code": code, "last_price": last_price, "turnover": turnover}
+
+
+def universe():
+    """AAA ranks first; all three pass the filter on AS_OF."""
+    closes = {
+        "AAA.US": [10.0, 11.0, 12.0, 13.0, 14.0],
+        "BBB.US": [10.0, 10.2, 10.4, 10.6, 10.8],
+        "CCC.US": [10.0, 10.0, 10.0, 10.0, 10.0],
+    }
+    bars = {code: make_bars(c) for code, c in closes.items()}
+    snaps = [snapshot(code, last_price=10.0) for code in closes]
+    return snaps, bars
+
+
+class FakeRotationDb:
+    """In-memory stand-in for ``src.server.database.rotation``."""
+
+    def __init__(self) -> None:
+        self.runs: dict[str, dict] = {}
+        self.items: dict[str, list[dict]] = {}
+
+    async def create_run(self, owner_id: str, **fields) -> dict:
+        run_id = str(uuid.uuid4())
+        items = [dict(item) for item in fields.pop("items")]
+        for item in items:
+            item.setdefault("id", str(uuid.uuid4()))
+            item["run_id"] = run_id
+        run = {"id": run_id, "owner_id": owner_id, "created_at": NOW, **fields}
+        self.runs[run_id] = run
+        self.items[run_id] = items
+        return {**run, "items": items}
+
+
+class FakeAutopilotDb:
+    """In-memory stand-in for ``src.server.database.autopilot``."""
+
+    def __init__(self) -> None:
+        self.runs: dict[str, dict] = {}
+        self.orders: dict[str, dict] = {}
+
+    async def create_run(self, owner_id: str, *, trigger: str) -> dict:
+        run_id = str(uuid.uuid4())
+        row = {
+            "id": run_id,
+            "owner_id": owner_id,
+            "trigger": trigger,
+            "started_at": NOW,
+            "finished_at": None,
+            "status": "running",
+            "summary": {},
+            "error": None,
+        }
+        self.runs[run_id] = row
+        return dict(row)
+
+    async def finish_run(
+        self, owner_id, run_id, *, status, summary, error, finished_at
+    ) -> dict | None:
+        row = self.runs.get(run_id)
+        if row is None or row["owner_id"] != owner_id:
+            return None
+        row.update(
+            status=status,
+            summary=summary,
+            error=error,
+            finished_at=finished_at,
+        )
+        return dict(row)
+
+    async def list_runs(self, owner_id: str, *, limit: int = 100) -> list[dict]:
+        rows = [dict(r) for r in self.runs.values() if r["owner_id"] == owner_id]
+        rows.sort(key=lambda r: r["started_at"], reverse=True)
+        return rows[:limit]
+
+    async def create_order(
+        self,
+        owner_id: str,
+        *,
+        order_id: str,
+        run_id: str | None,
+        symbol: str,
+        market: str,
+        side: str,
+        qty: float,
+        price: float | None,
+        order_type: str,
+        trd_env: str,
+        account_id: str,
+        action: str,
+        state: str,
+        idempotency_key: str,
+        created_at: datetime,
+    ) -> dict:
+        row = {
+            "id": order_id,
+            "owner_id": owner_id,
+            "run_id": run_id,
+            "symbol": symbol,
+            "market": market,
+            "side": side,
+            "qty": qty,
+            "price": price,
+            "order_type": order_type,
+            "trd_env": trd_env,
+            "account_id": account_id,
+            "action": action,
+            "state": state,
+            "policy_verdict": {},
+            "futu_order_id": None,
+            "error": None,
+            "idempotency_key": idempotency_key,
+            "created_at": created_at,
+            "updated_at": created_at,
+            "decided_at": None,
+            "submitted_at": None,
+        }
+        self.orders[order_id] = row
+        return dict(row)
+
+    async def get_order(self, owner_id: str, order_id: str) -> dict | None:
+        row = self.orders.get(order_id)
+        if row is None or row["owner_id"] != owner_id:
+            return None
+        return dict(row)
+
+    async def order_owner(self, order_id: str) -> str | None:
+        row = self.orders.get(order_id)
+        return row["owner_id"] if row else None
+
+    async def blocking_order(
+        self, owner_id: str, symbol: str, *, states, side=None
+    ) -> dict | None:
+        rows = [
+            r
+            for r in self.orders.values()
+            if r["owner_id"] == owner_id
+            and r["symbol"] == symbol
+            and r["state"] in states
+            and (side is None or r["side"] == side)
+        ]
+        return dict(rows[-1]) if rows else None
+
+    async def list_orders(
+        self, owner_id: str, *, state: str | None = None, limit: int = 100
+    ) -> list[dict]:
+        rows = [
+            dict(r)
+            for r in self.orders.values()
+            if r["owner_id"] == owner_id and (state is None or r["state"] == state)
+        ]
+        rows.sort(key=lambda r: r["created_at"], reverse=True)
+        return rows[:limit]
+
+    async def update_order(
+        self, owner_id: str, order_id: str, *, from_states, values
+    ) -> dict | None:
+        row = self.orders.get(order_id)
+        if row is None or row["owner_id"] != owner_id:
+            return None
+        if row["state"] not in from_states:
+            return None
+        row.update(values)
+        row["updated_at"] = NOW
+        return dict(row)
+
+
+class FakeAdapter:
+    """Mock broker: records place_order/orders calls, never dials OpenD."""
+
+    def __init__(
+        self,
+        *,
+        result: dict | None = None,
+        error: Exception | None = None,
+        broker_orders: list[dict] | None = None,
+    ):
+        self.calls: list[dict] = []
+        self.order_queries: list[dict] = []
+        self.result = result or {
+            "orders": [{"order_id": "FUTU-1"}],
+            "deduplicated": False,
+        }
+        self.error = error
+        self.broker_orders = list(broker_orders or [])
+
+    def place_order(self, **kwargs) -> dict:
+        self.calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    def orders(self, account_id, trd_env, market, **kwargs) -> list[dict]:
+        self.order_queries.append(
+            {
+                "account_id": account_id,
+                "trd_env": trd_env,
+                "market": market,
+                **kwargs,
+            }
+        )
+        return list(self.broker_orders)
+
+
+def policy_asset(effect: str, *, priority: int = 0, scope=None, reason: str = "") -> dict:
+    return {
+        "asset_id": "policy-" + effect,
+        "scope": scope or {},
+        "version": {
+            "version_no": 1,
+            "structured": {"effect": effect, "priority": priority, "reason": reason},
+        },
+    }
+
+
+@pytest.fixture
+def env(monkeypatch):
+    db = FakeAutopilotDb()
+    rotation_db = FakeRotationDb()
+    policies: list[dict] = []
+    monkeypatch.setattr(service, "_db", lambda: db)
+    monkeypatch.setattr(rotation_service, "_db", lambda: rotation_db)
+
+    async def fake_policies(owner_id: str, as_of):
+        return list(policies)
+
+    monkeypatch.setattr(policy_evaluator, "_load_policies", fake_policies)
+    return {"db": db, "rotation_db": rotation_db, "policies": policies}
+
+
+# -- config -----------------------------------------------------------------
+
+
+def test_validate_config_normalizes_and_rejects_bad_shapes():
+    cfg = service.validate_config(CONFIG)
+    assert cfg["trd_env"] == "SIMULATE"
+    assert cfg["order_type"] == "NORMAL"
+    assert cfg["days"] == 90
+    assert cfg["holdings"] == {}
+
+    without_env = {k: v for k, v in CONFIG.items() if k != "trd_env"}
+    assert service.validate_config(without_env)["trd_env"] == "SIMULATE"
+    with pytest.raises(service.AutopilotInvalid):
+        service.validate_config({**CONFIG, "unknown_key": 1})
+    with pytest.raises(service.AutopilotInvalid):
+        service.validate_config({k: v for k, v in CONFIG.items() if k != "account_id"})
+    with pytest.raises(service.AutopilotInvalid):
+        service.validate_config({**CONFIG, "trd_env": "MOCK"})
+    with pytest.raises(service.AutopilotInvalid):
+        service.validate_config({**CONFIG, "account_id": "not-an-int"})
+    with pytest.raises(service.AutopilotInvalid):
+        service.validate_config({**CONFIG, "symbols": []})
+    with pytest.raises(service.AutopilotInvalid):
+        service.validate_config({**CONFIG, "lot_size": {"US": 0}})
+    with pytest.raises(service.AutopilotInvalid):
+        service.validate_config({**CONFIG, "total_capital": 0})
+
+
+@pytest.mark.asyncio
+async def test_missing_config_is_clear_error(monkeypatch):
+    async def none(owner_id, **kwargs):
+        return []
+
+    monkeypatch.setattr(private_assets, "active_policies", none)
+    with pytest.raises(service.AutopilotConfigMissing) as err:
+        await service.load_config(OWNER)
+    assert "autopilot" in str(err.value)
+    assert str(service.CONFIG_SCOPE) in str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_load_config_reads_private_asset(monkeypatch):
+    seen = {}
+
+    async def active(owner_id, **kwargs):
+        seen.update(owner_id=owner_id, scope=kwargs.get("scope"))
+        return [{"structured": CONFIG}]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    cfg = await service.load_config(OWNER)
+    assert seen == {"owner_id": OWNER, "scope": {"autopilot": "config"}}
+    assert cfg["trd_env"] == "SIMULATE"
+
+
+# -- cycle ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_enabled_false_records_skipped_run(env):
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=[],
+        bars_by_code={},
+        as_of=AS_OF,
+        config={**CONFIG, "enabled": False},
+        adapter=adapter,
+    )
+    assert result["run"]["status"] == "done"
+    assert result["summary"]["skipped"] is True
+    assert result["orders"] == []
+    assert env["db"].orders == {}
+    assert env["rotation_db"].runs == {}
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_enter_rounds_qty_with_allocation_budget_and_submits_once(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert result["run"]["status"] == "done"
+    # total 1000, reserve 20% -> deployable 800, per_position_cap = min(250, 800/2)=250
+    assert result["summary"]["allocation"]["per_position_budget"] == 250.0
+    # floor(250 / 10 / 10) * 10 = 20 shares (lot 10)
+    orders = result["orders"]
+    assert len(orders) == 1
+    order = orders[0]
+    assert order["symbol"] == "AAA.US"
+    assert order["side"] == "BUY"
+    assert order["action"] == "enter"
+    assert order["market"] == "US"
+    assert float(order["qty"]) == 20.0
+    assert order["price"] == 10.0
+    assert order["state"] == "submitted"
+    assert order["futu_order_id"] == "FUTU-1"
+    assert order["idempotency_key"] == order["id"]
+
+    assert len(adapter.calls) == 1
+    call = adapter.calls[0]
+    assert call["account_id"] == 90000001
+    assert call["trd_env"] == "SIMULATE"
+    assert call["market"] == "US"
+    assert call["code"] == "AAA.US"
+    assert call["trd_side"] == "BUY"
+    assert call["qty"] == 20.0
+    assert call["price"] == 10.0
+    assert call["order_type"] == "NORMAL"
+    assert call["idempotency_key"] == order["id"]
+
+    # Same order cannot be submitted again: no second adapter call.
+    with pytest.raises(service.AutopilotConflict):
+        await service.submit_order(order["id"], OWNER, adapter=adapter, db_module=env["db"])
+    assert len(adapter.calls) == 1
+    assert env["db"].orders[order["id"]]["state"] == "submitted"
+
+
+@pytest.mark.asyncio
+async def test_dry_run_leaves_order_approved_without_placing(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config=CONFIG,
+        place=False,
+        adapter=adapter,
+    )
+    assert result["orders"][0]["state"] == "approved"
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_require_approval_then_approve_submits_and_owner_isolation(env):
+    env["policies"].append(policy_asset("require_approval", reason="confirm trade"))
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "awaiting_approval"
+    assert adapter.calls == []
+
+    with pytest.raises(service.AutopilotForbidden):
+        await service.approve_order(order["id"], OTHER, adapter=adapter, db_module=env["db"])
+    with pytest.raises(service.AutopilotForbidden):
+        await service.reject_order(order["id"], OTHER, db_module=env["db"])
+    assert adapter.calls == []
+
+    approved = await service.approve_order(
+        order["id"], OWNER, adapter=adapter, db_module=env["db"]
+    )
+    assert approved["state"] == "submitted"
+    assert approved["futu_order_id"] == "FUTU-1"
+    assert len(adapter.calls) == 1
+    # Already submitted: another approve or submit is a conflict, no resend.
+    with pytest.raises(service.AutopilotConflict):
+        await service.approve_order(order["id"], OWNER, adapter=adapter, db_module=env["db"])
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_reject_order_from_awaiting(env):
+    env["policies"].append(policy_asset("require_approval"))
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    rejected = await service.reject_order(order["id"], OWNER, db_module=env["db"])
+    assert rejected["state"] == "rejected"
+    assert rejected["decided_at"] is not None
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_deny_marks_order_denied_with_reason(env):
+    env["policies"].append(policy_asset("deny", reason="no trading today"))
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "denied"
+    assert "no trading today" in order["error"]
+    assert order["policy_verdict"]["verdict"] == "deny"
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_policy_read_error_fails_closed(env, monkeypatch):
+    async def broken(owner_id, as_of):
+        raise policy_evaluator.PolicyEvaluationError("policy store down")
+
+    monkeypatch.setattr(policy_evaluator, "_load_policies", broken)
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "denied"
+    assert "policy store down" in order["error"]
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_adapter_failure_marks_failed_without_resubmit(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter(error=RuntimeError("opend down"))
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "failed"
+    assert "opend down" in order["error"]
+    assert len(adapter.calls) == 1
+    with pytest.raises(service.AutopilotConflict):
+        await service.submit_order(order["id"], OWNER, adapter=adapter, db_module=env["db"])
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_deduped_adapter_result_marks_deduped(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter(
+        result={
+            "orders": [{"order_id": "OLD-7", "remark": "x"}],
+            "deduplicated": True,
+        }
+    )
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "deduped"
+    assert order["futu_order_id"] == "OLD-7"
+
+
+@pytest.mark.asyncio
+async def test_real_requires_unlock_env_and_then_submits(env, monkeypatch):
+    monkeypatch.delenv("FUTU_TRADE_UNLOCK_PASSWORD_MD5", raising=False)
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    real_config = {**CONFIG, "trd_env": "REAL"}
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=real_config, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "failed"
+    assert "FUTU_TRADE_UNLOCK_PASSWORD_MD5" in order["error"]
+    assert adapter.calls == []
+
+    # Dry-run leaves one approved; with the env var set, submit sends REAL.
+    dry = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config=real_config,
+        place=False,
+        adapter=adapter,
+    )
+    approved_id = dry["orders"][0]["id"]
+    monkeypatch.setenv("FUTU_TRADE_UNLOCK_PASSWORD_MD5", "a" * 32)
+    submitted = await service.submit_order(
+        approved_id, OWNER, adapter=adapter, db_module=env["db"]
+    )
+    assert submitted["state"] == "submitted"
+    assert adapter.calls[0]["trd_env"] == "REAL"
+
+
+@pytest.mark.asyncio
+async def test_exit_uses_holdings_capped_by_lot_and_enter_without_snapshot_is_skipped(env):
+    snaps, bars = universe()
+    snaps.append(snapshot("ZZZ.US", last_price=5.0))
+    bars["ZZZ.US"] = []
+    cfg = {
+        **CONFIG,
+        "symbols": ["AAA.US", "BBB.US", "CCC.US", "ZZZ.US"],
+        "holdings": {"ZZZ.US": 25},
+    }
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=cfg, adapter=adapter
+    )
+    by_symbol = {o["symbol"]: o for o in result["orders"]}
+    assert by_symbol["AAA.US"]["side"] == "BUY"
+    assert float(by_symbol["AAA.US"]["qty"]) == 20.0
+    exit_order = by_symbol["ZZZ.US"]
+    assert exit_order["action"] == "exit"
+    assert exit_order["side"] == "SELL"
+    # floor(25 / 10) * 10 = 20, never above the 25-share holding
+    assert float(exit_order["qty"]) == 20.0
+    assert exit_order["price"] == 5.0
+    assert len(adapter.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_small_budget_skips_enter_with_reason(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config={**CONFIG, "total_capital": 100.0},
+        adapter=adapter,
+    )
+    # budget = min(0.25*100=25, 80/2=40) = 25 -> floor(25/10/10)=0 lots
+    assert result["orders"] == []
+    assert result["summary"]["skipped_intents"][0]["symbol"] == "AAA.US"
+    assert "0 lots" in result["summary"]["skipped_intents"][0]["reason"]
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_rotation_failure_marks_run_failed(env, monkeypatch):
+    async def broken(*args, **kwargs):
+        raise RuntimeError("rotation store down")
+
+    monkeypatch.setattr(rotation_service, "run_rotation", broken)
+    snaps, bars = universe()
+    with pytest.raises(RuntimeError, match="rotation store down"):
+        await service.sync_cycle(
+            OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG
+        )
+    failed = list(env["db"].runs.values())
+    assert len(failed) == 1
+    assert failed[0]["status"] == "failed"
+    assert "rotation store down" in failed[0]["error"]
+    assert env["db"].orders == {}
+
+
+# -- API --------------------------------------------------------------------
+
+
+def _principal(user_id=OWNER, auth="session"):
+    return Principal(user_id, auth)
+
+
+@pytest.fixture
+def api_app():
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_principal] = lambda: _principal()
+    return app
+
+
+def _order_row(**overrides):
+    row = {
+        "id": "11111111-1111-1111-1111-111111111111",
+        "run_id": "22222222-2222-2222-2222-222222222222",
+        "symbol": "AAA.US",
+        "market": "US",
+        "side": "BUY",
+        "qty": 20.0,
+        "price": 10.0,
+        "order_type": "NORMAL",
+        "trd_env": "SIMULATE",
+        "account_id": "90000001",
+        "action": "enter",
+        "state": "awaiting_approval",
+        "policy_verdict": {"verdict": "require_approval"},
+        "futu_order_id": None,
+        "error": None,
+        "idempotency_key": "11111111-1111-1111-1111-111111111111",
+        "created_at": NOW,
+        "updated_at": NOW,
+        "decided_at": None,
+        "submitted_at": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def _run_row(**overrides):
+    row = {
+        "id": "33333333-3333-3333-3333-333333333333",
+        "trigger": "cli",
+        "started_at": NOW,
+        "finished_at": NOW,
+        "status": "done",
+        "summary": {"skipped": False, "orders": []},
+        "error": None,
+    }
+    row.update(overrides)
+    return row
+
+
+@pytest.mark.asyncio
+async def test_api_config_runs_orders_and_decisions(api_app, monkeypatch):
+    cfg = service.validate_config(CONFIG)
+    monkeypatch.setattr(service, "load_config", AsyncMock(return_value=cfg))
+    run = _run_row()
+    order = _order_row()
+    monkeypatch.setattr(service, "list_runs", AsyncMock(return_value=[run]))
+    monkeypatch.setattr(service, "list_orders", AsyncMock(return_value=[order]))
+    monkeypatch.setattr(
+        service,
+        "approve_order",
+        AsyncMock(return_value={**order, "state": "submitted", "futu_order_id": "FUTU-1"}),
+    )
+    monkeypatch.setattr(
+        service, "reject_order", AsyncMock(return_value={**order, "state": "rejected"})
+    )
+    monkeypatch.setattr(
+        service,
+        "reconcile_order",
+        AsyncMock(
+            return_value={
+                **order,
+                "state": "submitted",
+                "futu_order_id": "FUTU-1",
+            }
+        ),
+    )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=api_app), base_url="http://test"
+    ) as client:
+        config_resp = await client.get("/api/v1/autopilot/config")
+        assert config_resp.status_code == 200
+        body = config_resp.json()
+        assert body["trd_env"] == "SIMULATE"
+        assert body["account_id"] == "****0001"  # masked, 8 digits -> 4 stars + last 4
+
+        runs = await client.get("/api/v1/autopilot/runs")
+        assert runs.status_code == 200
+        assert runs.json()["runs"][0]["id"] == run["id"]
+
+        orders = await client.get("/api/v1/autopilot/orders", params={"state": "awaiting_approval"})
+        assert orders.status_code == 200
+        assert orders.json()["orders"][0]["state"] == "awaiting_approval"
+        assert orders.json()["orders"][0]["account_id"] == "****0001"
+        assert service.list_orders.await_args.kwargs["state"] == "awaiting_approval"
+        assert service.list_orders.await_args.args[0] == OWNER
+
+        approved = await client.post(f"/api/v1/autopilot/orders/{order['id']}/approve")
+        assert approved.status_code == 200
+        assert approved.json()["state"] == "submitted"
+        assert approved.json()["account_id"] == "****0001"
+        assert service.approve_order.await_args.args[1] == OWNER
+
+        rejected = await client.post(f"/api/v1/autopilot/orders/{order['id']}/reject")
+        assert rejected.status_code == 200
+        assert rejected.json()["state"] == "rejected"
+        assert service.reject_order.await_args.args[1] == OWNER
+
+        reconciled = await client.post(
+            f"/api/v1/autopilot/orders/{order['id']}/reconcile"
+        )
+        assert reconciled.status_code == 200
+        assert reconciled.json()["state"] == "submitted"
+        assert reconciled.json()["account_id"] == "****0001"
+        assert service.reconcile_order.await_args.args == (order["id"], OWNER)
+
+
+@pytest.mark.asyncio
+async def test_api_maps_errors_and_requires_session(monkeypatch):
+    order_id = "11111111-1111-1111-1111-111111111111"
+    monkeypatch.setattr(
+        service, "approve_order", AsyncMock(side_effect=service.AutopilotForbidden())
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_principal] = lambda: _principal()
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        forbidden = await client.post(f"/api/v1/autopilot/orders/{order_id}/approve")
+        assert forbidden.status_code == 403
+        assert forbidden.json()["detail"]["type"] == "forbidden"
+
+    monkeypatch.setattr(
+        service,
+        "load_config",
+        AsyncMock(side_effect=service.AutopilotConfigMissing("no active autopilot config")),
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        missing = await client.get("/api/v1/autopilot/config")
+        assert missing.status_code == 422
+        assert missing.json()["detail"]["type"] == "config_missing"
+
+    token_app = FastAPI()
+    token_app.include_router(router)
+    token_app.dependency_overrides[get_principal] = lambda: _principal(auth="token")
+    async with AsyncClient(
+        transport=ASGITransport(app=token_app), base_url="http://test"
+    ) as client:
+        assert (
+            await client.post(f"/api/v1/autopilot/orders/{order_id}/approve")
+        ).status_code == 403
+        assert (
+            await client.post(f"/api/v1/autopilot/orders/{order_id}/reject")
+        ).status_code == 403
+        assert (
+            await client.post(f"/api/v1/autopilot/orders/{order_id}/reconcile")
+        ).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_owner_scoped_listing_and_not_found(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order_id = result["orders"][0]["id"]
+    assert await service.list_orders(OTHER, db_module=env["db"]) == []
+    assert await service.list_runs(OTHER, db_module=env["db"]) == []
+    with pytest.raises(service.AutopilotNotFound):
+        await service.submit_order(str(uuid.uuid4()), OWNER, adapter=adapter, db_module=env["db"])
+    with pytest.raises(service.AutopilotNotFound):
+        await service.approve_order("not-a-uuid", OWNER, adapter=adapter, db_module=env["db"])
+    with pytest.raises(service.AutopilotInvalid):
+        await service.list_orders(OWNER, state="bogus", db_module=env["db"])
+    assert [o["id"] for o in await service.list_orders(OWNER, state="submitted", db_module=env["db"])] == [order_id]
+
+
+# -- review follow-ups: policy convention, duplicate guard, outcome_unknown --
+
+
+@pytest.mark.asyncio
+async def test_scoped_policy_matches_convention_keys(env):
+    # Policy assets written per policy_evaluator's convention: scope keys
+    # action="order.place", account=<account_id>, tool="place_order".
+    env["policies"].append(
+        policy_asset(
+            "deny",
+            scope={
+                "action": "order.place",
+                "account": "90000001",
+                "tool": "place_order",
+                "symbol": "AAA.US",
+            },
+            reason="scoped block",
+        )
+    )
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "denied"
+    assert "scoped block" in order["error"]
+    assert order["policy_verdict"]["matched"][0]["effect"] == "deny"
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_scoped_require_approval_matches_account_and_tool(env):
+    env["policies"].append(
+        policy_asset(
+            "require_approval",
+            scope={"account": "90000001", "tool": "place_order"},
+            reason="confirm per order",
+        )
+    )
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "awaiting_approval"
+    assert any(
+        "confirm per order" in reason
+        for reason in order["policy_verdict"].get("reasons", [])
+    )
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_scope_for_another_account_does_not_match_and_uncovered_allows(env):
+    # Allow-by-default: a policy scoped to a different account does not match,
+    # and autopilot adds no "no policy => deny" rule of its own.
+    env["policies"].append(
+        policy_asset("deny", scope={"account": "other-account"}, reason="elsewhere")
+    )
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert result["orders"][0]["state"] == "submitted"
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_second_cycle_does_not_duplicate_enter_order(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    first = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert first["orders"][0]["state"] == "submitted"
+    assert len(adapter.calls) == 1
+
+    second = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert second["orders"] == []
+    assert any(
+        item["symbol"] == "AAA.US" and "existing order" in item["reason"]
+        for item in second["summary"]["skipped_intents"]
+    )
+    assert len(env["db"].orders) == 1
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_awaiting_order_also_blocks_next_cycle(env):
+    env["policies"].append(policy_asset("require_approval"))
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    first = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert first["orders"][0]["state"] == "awaiting_approval"
+    second = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert second["orders"] == []
+    assert len(env["db"].orders) == 1
+    approved = await service.approve_order(
+        first["orders"][0]["id"], OWNER, adapter=adapter, db_module=env["db"]
+    )
+    assert approved["state"] == "submitted"
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_submitted_buy_does_not_block_exit_sell(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    first = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    buy = first["orders"][0]
+    assert (buy["side"], buy["action"], buy["state"]) == ("BUY", "enter", "submitted")
+
+    # Now hold AAA and make it drop out of ranking (no bars) -> rotation exits.
+    bars2 = {**bars, "AAA.US": []}
+    sell_config = {**CONFIG, "holdings": {"AAA.US": 20}}
+    second = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars2,
+        as_of=AS_OF,
+        config=sell_config,
+        adapter=adapter,
+    )
+    sells = [o for o in second["orders"] if o["symbol"] == "AAA.US"]
+    assert len(sells) == 1
+    sell = sells[0]
+    assert (sell["side"], sell["action"], sell["state"]) == ("SELL", "exit", "submitted")
+    assert float(sell["qty"]) == 20.0
+    sell_calls = [c for c in adapter.calls if c["code"] == "AAA.US" and c["trd_side"] == "SELL"]
+    assert len(sell_calls) == 1
+    assert sell_calls[0]["qty"] == 20.0
+    assert sell_calls[0]["idempotency_key"] == sell["id"]
+
+    # A second exit cycle is blocked by the open SELL, not by the old BUY.
+    third = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars2,
+        as_of=AS_OF,
+        config=sell_config,
+        adapter=adapter,
+    )
+    assert third["orders"] == []
+    assert any(
+        item["symbol"] == "AAA.US"
+        and item["action"] == "exit"
+        and "existing order" in item["reason"]
+        for item in third["summary"]["skipped_intents"]
+    )
+    assert len([c for c in adapter.calls if c["trd_side"] == "SELL"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_outcome_unknown_blocks_new_orders_and_reconciles(env):
+    from mcp_servers.futu_opend.adapter import FutuAdapterError
+
+    snaps, bars = universe()
+    adapter = FakeAdapter(error=FutuAdapterError("outcome_unknown", "write timeout"))
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order = result["orders"][0]
+    assert order["state"] == "outcome_unknown"
+    assert "write timeout" in order["error"]
+    assert len(adapter.calls) == 1
+
+    again = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    assert again["orders"] == []
+    assert len(env["db"].orders) == 1
+    assert len(adapter.calls) == 1
+
+    reconcile_adapter = FakeAdapter(
+        broker_orders=[{"order_id": "B-77", "remark": order["id"]}]
+    )
+    reconciled = await service.reconcile_order(
+        order["id"], OWNER, adapter=reconcile_adapter, db_module=env["db"]
+    )
+    assert reconciled["state"] == "submitted"
+    assert reconciled["futu_order_id"] == "B-77"
+    assert reconcile_adapter.order_queries[0]["account_id"] == 90000001
+    assert reconcile_adapter.order_queries[0]["trd_env"] == "SIMULATE"
+    assert reconcile_adapter.order_queries[0]["market"] == "US"
+    assert reconcile_adapter.order_queries[0]["refresh_cache"] is True
+    assert reconcile_adapter.order_queries[0]["end"] == date.today().isoformat()
+    assert reconcile_adapter.order_queries[0]["start"] == (
+        date.today() - timedelta(days=service.RECONCILE_LOOKBACK_DAYS)
+    ).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_not_found_stays_outcome_unknown(env):
+    from mcp_servers.futu_opend.adapter import FutuAdapterError
+
+    snaps, bars = universe()
+    adapter = FakeAdapter(error=FutuAdapterError("outcome_unknown", "timeout"))
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
+    )
+    order_id = result["orders"][0]["id"]
+    reconcile_adapter = FakeAdapter(broker_orders=[])
+    row = await service.reconcile_order(
+        order_id, OWNER, adapter=reconcile_adapter, db_module=env["db"]
+    )
+    assert row["state"] == "outcome_unknown"
+    assert "not found" in row["error"]
+    # Reconciling again is safe and still blocks the symbol.
+    again = await service.reconcile_order(
+        order_id, OWNER, adapter=reconcile_adapter, db_module=env["db"]
+    )
+    assert again["state"] == "outcome_unknown"
+
+
+@pytest.mark.asyncio
+async def test_real_rejects_malformed_unlock_md5_without_leaking(env, monkeypatch):
+    secret = "not-a-valid-md5-value"
+    monkeypatch.setenv("FUTU_TRADE_UNLOCK_PASSWORD_MD5", secret)
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config={**CONFIG, "trd_env": "REAL"},
+        adapter=adapter,
+    )
+    order = result["orders"][0]
+    assert order["state"] == "failed"
+    assert "32-character hex MD5" in order["error"]
+    assert secret not in order["error"]
+    assert adapter.calls == []
