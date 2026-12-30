@@ -911,15 +911,36 @@ async def reconcile_order(
     end = today.isoformat()
     try:
         account_id = int(str(order["account_id"]).strip())
-        rows = await asyncio.to_thread(
-            api.orders,
-            account_id,
-            str(order["trd_env"]),
-            str(order["market"]),
-            start=start,
-            end=end,
-            refresh_cache=True,
+        rows = list(
+            await asyncio.to_thread(
+                api.orders,
+                account_id,
+                str(order["trd_env"]),
+                str(order["market"]),
+                start=start,
+                end=end,
+                refresh_cache=True,
+            )
+            or []
         )
+        # order_list_query only covers the current trading day; after a day
+        # roll the order must be read from history to find its terminal state.
+        history = getattr(api, "order_history", None)
+        if callable(history):
+            try:
+                rows.extend(
+                    await asyncio.to_thread(
+                        history,
+                        account_id,
+                        str(order["trd_env"]),
+                        str(order["market"]),
+                        start=start,
+                        end=end,
+                    )
+                    or []
+                )
+            except Exception:
+                pass
     except Exception as exc:
         return (
             await db.update_order(

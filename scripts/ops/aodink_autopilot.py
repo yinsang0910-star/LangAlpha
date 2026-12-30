@@ -57,7 +57,7 @@ import argparse
 import asyncio
 import sys
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -198,6 +198,8 @@ async def _run_cycle(
         if place:
             account_id = int(cfg["account_id"])
             markets = dict.fromkeys(code.split(".", 1)[0].upper() for code in symbols)
+            order_history = getattr(api, "order_history", None)
+            lookback = (as_of - timedelta(days=service.RECONCILE_LOOKBACK_DAYS)).isoformat()
             for key, query in (
                 ("broker_orders", api.orders),
                 ("positions", api.positions),
@@ -213,6 +215,29 @@ async def _run_cycle(
                             refresh_cache=True,
                         )
                     )
+                    # order_list_query only covers the current trading day; after
+                    # a day roll a recently submitted order must be read from
+                    # order history so its terminal state can be applied.
+                    if key == "broker_orders" and callable(order_history):
+                        try:
+                            rows.extend(
+                                await asyncio.to_thread(
+                                    order_history,
+                                    account_id,
+                                    cfg["trd_env"],
+                                    market,
+                                    start=lookback,
+                                    end=as_of.isoformat(),
+                                )
+                            )
+                        except Exception:
+                            pass
+                if key == "broker_orders":
+                    merged: dict[str, Any] = {}
+                    for row in rows:
+                        if isinstance(row, dict):
+                            merged[str(row.get("order_id") or id(row))] = row
+                    rows = list(merged.values())
                 account_data[key] = rows
         return await service.sync_cycle(
             owner_id,
