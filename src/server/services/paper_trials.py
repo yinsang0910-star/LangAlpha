@@ -272,6 +272,19 @@ def compute_summary(
     }
 
 
+async def latest_trial_by_template(
+    owner_id: str,
+    template: str,
+    *,
+    state: str | None = None,
+    db_module: Any | None = None,
+) -> dict[str, Any] | None:
+    """Newest owner-scoped trial with this template (optionally one state)."""
+    return await (db_module or _db()).latest_trial_by_template(
+        owner_id, template, state=state
+    )
+
+
 async def summary(
     owner_id: str,
     trial_id: Any,

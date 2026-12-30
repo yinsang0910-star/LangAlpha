@@ -100,3 +100,32 @@ async def test_cycle_fetches_account_data_once_per_market_only_when_placing(monk
         api.orders.assert_not_called()
         api.positions.assert_not_called()
         assert "broker_orders" not in args and "positions" not in args
+
+
+@pytest.mark.asyncio
+async def test_cycle_includes_account_positions_in_market_data(monkeypatch):
+    cfg = {
+        "enabled": True,
+        "symbols": ["US.AAPL"],
+        "days": 90,
+        "account_id": "123",
+        "trd_env": "SIMULATE",
+    }
+    monkeypatch.setattr(aodink_autopilot, "_with_pool", lambda fn: fn())
+    snaps = Mock(return_value=[])
+    bars = Mock(return_value={})
+    monkeypatch.setattr(aodink_autopilot, "fetch_snapshots", snaps)
+    monkeypatch.setattr(aodink_autopilot, "fetch_daily_bars", bars)
+    monkeypatch.setattr(service, "load_config", AsyncMock(return_value=cfg))
+    sync = AsyncMock()
+    monkeypatch.setattr(service, "sync_cycle", sync)
+    api = Mock()
+    api.orders.return_value = []
+    api.positions.return_value = [
+        {"code": " us.tsla ", "qty": 3},
+        {"code": "US.AAPL", "qty": 1},
+    ]
+    await aodink_autopilot._run_cycle("owner", place=True, adapter=api)
+    assert snaps.call_args.args[0] == ["US.AAPL", "US.TSLA"]
+    assert bars.call_args.args[0] == ["US.AAPL", "US.TSLA"]
+    assert sync.await_args.kwargs["positions"] == api.positions.return_value

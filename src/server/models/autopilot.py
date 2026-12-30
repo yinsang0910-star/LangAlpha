@@ -20,6 +20,7 @@ class AutopilotConfigOut(BaseModel):
     rotation_config: dict[str, Any] | None = None
     allocation_config: dict[str, Any] | None = None
     holdings: dict[str, float] = Field(default_factory=dict)
+    paper_trial_id: str | None = None
 
 
 class AutopilotRunOut(BaseModel):
@@ -54,6 +55,7 @@ class AutopilotOrderOut(BaseModel):
     futu_order_id: str | None = None
     error: str | None = None
     idempotency_key: str
+    paper_recorded_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
     decided_at: datetime | None = None

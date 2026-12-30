@@ -189,56 +189,71 @@ async def _run_cycle(
                 trigger="cli",
             )
         api = adapter or FutuOpenD(OpenDConfig.from_env())
-        symbols = cfg["symbols"]
-        snapshots = await asyncio.to_thread(fetch_snapshots, symbols, api)
-        bars = await asyncio.to_thread(
-            fetch_daily_bars, symbols, cfg["days"], api, as_of=as_of
-        )
-        account_data = {}
+        symbols = list(cfg["symbols"])
+        account_data: dict[str, Any] = {}
         if place:
             account_id = int(cfg["account_id"])
             markets = dict.fromkeys(code.split(".", 1)[0].upper() for code in symbols)
             order_history = getattr(api, "order_history", None)
             lookback = (as_of - timedelta(days=service.RECONCILE_LOOKBACK_DAYS)).isoformat()
-            for key, query in (
-                ("broker_orders", api.orders),
-                ("positions", api.positions),
-            ):
-                rows = []
-                for market in markets:
-                    rows.extend(
-                        await asyncio.to_thread(
-                            query,
-                            account_id,
-                            cfg["trd_env"],
-                            market,
-                            refresh_cache=True,
-                        )
+            broker_rows: list[Any] = []
+            position_rows: list[Any] = []
+            for market in markets:
+                broker_rows.extend(
+                    await asyncio.to_thread(
+                        api.orders,
+                        account_id,
+                        cfg["trd_env"],
+                        market,
+                        refresh_cache=True,
                     )
-                    # order_list_query only covers the current trading day; after
-                    # a day roll a recently submitted order must be read from
-                    # order history so its terminal state can be applied.
-                    if key == "broker_orders" and callable(order_history):
-                        try:
-                            rows.extend(
-                                await asyncio.to_thread(
-                                    order_history,
-                                    account_id,
-                                    cfg["trd_env"],
-                                    market,
-                                    start=lookback,
-                                    end=as_of.isoformat(),
-                                )
+                )
+                # order_list_query only covers the current trading day; after
+                # a day roll a recently submitted order must be read from
+                # order history so its terminal state can be applied.
+                if callable(order_history):
+                    try:
+                        broker_rows.extend(
+                            await asyncio.to_thread(
+                                order_history,
+                                account_id,
+                                cfg["trd_env"],
+                                market,
+                                start=lookback,
+                                end=as_of.isoformat(),
                             )
-                        except Exception:
-                            pass
-                if key == "broker_orders":
-                    merged: dict[str, Any] = {}
-                    for row in rows:
-                        if isinstance(row, dict):
-                            merged[str(row.get("order_id") or id(row))] = row
-                    rows = list(merged.values())
-                account_data[key] = rows
+                        )
+                    except Exception:
+                        pass
+                position_rows.extend(
+                    await asyncio.to_thread(
+                        api.positions,
+                        account_id,
+                        cfg["trd_env"],
+                        market,
+                        refresh_cache=True,
+                    )
+                )
+            merged: dict[str, Any] = {}
+            for row in broker_rows:
+                if isinstance(row, dict):
+                    merged[str(row.get("order_id") or id(row))] = row
+            account_data = {
+                "broker_orders": list(merged.values()),
+                "positions": position_rows,
+            }
+            # Account holdings may include codes outside config.symbols; include
+            # them in market data so rotation can exit those positions too.
+            for row in position_rows:
+                if not isinstance(row, dict):
+                    continue
+                code = str(row.get("code") or "").strip().upper()
+                if code and code not in symbols:
+                    symbols.append(code)
+        snapshots = await asyncio.to_thread(fetch_snapshots, symbols, api)
+        bars = await asyncio.to_thread(
+            fetch_daily_bars, symbols, cfg["days"], api, as_of=as_of
+        )
         return await service.sync_cycle(
             owner_id,
             snapshots=snapshots,

@@ -44,7 +44,8 @@ Config shape / 配置形状 (unknown keys rejected; all required unless noted):
   "days": 90,                       // optional bar lookback for the CLI, default 90
   "rotation_config": { ... },       // optional; else owner's rotation config asset
   "allocation_config": { ... },     // optional; else owner's allocation config asset
-  "holdings": {"HK.00700": 100}     // optional symbol -> qty held, fallback without positions
+  "holdings": {"HK.00700": 100},    // optional symbol -> qty held, fallback without positions
+  "paper_trial_id": "<uuid>"        // optional paper_trial to mirror fills into
 }
 ```
 
@@ -67,15 +68,26 @@ Cycle / 一轮流程:
 6. Each remaining intent creates an ``autopilot_order`` (``proposed``) whose
    ``idempotency_key`` equals its own id, then calls
    ``policy_evaluator.evaluate(action="order.place", ...)``: ``allow`` ->
-   ``approved`` (and submitted when ``place=True``), ``require_approval`` ->
-   ``awaiting_approval``, ``deny`` (or a policy read error, fail closed) ->
-   ``denied``.
+   ``approved`` and submitted when ``place=True``; with ``place=False`` a
+   dry-run order lands in the non-blocking ``dry_run`` state instead of
+   ``approved``, so a rehearsal never blocks a later real cycle;
+   ``require_approval`` -> ``awaiting_approval``, ``deny`` (or a policy read
+   error, fail closed) -> ``denied``.
 7. Submission claims ``approved -> submitted`` with a guarded update before
    calling ``FutuOpenD.place_order``, so the same order can never be sent
    twice; the result lands ``submitted`` / ``deduped``. A timeout/connection
    failure classified ``outcome_unknown`` lands in ``outcome_unknown`` (not
    ``failed``) and keeps blocking new orders for that symbol until
    ``reconcile_order`` finds the broker order; other errors land ``failed``.
+8. Broker fills are mirrored into the paper-trial ledger once per order
+   (``autopilot_order.paper_recorded_at`` marks the write). Only a terminal
+   ``filled`` row is recorded; partial fills are not written until filled. A
+   BUY opens a long position, a SELL closes the oldest open long position for
+   the symbol (whole position, nothing when none is open, fee 0, sync time, fill price from
+   ``dealt_avg_price`` else the order price; ``new_risk`` stays None so L4
+   reports it missing rather than zero). The trial is ``paper_trial_id`` from
+   the config, or the owner's running ``template="autopilot"`` paper trial,
+   created on first fill when absent.
 """
 
 from __future__ import annotations
@@ -107,6 +119,7 @@ STATES = (
     "denied",
     "filled",
     "cancelled",
+    "dry_run",
 )
 _BROKER_STATES = ("submitted", "deduped")
 #: States that block a new order for the same owner+symbol (open/submitted).
@@ -134,6 +147,7 @@ _CONFIG_KEYS = frozenset(
         "rotation_config",
         "allocation_config",
         "holdings",
+        "paper_trial_id",
     }
 )
 _REQUIRED_KEYS = ("enabled", "account_id", "symbols", "total_capital", "lot_size")
@@ -293,6 +307,14 @@ def validate_config(config: Any) -> dict[str, Any]:
             raise AutopilotInvalid(f"holdings.{symbol} must be finite and >= 0")
         holdings[symbol.strip()] = float(qty)
 
+    raw_trial = config.get("paper_trial_id")
+    paper_trial_id: str | None = None
+    if raw_trial is not None and str(raw_trial).strip() != "":
+        try:
+            paper_trial_id = str(uuid.UUID(str(raw_trial).strip()))
+        except (ValueError, AttributeError):
+            raise AutopilotInvalid("paper_trial_id must be a UUID") from None
+
     return {
         "enabled": enabled,
         "trd_env": trd_env,
@@ -305,6 +327,7 @@ def validate_config(config: Any) -> dict[str, Any]:
         "rotation_config": rotation_config,
         "allocation_config": allocation_config,
         "holdings": holdings,
+        "paper_trial_id": paper_trial_id,
     }
 
 
@@ -456,17 +479,150 @@ def _intents(
     return intents, skipped
 
 
+def _dealt_price(row: Mapping[str, Any]) -> float | None:
+    value = row.get("dealt_avg_price")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+async def _resolve_paper_trial(
+    owner_id: str,
+    *,
+    configured_id: str | None,
+    symbols: Sequence[str],
+    account_id: str | None,
+) -> str:
+    if configured_id:
+        return configured_id
+    from src.server.services import paper_trials as paper
+
+    row = await paper.latest_trial_by_template(
+        owner_id, "autopilot", state="running"
+    )
+    if row is None:
+        # shortcut: two schedulers filling at once may create two auto trials;
+        # run one scheduler per owner (already required by order dedupe).
+        row = await paper.create_trial(
+            owner_id,
+            {
+                "name": "autopilot",
+                "template": "autopilot",
+                "symbols": list(symbols),
+                "account_id": account_id,
+            },
+        )
+    return row["id"]
+
+
+async def _record_fill_in_paper(
+    owner_id: str,
+    order: Mapping[str, Any],
+    *,
+    db: Any,
+    fill_price: float | None = None,
+    paper_trial_id: str | None = None,
+    symbols: Sequence[str] | None = None,
+) -> None:
+    """Mirror one terminal filled autopilot order into the paper-trial ledger.
+
+    Idempotent per order via ``paper_recorded_at``; a failure is stored in
+    ``order.error`` and leaves the marker unset so the next sync retries.
+    """
+    if order.get("paper_recorded_at") is not None:
+        return
+    from src.server.services import paper_trials as paper
+
+    try:
+        trial_id = await _resolve_paper_trial(
+            owner_id,
+            configured_id=paper_trial_id,
+            symbols=list(symbols) if symbols else [str(order["symbol"])],
+            account_id=str(order.get("account_id") or "") or None,
+        )
+        price = fill_price
+        if price is None and order.get("price") is not None:
+            price = float(order["price"])
+        if price is None or price <= 0:
+            raise paper.PaperTrialInvalid("fill price is missing")
+        qty = float(order.get("dealt_qty") or 0.0) or float(order["qty"])
+        if qty <= 0:
+            raise paper.PaperTrialInvalid("filled quantity is missing")
+        at = _now()
+        if order["side"] == "BUY":
+            # new_risk stays omitted (None): autopilot orders carry no stop, and
+            # L4 must report it missing rather than treat it as zero risk.
+            await paper.record_open(
+                owner_id,
+                trial_id,
+                {
+                    "symbol": order["symbol"],
+                    "market": order["market"],
+                    "side": "long",
+                    "qty": qty,
+                    "entry_price": price,
+                    "entry_time": at,
+                },
+            )
+        else:
+            trial = await paper.get_trial(owner_id, trial_id)
+            matching = [
+                p
+                for p in trial["positions"]
+                if p.get("status") == "open"
+                and str(p.get("symbol") or "").strip().upper()
+                == str(order["symbol"]).strip().upper()
+            ]
+            if matching:
+                await paper.record_close(
+                    owner_id,
+                    trial_id,
+                    matching[0]["id"],
+                    {
+                        "exit_price": price,
+                        "exit_time": at,
+                        "note": f"autopilot order {order['id']}",
+                    },
+                )
+        await db.update_order(
+            owner_id,
+            order["id"],
+            from_states=("filled",),
+            values={"paper_recorded_at": at},
+        )
+    except Exception as exc:
+        await db.update_order(
+            owner_id,
+            order["id"],
+            from_states=("filled",),
+            values={
+                "error": f"paper record failed: {type(exc).__name__}: {exc}",
+            },
+        )
+
+
 async def sync_broker_orders(
     owner_id: str,
     broker_orders: Sequence[Mapping[str, Any]],
     *,
     db_module: Any | None = None,
+    paper_trial_id: str | None = None,
+    symbols: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Apply one cumulative broker snapshot per open order, never sum fills."""
+    """Apply one cumulative broker snapshot per open order, never sum fills.
+
+    Filled orders are then mirrored into the paper-trial ledger once.
+    """
     db = db_module or _db()
     updated = []
+    fill_prices: dict[str, float] = {}
     for order in await db.orders_in_states(owner_id, _BROKER_STATES):
         best = None
+        fill_price = None
         for row in broker_orders:
             broker_id = row.get("order_id") or row.get("order_id_ex")
             if not (
@@ -486,6 +642,7 @@ async def sync_broker_orders(
             candidate = (state == "filled", state != "submitted", qty, state)
             if best is None or candidate > best:
                 best = candidate
+                fill_price = _dealt_price(row)
         if best is None:
             continue
         _, _, qty, state = best
@@ -499,6 +656,17 @@ async def sync_broker_orders(
         )
         if result is not None:
             updated.append(result)
+            if state == "filled" and fill_price is not None:
+                fill_prices[result["id"]] = fill_price
+    for order in await db.filled_orders_unrecorded(owner_id):
+        await _record_fill_in_paper(
+            owner_id,
+            order,
+            db=db,
+            fill_price=fill_prices.get(order["id"]),
+            paper_trial_id=paper_trial_id,
+            symbols=symbols,
+        )
     return updated
 
 
@@ -519,7 +687,8 @@ async def sync_cycle(
     """Run one rotation -> allocation -> policy -> execution cycle.
 
     Returns ``{"run", "orders", "rotation_run", "summary"}``. ``place=False``
-    is the dry-run: approved orders stay approved and no adapter is called.
+    is the dry-run: allowed orders land in the non-blocking ``dry_run`` state
+    and no adapter is called.
     """
     db = db_module or _db()
     cfg = validate_config(config if config is not None else await load_config(owner_id))
@@ -554,7 +723,13 @@ async def sync_cycle(
             }
 
         if broker_orders is not None:
-            await sync_broker_orders(owner_id, broker_orders, db_module=db)
+            await sync_broker_orders(
+                owner_id,
+                broker_orders,
+                db_module=db,
+                paper_trial_id=cfg.get("paper_trial_id"),
+                symbols=cfg["symbols"],
+            )
         if positions is not None:
             cfg["holdings"] = {}
             for row in positions:
@@ -678,12 +853,14 @@ async def sync_cycle(
                 }
 
             if verdict == "allow":
+                # A dry run records a non-blocking ``dry_run`` preview instead of
+                # an ``approved`` order, so it never blocks a later real cycle.
                 order = await db.update_order(
                     owner_id,
                     order_id,
                     from_states=("proposed",),
                     values={
-                        "state": "approved",
+                        "state": "approved" if place else "dry_run",
                         "policy_verdict": verdict_json,
                         "decided_at": _now(),
                     },
