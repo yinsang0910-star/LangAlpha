@@ -52,7 +52,7 @@ async def test_import_is_idempotent_and_approves_as_owner(tmp_path, seed_user):
 
     first = await script.import_items(owner, items)
     assert first["principle"]["create"] == 1
-    assert first["constraint"]["create"] == 1
+    assert first["parameter_threshold"]["create"] == 1
 
     active = await service.list_assets(owner, kinds=["principle"])
     assert len(active) == 1
@@ -72,7 +72,7 @@ async def test_import_is_idempotent_and_approves_as_owner(tmp_path, seed_user):
         "skip": 1,
         "failed": 0,
     }
-    assert second["constraint"] == {
+    assert second["parameter_threshold"] == {
         "create": 0,
         "candidate": 0,
         "approve": 0,
@@ -99,24 +99,24 @@ async def test_candidate_then_approve_does_not_duplicate(tmp_path, seed_user):
     items = script.build_items(tmp_path)
 
     cand = await script.import_items(owner, items, as_candidate=True)
-    assert cand["constraint"]["create"] == 1
-    assert await service.list_assets(owner, kinds=["constraint"]) == []
+    assert cand["parameter_threshold"]["create"] == 1
+    assert await service.list_assets(owner, kinds=["parameter_threshold"]) == []
 
     upgraded = await script.import_items(owner, items, as_candidate=False)
-    assert upgraded["constraint"] == {
+    assert upgraded["parameter_threshold"] == {
         "create": 0,
         "candidate": 0,
         "approve": 1,
         "skip": 0,
         "failed": 0,
     }
-    active = await service.list_assets(owner, kinds=["constraint"])
+    active = await service.list_assets(owner, kinds=["parameter_threshold"])
     assert len(active) == 1
     assert active[0]["version"]["approved_by"] == owner
 
     # Dry-run never writes and still reports skips for existing assets.
     dry = await script.import_items(owner, items, dry_run=True)
-    assert dry["constraint"] == {
+    assert dry["parameter_threshold"] == {
         "create": 0,
         "candidate": 0,
         "approve": 0,

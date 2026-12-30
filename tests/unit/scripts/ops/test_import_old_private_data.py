@@ -432,7 +432,7 @@ def test_every_mapped_table_becomes_an_item(tmp_path):
     assert kinds == {
         "trading_principles": "principle",
         "strategy_parameters": "parameter",
-        "trading_rule_thresholds": "constraint",
+        "trading_rule_thresholds": "parameter_threshold",
         "strategy_allocations": "note",
         "research_parameter_versions": "note",
         "private_cases": "review",
@@ -466,7 +466,7 @@ def test_specific_mappings(tmp_path):
     assert params["trend"].structured["parameters"] == {"band": 0.02}
 
     threshold = _by_table(items, "trading_rule_thresholds")[0]
-    assert threshold.kind == "constraint"
+    assert threshold.kind == "parameter_threshold"
     assert threshold.structured["value"] == "-0.20"
 
     alloc = _by_table(items, "strategy_allocations")[0]
