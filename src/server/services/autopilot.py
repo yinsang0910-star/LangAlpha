@@ -2,9 +2,11 @@
 
 配置驱动 / config-driven:
 - Every account, symbol, environment and size comes from the owner's active
-  private asset with scope ``{"autopilot": "config"}`` (structured) or an
-  explicit ``config`` argument (tests / callers). Nothing is hardcoded and a
-  missing config raises ``AutopilotConfigMissing`` instead of guessing.
+  private asset(s) with scope ``{"autopilot": "config"}`` (structured) or an
+  explicit ``config`` argument (tests / callers). One owner may have several
+  active configs (``load_configs`` runs each; ``load_config`` is the first).
+  Nothing is hardcoded and a missing config raises ``AutopilotConfigMissing``
+  instead of guessing.
 - Authorization / 授权口径: constraints live only in the owner's private
   assets, and ``policy_evaluator`` is deliberately allow-by-default (no
   matching asset -> ``allow``). Autopilot adds no hard "no policy => deny"
@@ -83,11 +85,13 @@ Cycle / 一轮流程:
    (``autopilot_order.paper_recorded_at`` marks the write). Only a terminal
    ``filled`` row is recorded; partial fills are not written until filled. A
    BUY opens a long position, a SELL closes the oldest open long position for
-   the symbol (whole position, nothing when none is open, fee 0, sync time, fill price from
+   the symbol (whole position, fee 0, sync time, fill price from
    ``dealt_avg_price`` else the order price; ``new_risk`` stays None so L4
-   reports it missing rather than zero). The trial is ``paper_trial_id`` from
-   the config, or the owner's running ``template="autopilot"`` paper trial,
-   created on first fill when absent.
+   reports it missing rather than zero). A SELL with no open paper position
+   (a legacy holding) writes no trade: it is marked ``paper_skipped_at``
+   with a ``legacy_close`` note in ``error`` and never retried. The trial is
+   ``paper_trial_id`` from the config, or the owner's running
+   ``template="autopilot"`` paper trial, created on first fill when absent.
 """
 
 from __future__ import annotations
@@ -134,6 +138,10 @@ BLOCKING_STATES = (
 _MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 #: Days of broker order history ``reconcile_order`` searches.
 RECONCILE_LOOKBACK_DAYS = 7
+#: Waits before retrying a submit whose broker dedupe scan hit Futu's order
+#: query rate limit (10 per 30s). Technical pacing only, not a business cap.
+SUBMIT_RETRY_DELAYS = (15.0, 30.0)
+_RATE_LIMIT_HINTS = ("频率", "frequency", "rate limit", "too many requests")
 _CONFIG_KEYS = frozenset(
     {
         "enabled",
@@ -331,28 +339,39 @@ def validate_config(config: Any) -> dict[str, Any]:
     }
 
 
-async def load_config(owner_id: str, *, as_of: datetime | None = None) -> dict[str, Any]:
-    """The owner's active autopilot config from private assets.
+async def load_configs(
+    owner_id: str, *, as_of: datetime | None = None
+) -> list[dict[str, Any]]:
+    """Every active autopilot config asset of the owner, in priority order.
 
-    The first active asset with scope ``{"autopilot": "config"}`` whose
-    ``structured`` object is non-empty is validated in full.
+    Each active asset with scope ``{"autopilot": "config"}`` whose
+    ``structured`` object is non-empty is validated in full; one owner may
+    run several accounts/markets in parallel.
     """
     from src.server.services import private_assets
 
     assets = await private_assets.active_policies(
         owner_id, as_of=as_of, scope=CONFIG_SCOPE
     )
+    configs: list[dict[str, Any]] = []
     for asset in assets:
         structured = asset.get("structured")
         if not isinstance(structured, dict):
             structured = (asset.get("version") or {}).get("structured")
         if isinstance(structured, dict) and structured:
-            return validate_config(structured)
-    raise AutopilotConfigMissing(
-        "no active autopilot config: approve a private asset with scope "
-        f"{CONFIG_SCOPE} whose structured object holds enabled, account_id, "
-        "symbols, total_capital and lot_size"
-    )
+            configs.append(validate_config(structured))
+    if not configs:
+        raise AutopilotConfigMissing(
+            "no active autopilot config: approve a private asset with scope "
+            f"{CONFIG_SCOPE} whose structured object holds enabled, account_id, "
+            "symbols, total_capital and lot_size"
+        )
+    return configs
+
+
+async def load_config(owner_id: str, *, as_of: datetime | None = None) -> dict[str, Any]:
+    """The owner's first active autopilot config from private assets."""
+    return (await load_configs(owner_id, as_of=as_of))[0]
 
 
 # -- cycle ------------------------------------------------------------------
@@ -538,12 +557,6 @@ async def _record_fill_in_paper(
     from src.server.services import paper_trials as paper
 
     try:
-        trial_id = await _resolve_paper_trial(
-            owner_id,
-            configured_id=paper_trial_id,
-            symbols=list(symbols) if symbols else [str(order["symbol"])],
-            account_id=str(order.get("account_id") or "") or None,
-        )
         price = fill_price
         if price is None and order.get("price") is not None:
             price = float(order["price"])
@@ -554,6 +567,12 @@ async def _record_fill_in_paper(
             raise paper.PaperTrialInvalid("filled quantity is missing")
         at = _now()
         if order["side"] == "BUY":
+            trial_id = await _resolve_paper_trial(
+                owner_id,
+                configured_id=paper_trial_id,
+                symbols=list(symbols) if symbols else [str(order["symbol"])],
+                account_id=str(order.get("account_id") or "") or None,
+            )
             # new_risk stays omitted (None): autopilot orders carry no stop, and
             # L4 must report it missing rather than treat it as zero risk.
             await paper.record_open(
@@ -569,25 +588,52 @@ async def _record_fill_in_paper(
                 },
             )
         else:
-            trial = await paper.get_trial(owner_id, trial_id)
+            # A SELL may close a legacy holding that has no paper position; do
+            # not fabricate a trade, skip the writeback once with a marker so
+            # it never retries every cycle.
+            trial_id = paper_trial_id
+            if not trial_id:
+                existing = await paper.latest_trial_by_template(
+                    owner_id, "autopilot", state="running"
+                )
+                trial_id = existing["id"] if existing else None
+            positions = (
+                (await paper.get_trial(owner_id, trial_id))["positions"]
+                if trial_id
+                else []
+            )
             matching = [
                 p
-                for p in trial["positions"]
+                for p in positions
                 if p.get("status") == "open"
                 and str(p.get("symbol") or "").strip().upper()
                 == str(order["symbol"]).strip().upper()
             ]
-            if matching:
-                await paper.record_close(
+            if not matching:
+                await db.update_order(
                     owner_id,
-                    trial_id,
-                    matching[0]["id"],
-                    {
-                        "exit_price": price,
-                        "exit_time": at,
-                        "note": f"autopilot order {order['id']}",
+                    order["id"],
+                    from_states=("filled",),
+                    values={
+                        "paper_skipped_at": at,
+                        "error": (
+                            f"legacy_close: no open paper position for "
+                            f"{order['symbol']} (order {order['id']}); "
+                            "paper writeback skipped"
+                        ),
                     },
                 )
+                return
+            await paper.record_close(
+                owner_id,
+                trial_id,
+                matching[0]["id"],
+                {
+                    "exit_price": price,
+                    "exit_time": at,
+                    "note": f"autopilot order {order['id']}",
+                },
+            )
         await db.update_order(
             owner_id,
             order["id"],
@@ -603,6 +649,63 @@ async def _record_fill_in_paper(
                 "error": f"paper record failed: {type(exc).__name__}: {exc}",
             },
         )
+
+
+def _is_rate_limited(exc: Exception) -> bool:
+    text = f"{getattr(exc, 'message', '')} {exc}".lower()
+    return any(hint in text for hint in _RATE_LIMIT_HINTS)
+
+
+async def reconcile_open_orders(
+    owner_id: str,
+    *,
+    adapter: Any | None = None,
+    as_of: date | datetime | str | None = None,
+    db_module: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Sync every non-terminal order of the owner against broker history.
+
+    Orders left open for an account/market the current config no longer
+    covers are grouped by ``(account_id, trd_env, market)`` and looked up in
+    broker order history; only fills/terminal states are applied, nothing is
+    submitted. A query error for one group is ignored.
+    """
+    db = db_module or _db()
+    open_orders = await db.orders_in_states(
+        owner_id, (*_BROKER_STATES, "outcome_unknown")
+    )
+    if not open_orders:
+        return []
+    api = adapter if adapter is not None else _adapter()
+    history = getattr(api, "order_history", None)
+    if not callable(history):
+        return []
+    today = _parse_date(as_of) if as_of is not None else _now().date()
+    start = (today - timedelta(days=RECONCILE_LOOKBACK_DAYS)).isoformat()
+    end = today.isoformat()
+    groups = sorted(
+        {
+            (str(row["account_id"]), str(row["trd_env"]), str(row["market"]))
+            for row in open_orders
+        }
+    )
+    rows: list[Mapping[str, Any]] = []
+    for account_id, trd_env, market in groups:
+        try:
+            fetched = await asyncio.to_thread(
+                history,
+                int(account_id),
+                trd_env,
+                market,
+                start=start,
+                end=end,
+            )
+        except Exception:
+            continue
+        rows.extend(row for row in (fetched or []) if isinstance(row, Mapping))
+    if not rows:
+        return []
+    return await sync_broker_orders(owner_id, rows, db_module=db)
 
 
 async def sync_broker_orders(
@@ -1021,32 +1124,41 @@ async def submit_order(
     if claimed is None:
         raise AutopilotConflict("order was already submitted or is no longer approved")
     api = adapter if adapter is not None else _adapter()
-    try:
-        result = await asyncio.to_thread(
-            api.place_order,
-            account_id=account_id,
-            trd_env=str(claimed["trd_env"]),
-            market=str(claimed["market"]),
-            code=str(claimed["symbol"]),
-            trd_side=str(claimed["side"]),
-            qty=float(claimed["qty"]),
-            price=float(claimed["price"]) if claimed["price"] is not None else None,
-            order_type=str(claimed["order_type"]),
-            idempotency_key=str(claimed["id"]),
-        )
-    except Exception as exc:
-        # A timeout/connection loss on a write may already have placed the
-        # order: keep it open for reconciliation instead of failed (retryable).
-        unknown = getattr(exc, "code", None) == "outcome_unknown"
-        return await db.update_order(
-            owner_id,
-            order["id"],
-            from_states=("submitted",),
-            values={
-                "state": "outcome_unknown" if unknown else "failed",
-                "error": f"{type(exc).__name__}: {exc}",
-            },
-        )
+    attempt = 0
+    while True:
+        try:
+            result = await asyncio.to_thread(
+                api.place_order,
+                account_id=account_id,
+                trd_env=str(claimed["trd_env"]),
+                market=str(claimed["market"]),
+                code=str(claimed["symbol"]),
+                trd_side=str(claimed["side"]),
+                qty=float(claimed["qty"]),
+                price=float(claimed["price"]) if claimed["price"] is not None else None,
+                order_type=str(claimed["order_type"]),
+                idempotency_key=str(claimed["id"]),
+            )
+            break
+        except Exception as exc:
+            # The pre-place dedupe scan can hit Futu's order-query rate limit
+            # (10 per 30s); nothing was sent, so wait it out and retry.
+            if attempt < len(SUBMIT_RETRY_DELAYS) and _is_rate_limited(exc):
+                await asyncio.sleep(SUBMIT_RETRY_DELAYS[attempt])
+                attempt += 1
+                continue
+            # A timeout/connection loss on a write may already have placed the
+            # order: keep it open for reconciliation instead of failed (retryable).
+            unknown = getattr(exc, "code", None) == "outcome_unknown"
+            return await db.update_order(
+                owner_id,
+                order["id"],
+                from_states=("submitted",),
+                values={
+                    "state": "outcome_unknown" if unknown else "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
     deduped = bool(result.get("deduplicated"))
     return await db.update_order(
         owner_id,
@@ -1252,6 +1364,8 @@ __all__ = [
     "list_orders",
     "list_runs",
     "load_config",
+    "load_configs",
+    "reconcile_open_orders",
     "reconcile_order",
     "reject_order",
     "submit_order",

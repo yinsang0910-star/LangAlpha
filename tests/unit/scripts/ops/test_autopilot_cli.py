@@ -129,3 +129,92 @@ async def test_cycle_includes_account_positions_in_market_data(monkeypatch):
     assert snaps.call_args.args[0] == ["US.AAPL", "US.TSLA"]
     assert bars.call_args.args[0] == ["US.AAPL", "US.TSLA"]
     assert sync.await_args.kwargs["positions"] == api.positions.return_value
+
+
+@pytest.mark.asyncio
+async def test_run_cycles_reconciles_once_then_runs_every_config(monkeypatch, capsys):
+    cfg1 = {"enabled": True, "account_id": "90000001", "symbols": ["US.AAPL"]}
+    cfg2 = {"enabled": True, "account_id": "90000002", "symbols": ["HK.00700"]}
+    order = []
+
+    async def reconcile(owner_id, *, adapter=None):
+        order.append(("reconcile", owner_id))
+        return []
+
+    async def load_configs(owner_id):
+        order.append(("configs", owner_id))
+        return [cfg1, cfg2]
+
+    async def run_cycle(owner_id, *, place, adapter=None, config=None):
+        order.append(("cycle", config["account_id"]))
+        if config is cfg1:
+            raise RuntimeError("first config broke")
+        return {"run": {"id": "r2", "status": "done"}, "summary": {}, "orders": []}
+
+    monkeypatch.setattr(aodink_autopilot, "_reconcile_open_orders", reconcile)
+    monkeypatch.setattr(aodink_autopilot, "_load_configs", load_configs)
+    monkeypatch.setattr(aodink_autopilot, "_run_cycle", run_cycle)
+    results = await aodink_autopilot._run_cycles("owner", place=True, adapter=object())
+    assert order == [
+        ("reconcile", "owner"),
+        ("configs", "owner"),
+        ("cycle", "90000001"),
+        ("cycle", "90000002"),
+    ]
+    assert [r["run"]["status"] for r in results] == ["failed", "done"]
+    assert "first config broke" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_run_cycles_continues_when_reconcile_fails(monkeypatch, capsys):
+    cfg = {"enabled": True, "account_id": "90000001", "symbols": ["US.AAPL"]}
+
+    async def broken_reconcile(owner_id, *, adapter=None):
+        raise OSError("OpenD offline")
+
+    async def load_configs(owner_id):
+        return [cfg]
+
+    run_cycle = AsyncMock(
+        return_value={"run": {"status": "done"}, "summary": {}, "orders": []}
+    )
+    monkeypatch.setattr(aodink_autopilot, "_reconcile_open_orders", broken_reconcile)
+    monkeypatch.setattr(aodink_autopilot, "_load_configs", load_configs)
+    monkeypatch.setattr(aodink_autopilot, "_run_cycle", run_cycle)
+    results = await aodink_autopilot._run_cycles("owner", place=False, adapter=object())
+    assert [r["run"]["status"] for r in results] == ["done"]
+    run_cycle.assert_awaited_once()
+    assert "reconcile failed" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_run_cycle_uses_explicit_config_without_loading(monkeypatch):
+    cfg = {"enabled": False}
+
+    async def fail(*args, **kwargs):
+        raise AssertionError("load_config must not be called")
+
+    monkeypatch.setattr(aodink_autopilot, "_with_pool", lambda fn: fn())
+    monkeypatch.setattr(service, "load_config", fail)
+    sync = AsyncMock(return_value={"run": {"status": "done"}, "summary": {}})
+    monkeypatch.setattr(service, "sync_cycle", sync)
+    await aodink_autopilot._run_cycle(
+        "owner", place=True, adapter=object(), config=cfg
+    )
+    assert sync.await_args.kwargs["config"] is cfg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("statuses", "code"), [(["done"], 0), (["done", "failed"], 1)])
+async def test_once_returns_nonzero_when_any_config_fails(monkeypatch, statuses, code):
+    results = [{"run": {"status": status}} for status in statuses]
+    monkeypatch.setattr(
+        aodink_autopilot, "_run_cycles", AsyncMock(return_value=results)
+    )
+    monkeypatch.setattr(
+        aodink_autopilot, "_print_result", lambda result: None
+    )
+    args = aodink_autopilot.build_parser().parse_args(
+        ["--owner-id", "owner", "--once"]
+    )
+    assert await aodink_autopilot.run(args) == code

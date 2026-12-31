@@ -26,7 +26,7 @@ _ORDER_COLS = """
     id::text AS id, owner_id, run_id::text AS run_id, symbol, market, side,
     qty, dealt_qty, price, order_type, trd_env, account_id, action, state,
     policy_verdict, futu_order_id, error, idempotency_key, created_at,
-    updated_at, decided_at, submitted_at
+    updated_at, decided_at, submitted_at, paper_recorded_at, paper_skipped_at
 """
 _UPDATABLE = frozenset(
     {
@@ -38,6 +38,7 @@ _UPDATABLE = frozenset(
         "submitted_at",
         "dealt_qty",
         "paper_recorded_at",
+        "paper_skipped_at",
     }
 )
 _JSON_COLS = frozenset({"policy_verdict"})
@@ -190,12 +191,13 @@ async def orders_in_states(
 
 
 async def filled_orders_unrecorded(owner_id: str) -> list[dict[str, Any]]:
-    """Filled orders whose paper-trial write has not happened yet."""
+    """Filled orders whose paper-trial write has not happened (or was skipped)."""
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             f"SELECT {_ORDER_COLS} FROM autopilot_order "
             "WHERE owner_id = %s AND state = 'filled' "
-            "AND paper_recorded_at IS NULL ORDER BY updated_at, id",
+            "AND paper_recorded_at IS NULL AND paper_skipped_at IS NULL "
+            "ORDER BY updated_at, id",
             (owner_id,),
         )
         return list(await cur.fetchall())

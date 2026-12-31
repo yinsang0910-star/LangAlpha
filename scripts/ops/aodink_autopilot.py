@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Autopilot scheduler entry point: one cycle, a loop, or an owner decision.
 
-Reads the owner's active autopilot config asset (scope ``{"autopilot":
-"config"}``), fetches real daily bars and snapshots from the local Futu OpenD
-(``FUTU_OPEND_HOST``, default 127.0.0.1), runs
-``src.server.services.autopilot.sync_cycle`` and prints the run, order states
-and skipped intents. Orders are only sent when the policy assets allow them
-and ``--dry-run`` is not set; ``trd_env`` comes from the config (SIMULATE by
-default, REAL only when the config says so and
+Reads the owner's active autopilot config asset(s) (scope ``{"autopilot":
+"config"}``; one or more, run one cycle each per round), fetches real daily
+bars and snapshots from the local Futu OpenD (``FUTU_OPEND_HOST``, default
+127.0.0.1), runs ``src.server.services.autopilot.sync_cycle`` and prints the
+run, order states and skipped intents. Orders are only sent when the policy
+assets allow them and ``--dry-run`` is not set; ``trd_env`` comes from the
+config (SIMULATE by default, REAL only when the config says so and
 ``FUTU_TRADE_UNLOCK_PASSWORD_MD5`` is set in the environment).
+
+Every ``--once``/``--loop`` round first reconciles all non-terminal orders of
+the owner against broker order history (``reconcile_open_orders``), whatever
+account or market the current config now uses; only fills/terminal states are
+applied, no new order is placed.
 
 Usage:
     uv run python scripts/ops/aodink_autopilot.py --owner-id <user_id> --once
@@ -171,12 +176,16 @@ async def _with_pool(call: Any) -> Any:
 
 
 async def _run_cycle(
-    owner_id: str, *, place: bool, adapter: Any | None = None
+    owner_id: str,
+    *,
+    place: bool,
+    adapter: Any | None = None,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from src.server.services import autopilot as service
 
     async def call() -> dict[str, Any]:
-        cfg = await service.load_config(owner_id)
+        cfg = config if config is not None else await service.load_config(owner_id)
         as_of = date.today()
         if not cfg["enabled"]:
             return await service.sync_cycle(
@@ -269,6 +278,51 @@ async def _run_cycle(
     return await _with_pool(call)
 
 
+async def _reconcile_open_orders(
+    owner_id: str, *, adapter: Any | None = None
+) -> list[dict[str, Any]]:
+    from src.server.services import autopilot as service
+
+    api = adapter or FutuOpenD(OpenDConfig.from_env())
+    return await _with_pool(
+        lambda: service.reconcile_open_orders(owner_id, adapter=api)
+    )
+
+
+async def _load_configs(owner_id: str) -> list[dict[str, Any]]:
+    from src.server.services import autopilot as service
+
+    return await _with_pool(lambda: service.load_configs(owner_id))
+
+
+async def _run_cycles(
+    owner_id: str, *, place: bool, adapter: Any | None = None
+) -> list[dict[str, Any]]:
+    """Reconcile open orders for the whole account, then one cycle per config."""
+    api = adapter or FutuOpenD(OpenDConfig.from_env())
+    try:
+        await _reconcile_open_orders(owner_id, adapter=api)
+    except Exception as exc:  # reconciliation must never block the cycles
+        print(
+            f"reconcile failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+    results: list[dict[str, Any]] = []
+    for cfg in await _load_configs(owner_id):
+        try:
+            result = await _run_cycle(
+                owner_id, place=place, adapter=api, config=cfg
+            )
+        except Exception as exc:  # one failing config must not stop the others
+            error = f"{type(exc).__name__}: {exc}"
+            print(f"cycle failed: {error}", file=sys.stderr, flush=True)
+            result = {"run": {"status": "failed", "error": error}, "summary": {}}
+        _print_result(result)
+        results.append(result)
+    return results
+
+
 async def _approve(owner_id: str, order_id: str, *, adapter: Any | None = None) -> dict[str, Any]:
     from src.server.services import autopilot as service
 
@@ -307,13 +361,14 @@ async def run(args: argparse.Namespace, adapter: Any | None = None) -> int:
         return 0
     place = not args.dry_run
     if args.once:
-        result = await _run_cycle(args.owner_id, place=place, adapter=adapter)
-        _print_result(result)
-        return 0 if (result.get("run") or {}).get("status") == "done" else 1
+        results = await _run_cycles(args.owner_id, place=place, adapter=adapter)
+        done = bool(results) and all(
+            (result.get("run") or {}).get("status") == "done" for result in results
+        )
+        return 0 if done else 1
     while True:
         try:
-            result = await _run_cycle(args.owner_id, place=place, adapter=adapter)
-            _print_result(result)
+            await _run_cycles(args.owner_id, place=place, adapter=adapter)
         except Exception as exc:  # one bad cycle must not stop the loop
             print(
                 f"cycle failed: {type(exc).__name__}: {exc}",
