@@ -19,6 +19,7 @@ class TrialCreateIn(BaseModel):
     fee_config: dict[str, Any] = Field(default_factory=dict)
     slippage_bps: float = Field(default=0.0, ge=0)
     impact_bps: float = Field(default=0.0, ge=0)
+    benchmark: str | None = Field(default=None, max_length=64)
 
 
 class TrialRunOut(BaseModel):
@@ -46,6 +47,7 @@ class TrialOut(BaseModel):
     fee_config: dict[str, Any] = Field(default_factory=dict)
     slippage_bps: float
     impact_bps: float
+    benchmark: str | None = None
     state: str
     family_id: str | None = None
     created_at: datetime

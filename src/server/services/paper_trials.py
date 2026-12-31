@@ -18,12 +18,19 @@ Accounting / 口径:
 - ``paper_position.fees`` is the opening fee. Closing fees are recorded only on
   the appended ``paper_trade``, whose ``fees`` is the round-trip total; the
   position's ``net_return`` and the trade's ``net_return`` both include both.
-- ``open_positions[].new_risk`` handed to the L4 gate is the fraction of the
-  position's entry value at risk: ``new_risk`` when supplied, else
-  ``abs(entry_price - stop_price) / entry_price`` when a stop is supplied, else
-  ``None`` (unknown). L4 fails ``new_risk_missing`` when risk is unknown instead
-  of treating it as zero. The L4 thresholds (``max_new_risk_per_position`` =
-  0.5%, ``max_total_new_risk`` = 1.5% by default) compare against this fraction.
+- ``fees`` must carry a ``fee_source`` whenever it is non-zero: ``actual``
+  (broker fill), ``estimated`` (published fee schedule) or ``paper``
+  (simulated). A round-trip trade whose open/close legs differ in source is
+  stored as ``mixed``. No writer invents a zero fee; a writer that knows the
+  fill price and quantity computes the fee and names its source.
+- ``open_positions[].new_risk`` handed to the L4 gate is the fraction of
+  **account equity** at risk, per the L4 contract (``max_new_risk_per_position``
+  = 0.5%, ``max_total_new_risk`` = 1.5% by default are equity shares): the
+  caller supplies ``new_risk`` when it knows it (autopilot: position notional x
+  stop distance / ``total_capital``). Without it, ``abs(entry_price -
+  stop_price) / entry_price`` (entry-value fraction) is a fallback when a stop
+  is supplied, else ``None`` (unknown). L4 fails ``new_risk_missing`` when risk
+  is unknown instead of treating it as zero.
 - ``oos_returns`` handed to L4 is the closed-trade net_return series in exit
   order; with no closed trades it is empty and L4 fails ``min_closed_trades``
   rather than reporting insufficient data.
@@ -43,6 +50,7 @@ from typing import Any
 
 STATES = ("running", "stopped", "completed")
 SIDES = ("long", "short")
+FEE_SOURCES = ("actual", "estimated", "paper")
 
 
 class PaperTrialError(Exception):
@@ -149,6 +157,17 @@ def _normalize_side(value: Any) -> str:
     if side not in SIDES:
         raise PaperTrialInvalid(f"side must be one of: {', '.join(SIDES)}")
     return side
+
+
+def _fee_source(value: Any, field: str = "fee_source") -> str | None:
+    if value is None:
+        return None
+    source = str(value).strip().lower()
+    if source not in FEE_SOURCES:
+        raise PaperTrialInvalid(
+            f"{field} must be one of: {', '.join(FEE_SOURCES)}"
+        )
+    return source
 
 
 def _normalize_symbols(value: Any) -> list[str]:
@@ -355,6 +374,9 @@ async def record_open(
     qty = _number(data.get("qty"), "qty", positive=True)
     entry_price = _number(data.get("entry_price"), "entry_price", positive=True)
     fees = _number(data.get("fees", 0.0), "fees", non_negative=True)
+    fee_source = _fee_source(data.get("fee_source"))
+    if fees > 0 and fee_source is None:
+        raise PaperTrialInvalid("fee_source is required when fees > 0")
     stop_price = data.get("stop_price")
     if stop_price is not None:
         stop_price = _number(stop_price, "stop_price", positive=True)
@@ -378,6 +400,7 @@ async def record_open(
         stop_price=stop_price,
         new_risk=new_risk,
         fees=fees,
+        fee_source=fee_source,
         at=now,
     )
     if row is None:
@@ -408,6 +431,9 @@ async def record_close(
         raise PaperTrialInvalid("close body must be an object")
     exit_price = _number(data.get("exit_price"), "exit_price", positive=True)
     close_fees = _number(data.get("fees", 0.0), "fees", non_negative=True)
+    close_source = _fee_source(data.get("fee_source"))
+    if close_fees > 0 and close_source is None:
+        raise PaperTrialInvalid("fee_source is required when fees > 0")
     now = _now()
     exit_time = _parse_time(data.get("exit_time"), "exit_time", default=now)
     entry_time = _utc(position["entry_time"])
@@ -429,6 +455,10 @@ async def record_close(
         raise PaperTrialInvalid("position entry value must be > 0")
     net_return = float(net_pnl / notional)
     holding_days = (exit_time - entry_time).total_seconds() / 86400.0
+    sources = {
+        s for s in (position.get("fee_source"), close_source) if s
+    }
+    trade_source = None if not sources else (sources.pop() if len(sources) == 1 else "mixed")
     result = await db.close_position(
         owner_id,
         trial["id"],
@@ -436,6 +466,7 @@ async def record_close(
         exit_price=exit_price,
         exit_time=exit_time,
         fees=float(total_fees),
+        fee_source=trade_source,
         net_return=net_return,
         holding_days=holding_days,
         note=note.strip(),

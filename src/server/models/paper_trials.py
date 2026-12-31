@@ -27,6 +27,7 @@ class PaperPositionOpenIn(BaseModel):
     stop_price: float | None = Field(default=None, gt=0)
     new_risk: float | None = Field(default=None, ge=0)
     fees: float = Field(default=0.0, ge=0)
+    fee_source: str | None = None
 
 
 class PaperPositionCloseIn(BaseModel):
@@ -34,6 +35,7 @@ class PaperPositionCloseIn(BaseModel):
     exit_price: float = Field(gt=0)
     exit_time: datetime | None = None
     fees: float = Field(default=0.0, ge=0)
+    fee_source: str | None = None
     note: str = ""
 
 
@@ -56,6 +58,7 @@ class PaperPositionOut(BaseModel):
     exit_price: float | None = None
     exit_time: datetime | None = None
     fees: float = 0.0
+    fee_source: str | None = None
     net_return: float | None = None
     updated_at: datetime
 
@@ -72,6 +75,7 @@ class PaperTradeOut(BaseModel):
     entry_time: datetime
     exit_time: datetime
     fees: float
+    fee_source: str | None = None
     net_return: float
     holding_days: float
     note: str = ""

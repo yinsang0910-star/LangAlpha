@@ -28,7 +28,7 @@ Candidate schema (all keys optional unless noted; unknown keys ignored):
       ``"order_size", "available_depth", "fill_tiers": [{"quantity", "price"}],``
     ``}, ...``
   ``],``
-  ``"benchmark_return": number,    # L1 tail benchmark per group``
+  ``"benchmark_return": number,    # L1 tail benchmark per group (required)``
   ``"trials": [[period_returns, ...], ...],  # L2 whole family, failures included``
   ``"strategy_returns": [ ... ],   # L2 DSR series (defaults to last trial)``
   ``"paper": {                     # L4 simulated trial``
@@ -501,9 +501,27 @@ def _gate_l1(
 
     tail_fraction = float(cfg["worst_tail_fraction"])
     tail = worst_tail_mean(returns, tail_fraction)
-    benchmark = _num(candidate.get("benchmark_return"))
+    raw_benchmark = candidate.get("benchmark_return")
+    benchmark: float | None = None
+    if raw_benchmark is not None and not isinstance(raw_benchmark, bool):
+        try:
+            parsed = float(raw_benchmark)
+        except (TypeError, ValueError):
+            parsed = math.nan
+        if math.isfinite(parsed):
+            benchmark = parsed
     metrics["worst_tail_mean"] = tail
     metrics["benchmark_return"] = benchmark
+    if benchmark is None:
+        _fail(
+            gaps,
+            reasons,
+            "benchmark_missing",
+            None,
+            "finite benchmark_return",
+            "L1: benchmark_return missing (no benchmark data supplied)",
+        )
+        return _result(gaps, reasons, metrics)
     if tail < benchmark:
         _fail(
             gaps,

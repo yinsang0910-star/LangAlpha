@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from market_protocol.calendars import get_calendar
 
 from src.server.app.strategy_trials import router
 from src.server.dependencies.principal import Principal, get_principal
@@ -150,25 +151,57 @@ def _closes() -> list[float]:
     return closes
 
 
+def _sessions(count: int = 160) -> list[date]:
+    calendar = get_calendar("XHKG")
+    day, out = date(2026, 1, 2), []
+    while len(out) < count:
+        if calendar.is_trading_day(day):
+            out.append(day)
+        day += timedelta(days=1)
+    return out
+
+
 def make_bars(symbol: str = "TEST.HK") -> list[dict]:
-    start = date(2026, 1, 2)
     bars = []
-    for i, close in enumerate(_closes()):
+    for close, day in zip(_closes(), _sessions(), strict=True):
         prev = bars[-1]["close"] if bars else close
         bars.append(
             {
-                "time_key": (start + timedelta(days=i)).isoformat(),
+                "time_key": day.isoformat(),
                 "open": prev,
                 "high": max(prev, close) * 1.001,
                 "low": min(prev, close) * 0.999,
                 "close": close,
                 "volume": 1_000_000.0,
+                "ktype": "K_DAY",
+                "autype": "QFQ",
             }
         )
     return bars
 
 
+def flat_bars() -> list[dict]:
+    return [
+        {
+            "time_key": day.isoformat(),
+            "open": 100.0,
+            "high": 100.0,
+            "low": 100.0,
+            "close": 100.0,
+            "volume": 1_000_000.0,
+            "ktype": "K_DAY",
+            "autype": "QFQ",
+        }
+        for day in _sessions()
+    ]
+
+
 def bars_provider(symbol, start, end):
+    upper = symbol.upper()
+    if upper == "BENCH.HK":
+        return flat_bars()
+    if upper == "MISSING.HK":
+        return []
     return make_bars(symbol)
 
 
@@ -308,7 +341,9 @@ async def test_family_trials_and_policy_config_let_all_layers_pass_to_validated(
         "src.server.services.private_assets.active_policies",
         AsyncMock(return_value=[{"structured": LOOSE_CONFIG}]),
     )
-    trial = await service.create_trial(OWNER, trial_in(), db_module=db)
+    trial = await service.create_trial(
+        OWNER, trial_in(benchmark="BENCH.HK"), db_module=db
+    )
     first = await service.run_trial(
         OWNER, trial["id"], bars_provider=bars_provider, paper=PAPER, db_module=db
     )
@@ -328,6 +363,112 @@ async def test_family_trials_and_policy_config_let_all_layers_pass_to_validated(
     assert second["verdict"]["passed"] is True
     assert second["verdict"]["insufficient_layers"] == []
     assert db.trials[trial["id"]]["state"] == "validated"
+
+
+@pytest.mark.asyncio
+async def test_run_trial_fills_real_provenance_and_buy_and_hold_benchmark(monkeypatch):
+    db = FakeDb()
+    captured: dict = {}
+    real_evaluate = service.evaluate_layers
+
+    def capture(candidate, config=None):
+        captured.update(candidate)
+        return real_evaluate(candidate, config)
+
+    monkeypatch.setattr(service, "evaluate_layers", capture)
+    trial = await service.create_trial(OWNER, trial_in(), db_module=db)
+    run = await service.run_trial(
+        OWNER, trial["id"], bars_provider=bars_provider, db_module=db
+    )
+    assert run["status"] == "completed", run
+    bars = [
+        bar
+        for bar in make_bars()
+        if "2026-01-02" <= bar["time_key"][:10] <= "2026-06-30"
+    ]
+    expected_bench = bars[-1]["close"] / bars[0]["close"] - 1.0
+    data = captured["data"]
+    assert data["source_time"] == bars[-1]["time_key"]
+    assert data["decision_time"] >= data["source_time"]
+    assert data["adjusted_prices"] is True
+    assert data["calendar_consistent"] is True
+    assert data["future_fields"] == []
+    source = data["sources"][0]
+    assert source["source_time"] == bars[-1]["time_key"]
+    assert source["decision_time"] == data["decision_time"]
+    assert "bars_provider" in source["name"]
+    assert captured["benchmark_return"] == pytest.approx(expected_bench)
+    assert run["metrics"]["benchmark_return"] == pytest.approx(expected_bench)
+    assert run["metrics"]["benchmark_basis"] == {"TEST.HK": "buy_and_hold:TEST.HK"}
+    assert run["layers"]["L0"]["passed"] is True
+    assert run["layers"]["L1"]["metrics"]["benchmark_return"] == pytest.approx(
+        expected_bench
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_trial_missing_benchmark_is_insufficient_not_zero():
+    db = FakeDb()
+    trial = await service.create_trial(
+        OWNER, trial_in(benchmark="MISSING.HK"), db_module=db
+    )
+    run = await service.run_trial(
+        OWNER,
+        trial["id"],
+        bars_provider=bars_provider,
+        config=LOOSE_CONFIG,
+        db_module=db,
+    )
+    assert run["status"] == "completed", run
+    l1 = run["layers"]["L1"]
+    assert "benchmark_missing" in l1["gaps"]
+    assert l1["metrics"]["benchmark_return"] is None
+    assert l1["status"] == "insufficient"
+    assert "L1" in run["verdict"]["insufficient_layers"]
+    assert run["metrics"]["benchmark_return"] is None
+    assert run["metrics"]["benchmark_missing"] == ["TEST.HK"]
+
+
+@pytest.mark.asyncio
+async def test_run_trial_benchmark_by_market_overrides_and_passes_l1():
+    db = FakeDb()
+    trial = await service.create_trial(OWNER, trial_in(), db_module=db)
+    run = await service.run_trial(
+        OWNER,
+        trial["id"],
+        bars_provider=bars_provider,
+        config=LOOSE_CONFIG,
+        benchmark_by_market={"HK": "BENCH.HK"},
+        db_module=db,
+    )
+    assert run["status"] == "completed", run
+    assert run["metrics"]["benchmark_return"] == pytest.approx(0.0)
+    assert run["metrics"]["benchmark_basis"] == {"TEST.HK": "buy_and_hold:BENCH.HK"}
+    assert run["layers"]["L0"]["passed"] is True
+    assert run["layers"]["L1"]["passed"] is True, run["layers"]["L1"]
+
+
+@pytest.mark.asyncio
+async def test_run_trial_unadjusted_off_calendar_bars_fail_l0():
+    db = FakeDb()
+
+    def unadjusted(symbol, start, end):
+        return [
+            {**bar, "autype": "NONE", "time_key": "2026-01-03"}
+            if i == 0
+            else bar
+            for i, bar in enumerate(make_bars(symbol))
+        ]
+
+    trial = await service.create_trial(OWNER, trial_in(), db_module=db)
+    run = await service.run_trial(
+        OWNER, trial["id"], bars_provider=unadjusted, db_module=db
+    )
+    assert run["status"] == "completed", run
+    l0 = run["layers"]["L0"]
+    assert l0["passed"] is False
+    assert "adjusted_prices" in l0["gaps"]
+    assert "calendar_consistent" in l0["gaps"]
 
 
 @pytest.mark.asyncio

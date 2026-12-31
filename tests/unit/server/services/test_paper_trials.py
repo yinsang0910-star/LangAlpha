@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from market_protocol.calendars import get_calendar
 
 from src.packs.finance.validation.gates import evaluate_layers
 from src.server.app.paper_trials import router
@@ -157,6 +158,7 @@ class FakePaperDb:
         net_return,
         holding_days,
         note,
+        fee_source=None,
         at,
     ) -> dict | None:
         position = self.positions.get(position_id)
@@ -186,6 +188,7 @@ class FakePaperDb:
             "net_return": net_return,
             "holding_days": holding_days,
             "note": note,
+            "fee_source": fee_source,
         }
         self.trades[trade["id"]] = trade
         return {"position": dict(position), "trade": dict(trade)}
@@ -227,6 +230,7 @@ def open_in(**overrides) -> dict:
         "entry_time": T0,
         "stop_price": 98.0,
         "fees": 5.0,
+        "fee_source": "estimated",
     }
     data.update(overrides)
     return data
@@ -309,6 +313,54 @@ async def test_create_get_list_state_and_owner_isolation(db):
 
 
 @pytest.mark.asyncio
+async def test_fee_source_recorded_and_mixed_round_trip(db):
+    trial = await service.create_trial(OWNER, trial_in(), db_module=db)
+    tid = trial["id"]
+    pos = await service.record_open(
+        OWNER,
+        tid,
+        open_in(fees=10.0, fee_source="estimated"),
+        db_module=db,
+    )
+    assert pos["fees"] == pytest.approx(10.0)
+    assert pos["fee_source"] == "estimated"
+    trade = await service.record_close(
+        OWNER,
+        tid,
+        pos["id"],
+        {
+            "exit_price": 110.0,
+            "exit_time": T0 + timedelta(days=2),
+            "fees": 5.0,
+            "fee_source": "actual",
+        },
+        db_module=db,
+    )
+    assert trade["fees"] == pytest.approx(15.0)
+    assert trade["fee_source"] == "mixed"
+    assert trade["net_return"] == pytest.approx((100.0 - 15.0) / 1000.0)
+    with pytest.raises(service.PaperTrialInvalid):
+        await service.record_open(
+            OWNER, tid, open_in(fee_source="guessed"), db_module=db
+        )
+    with pytest.raises(service.PaperTrialInvalid):
+        await service.record_open(
+            OWNER, tid, open_in(fees=5.0, fee_source=None), db_module=db
+        )
+    pos2 = await service.record_open(
+        OWNER, tid, open_in(fees=0.0, fee_source=None), db_module=db
+    )
+    with pytest.raises(service.PaperTrialInvalid):
+        await service.record_close(
+            OWNER,
+            tid,
+            pos2["id"],
+            {"exit_price": 110.0, "fees": 5.0},
+            db_module=db,
+        )
+
+
+@pytest.mark.asyncio
 async def test_open_close_summary_and_validation(db):
     trial = await service.create_trial(OWNER, trial_in(), db_module=db)
     tid = trial["id"]
@@ -325,6 +377,7 @@ async def test_open_close_summary_and_validation(db):
             "exit_price": 110.0,
             "exit_time": T0 + timedelta(days=2),
             "fees": 5.0,
+            "fee_source": "estimated",
             "note": "target",
         },
         db_module=db,
@@ -455,25 +508,54 @@ def _closes() -> list[float]:
     return closes
 
 
+def _sessions(count: int = 160) -> list[date]:
+    calendar = get_calendar("XHKG")
+    day, out = date(2026, 1, 2), []
+    while len(out) < count:
+        if calendar.is_trading_day(day):
+            out.append(day)
+        day += timedelta(days=1)
+    return out
+
+
 def make_bars() -> list[dict]:
-    start = date(2026, 1, 2)
     bars = []
-    for i, close in enumerate(_closes()):
+    for close, day in zip(_closes(), _sessions(), strict=True):
         prev = bars[-1]["close"] if bars else close
         bars.append(
             {
-                "time_key": (start + timedelta(days=i)).isoformat(),
+                "time_key": day.isoformat(),
                 "open": prev,
                 "high": max(prev, close) * 1.001,
                 "low": min(prev, close) * 0.999,
                 "close": close,
                 "volume": 1_000_000.0,
+                "ktype": "K_DAY",
+                "autype": "QFQ",
             }
         )
     return bars
 
 
+def flat_bars() -> list[dict]:
+    return [
+        {
+            "time_key": day.isoformat(),
+            "open": 100.0,
+            "high": 100.0,
+            "low": 100.0,
+            "close": 100.0,
+            "volume": 1_000_000.0,
+            "ktype": "K_DAY",
+            "autype": "QFQ",
+        }
+        for day in _sessions()
+    ]
+
+
 def bars_provider(symbol, start, end):
+    if symbol.upper() == "BENCH.HK":
+        return flat_bars()
     return make_bars()
 
 
@@ -693,6 +775,7 @@ async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
             "start_date": date(2026, 1, 2),
             "end_date": date(2026, 6, 30),
             "initial_capital": 100_000.0,
+            "benchmark": "BENCH.HK",
         },
         db_module=strategy_db,
     )

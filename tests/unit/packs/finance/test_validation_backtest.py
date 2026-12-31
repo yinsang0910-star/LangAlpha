@@ -249,6 +249,7 @@ def test_candidate_runs_through_validation_gates() -> None:
         bars,
         "trend",
         code="TEST.HK",
+        benchmark_return=0.0,
         trials=trials,
         strategy_returns=trials[0],
         paper=make_paper(),
@@ -266,7 +267,9 @@ def test_candidate_runs_through_validation_gates() -> None:
     bare = run_backtest(bars, "trend", code="TEST.HK")["candidate"]
     verdict = evaluate_layers(bare, {"L1": {"min_risk_groups": 1}})
     assert verdict["L0"]["passed"]
-    assert verdict["L1"]["passed"]
+    # No benchmark supplied: L1 reports it missing instead of assuming 0.
+    assert "benchmark_missing" in verdict["L1"]["gaps"]
+    assert verdict["L1"]["passed"] is False
     assert verdict["L3"]["passed"]
     assert "trials_missing" in verdict["L2"]["gaps"]
     assert "paper_missing" in verdict["L4"]["gaps"]

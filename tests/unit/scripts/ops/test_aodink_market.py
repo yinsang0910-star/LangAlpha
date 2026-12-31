@@ -73,6 +73,8 @@ def test_fetch_daily_bars_maps_fields_sorts_and_drops_unclosed_day(tmp_path):
         "close": 100.0,
         "volume": 1000.0,
         "turnover": 1_000_000.0,
+        "ktype": "K_DAY",
+        "autype": "QFQ",
     }
     call = adapter.calls[0]
     assert call[0] == "history_kline"

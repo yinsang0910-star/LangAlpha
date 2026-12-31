@@ -3,16 +3,9 @@
 from importlib import import_module
 from unittest.mock import Mock
 
-from src.server.services.pack_migrations import BASE_HEAD
-
-
 def test_207_follows_206_and_adds_paper_skipped_at(monkeypatch):
     migration = import_module("migrations.versions.207_autopilot_paper_skip")
-    assert (BASE_HEAD, migration.revision, migration.down_revision) == (
-        "207",
-        "207",
-        "206",
-    )
+    assert (migration.revision, migration.down_revision) == ("207", "206")
     op = Mock()
     monkeypatch.setattr(migration, "op", op)
     migration.upgrade()

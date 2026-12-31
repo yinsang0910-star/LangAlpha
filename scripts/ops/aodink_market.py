@@ -71,6 +71,8 @@ def _bar(code: str, row: Mapping[str, Any]) -> dict[str, Any]:
         "close": _num(row.get("close")),
         "volume": _num(row.get("volume")),
         "turnover": _num(row.get("turnover")),
+        "ktype": "K_DAY",
+        "autype": "QFQ",
     }
 
 

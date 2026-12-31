@@ -17,7 +17,8 @@ from src.server.database.pool import get_db_connection
 _TRIAL_COLS = """
     id::text AS id, owner_id, name, template, params, symbols,
     start_date, end_date, initial_capital, fee_config, slippage_bps,
-    impact_bps, state, family_id::text AS family_id, created_at, updated_at
+    impact_bps, benchmark, state, family_id::text AS family_id,
+    created_at, updated_at
 """
 _RUN_COLS = """
     id::text AS id, trial_id::text AS trial_id, owner_id, run_no, status,
@@ -53,6 +54,7 @@ async def create_trial(
     fee_config: dict[str, Any],
     slippage_bps: float,
     impact_bps: float,
+    benchmark: str | None,
     family_id: str,
 ) -> dict[str, Any]:
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -60,9 +62,10 @@ async def create_trial(
             f"""
             INSERT INTO strategy_trial (
                 owner_id, name, template, params, symbols, start_date, end_date,
-                initial_capital, fee_config, slippage_bps, impact_bps, family_id
+                initial_capital, fee_config, slippage_bps, impact_bps,
+                benchmark, family_id
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING {_TRIAL_COLS}
             """,
             (
@@ -77,6 +80,7 @@ async def create_trial(
                 Json(fee_config),
                 slippage_bps,
                 impact_bps,
+                benchmark,
                 family_id,
             ),
         )

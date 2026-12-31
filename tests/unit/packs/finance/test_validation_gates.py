@@ -265,6 +265,18 @@ def test_l1_drawdown_limit_and_benchmark() -> None:
     assert "worst_tail_mean" in relaxed["gaps"]  # benchmark independent
 
 
+def test_l1_missing_benchmark_fails_not_zero() -> None:
+    candidate = full_candidate()
+    candidate.pop("benchmark_return", None)
+    l1 = evaluate_layers(candidate)["L1"]
+    assert not l1["passed"]
+    assert "benchmark_missing" in l1["gaps"]
+    assert l1["metrics"]["benchmark_return"] is None
+
+    candidate["benchmark_return"] = None
+    assert "benchmark_missing" in evaluate_layers(candidate)["L1"]["gaps"]
+
+
 def test_l1_empty_trades_fails() -> None:
     candidate = full_candidate()
     candidate["trades"] = []
