@@ -3,16 +3,11 @@
 from importlib import import_module
 from unittest.mock import Mock
 
-from src.server.services.pack_migrations import BASE_HEAD
 
 
 def test_206_follows_205_and_extends_state_check_and_marker(monkeypatch):
     migration = import_module("migrations.versions.206_autopilot_paper")
-    assert (BASE_HEAD, migration.revision, migration.down_revision) == (
-        "206",
-        "206",
-        "205",
-    )
+    assert (migration.revision, migration.down_revision) == ("206", "205")
     op = Mock()
     monkeypatch.setattr(migration, "op", op)
     migration.upgrade()

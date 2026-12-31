@@ -200,6 +200,7 @@ class FakeAutopilotDb:
             "error": None,
             "idempotency_key": idempotency_key,
             "paper_recorded_at": None,
+            "paper_skipped_at": None,
             "created_at": created_at,
             "updated_at": created_at,
             "decided_at": None,
@@ -244,6 +245,7 @@ class FakeAutopilotDb:
             if row["owner_id"] == owner_id
             and row["state"] == "filled"
             and row.get("paper_recorded_at") is None
+            and row.get("paper_skipped_at") is None
         ]
 
     async def list_orders(
@@ -427,9 +429,15 @@ class FakeAdapter:
         }
         self.error = error
         self.broker_orders = list(broker_orders or [])
+        self.history_rows: list[dict] | dict[tuple[str, str], list[dict]] = []
+        self.history_calls: list[dict] = []
+        self.history_errors: dict[tuple[str, str], Exception] = {}
+        self.place_errors: list[Exception] = []
 
     def place_order(self, **kwargs) -> dict:
         self.calls.append(kwargs)
+        if self.place_errors:
+            raise self.place_errors.pop(0)
         if self.error is not None:
             raise self.error
         return self.result
@@ -444,6 +452,22 @@ class FakeAdapter:
             }
         )
         return list(self.broker_orders)
+
+    def order_history(self, account_id, trd_env, market, **kwargs) -> list[dict]:
+        key = (str(account_id), market)
+        self.history_calls.append(
+            {
+                "account_id": account_id,
+                "trd_env": trd_env,
+                "market": market,
+                **kwargs,
+            }
+        )
+        if key in self.history_errors:
+            raise self.history_errors[key]
+        if isinstance(self.history_rows, dict):
+            return list(self.history_rows.get(key, []))
+        return list(self.history_rows)
 
 
 def policy_asset(effect: str, *, priority: int = 0, scope=None, reason: str = "") -> dict:
@@ -1531,3 +1555,320 @@ async def test_configured_paper_trial_id_receives_fill(env):
     assert list(paper_db.trials) == [configured["id"]]
     positions = await paper_db.list_positions(OWNER, configured["id"])
     assert len(positions) == 1 and positions[0]["symbol"] == "AAA.US"
+
+
+# -- multi-config, global reconcile, rate-limit retry, legacy close ----------
+
+
+@pytest.mark.asyncio
+async def test_load_configs_returns_every_active_config(monkeypatch):
+    hk = {
+        **CONFIG,
+        "account_id": "90000002",
+        "symbols": ["HK.00700"],
+        "lot_size": {"HK": 100},
+    }
+
+    async def active(owner_id, **kwargs):
+        return [
+            {"structured": {}},
+            {"structured": CONFIG},
+            {"version": {"structured": hk}},
+        ]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    configs, errors = await service.load_configs(OWNER)
+    assert [c["account_id"] for c in configs] == ["90000001", "90000002"]
+    assert errors == []
+    assert (await service.load_config(OWNER))["account_id"] == "90000001"
+
+
+@pytest.mark.asyncio
+async def test_load_configs_skips_invalid_config_and_keeps_valid_ones(monkeypatch):
+    bad = {**CONFIG, "account_id": "not-an-int"}
+
+    async def active(owner_id, **kwargs):
+        return [
+            {"asset_id": "bad-asset", "structured": bad},
+            {"asset_id": "good-asset", "structured": CONFIG},
+        ]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    configs, errors = await service.load_configs(OWNER)
+    assert [c["account_id"] for c in configs] == ["90000001"]
+    assert len(errors) == 1
+    assert "bad-asset" in errors[0] and "account_id" in errors[0]
+    assert (await service.load_config(OWNER))["account_id"] == "90000001"
+
+
+@pytest.mark.asyncio
+async def test_validate_config_wraps_nested_rotation_and_allocation_errors():
+    bad_rotation = {**CONFIG, "rotation_config": {"universe": {}}}
+    with pytest.raises(service.AutopilotInvalid) as err:
+        service.validate_config(bad_rotation)
+    assert "rotation_config" in str(err.value)
+
+    bad_allocation = {**CONFIG, "allocation_config": {"reserve_pct": 9}}
+    with pytest.raises(service.AutopilotInvalid) as err:
+        service.validate_config(bad_allocation)
+    assert "allocation_config" in str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_load_configs_skips_bad_nested_configs_and_keeps_good(monkeypatch):
+    bad_rotation = {**CONFIG, "rotation_config": {"universe": {}}}
+    bad_allocation = {**CONFIG, "allocation_config": {"reserve_pct": 9}}
+
+    async def active(owner_id, **kwargs):
+        return [
+            {"asset_id": "bad-rotation", "structured": bad_rotation},
+            {"asset_id": "bad-allocation", "structured": bad_allocation},
+            {"asset_id": "good", "structured": CONFIG},
+        ]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    configs, errors = await service.load_configs(OWNER)
+    assert [c["account_id"] for c in configs] == ["90000001"]
+    assert len(errors) == 2
+    assert any("bad-rotation" in e and "rotation_config" in e for e in errors)
+    assert any("bad-allocation" in e and "allocation_config" in e for e in errors)
+    assert (await service.load_config(OWNER))["rotation_config"]["selection"][
+        "max_positions"
+    ] == 1
+
+
+@pytest.mark.asyncio
+async def test_api_config_skips_bad_nested_rotation_config(api_app, monkeypatch):
+    bad_rotation = {**CONFIG, "rotation_config": {"universe": {}}}
+
+    async def active(owner_id, **kwargs):
+        return [
+            {"asset_id": "bad-rotation", "structured": bad_rotation},
+            {"asset_id": "good", "structured": CONFIG},
+        ]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    async with AsyncClient(
+        transport=ASGITransport(app=api_app), base_url="http://test"
+    ) as client:
+        response = await client.get("/api/v1/autopilot/config")
+    assert response.status_code == 200
+    assert response.json()["account_id"] == "****0001"
+
+
+@pytest.mark.asyncio
+async def test_load_configs_all_invalid_reports_reasons(monkeypatch):
+    bad = {**CONFIG, "account_id": "not-an-int"}
+
+    async def active(owner_id, **kwargs):
+        return [{"asset_id": "bad-asset", "structured": bad}]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    with pytest.raises(service.AutopilotConfigMissing) as err:
+        await service.load_configs(OWNER)
+    assert "bad-asset" in str(err.value)
+    assert "account_id" in str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_api_config_skips_invalid_first_config(api_app, monkeypatch):
+    bad = {**CONFIG, "account_id": "not-an-int"}
+
+    async def active(owner_id, **kwargs):
+        return [
+            {"asset_id": "bad-asset", "structured": bad},
+            {"asset_id": "good-asset", "structured": CONFIG},
+        ]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    async with AsyncClient(
+        transport=ASGITransport(app=api_app), base_url="http://test"
+    ) as client:
+        response = await client.get("/api/v1/autopilot/config")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["account_id"] == "****0001"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_open_orders_groups_by_account_env_market_and_ignores_errors(env):
+    db = env["db"]
+    a = _order_row(
+        id="ord-a",
+        owner_id=OWNER,
+        symbol="AAA.US",
+        market="US",
+        state="submitted",
+        account_id="90000001",
+        futu_order_id="FUTU-A",
+        idempotency_key="ord-a",
+        dealt_qty=0,
+    )
+    b = _order_row(
+        id="ord-b",
+        owner_id=OWNER,
+        symbol="HK.00700",
+        market="HK",
+        side="SELL",
+        state="deduped",
+        account_id="90000002",
+        futu_order_id="FUTU-B",
+        idempotency_key="ord-b",
+        dealt_qty=0,
+    )
+    c = _order_row(
+        id="ord-c",
+        owner_id=OWNER,
+        symbol="BBB.US",
+        market="US",
+        state="outcome_unknown",
+        account_id="90000001",
+        idempotency_key="ord-c",
+        dealt_qty=0,
+    )
+    for row in (a, b, c):
+        db.orders[row["id"]] = row
+    adapter = FakeAdapter()
+    adapter.history_errors[("90000002", "HK")] = OSError("OpenD offline")
+    adapter.history_rows = {
+        ("90000001", "US"): [_fill_row("FUTU-A", "FILLED_ALL", 20, 10.0)],
+    }
+    updated = await service.reconcile_open_orders(
+        OWNER, adapter=adapter, as_of=date(2026, 1, 10), db_module=db
+    )
+    assert [(r["id"], r["state"]) for r in updated] == [("ord-a", "filled")]
+    assert adapter.calls == []
+    assert sorted(
+        (c["account_id"], c["trd_env"], c["market"]) for c in adapter.history_calls
+    ) == [(90000001, "SIMULATE", "US"), (90000002, "SIMULATE", "HK")]
+    assert all(
+        (c["start"], c["end"]) == ("2026-01-03", "2026-01-10")
+        for c in adapter.history_calls
+    )
+    assert db.orders["ord-a"]["state"] == "filled"
+    assert db.orders["ord-b"]["state"] == "deduped"
+    assert db.orders["ord-c"]["state"] == "outcome_unknown"
+    assert db.orders["ord-a"]["paper_recorded_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_submit_retries_on_order_rate_limit_then_succeeds(env, monkeypatch):
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(service.asyncio, "sleep", fake_sleep)
+    rate = RuntimeError("查询未完成订单频率太高，请求失败，每30秒最多10次")
+    adapter = FakeAdapter()
+    adapter.place_errors = [rate, rate]
+    snaps, bars = universe()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config=CONFIG, adapter=adapter,
+    )
+    order = result["orders"][0]
+    assert order["state"] == "submitted"
+    assert len(adapter.calls) == 3
+    assert sleeps == [15.0, 30.0]
+
+
+@pytest.mark.asyncio
+async def test_outcome_unknown_is_not_retried_as_rate_limit(env, monkeypatch):
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(service.asyncio, "sleep", fake_sleep)
+
+    class UnknownError(Exception):
+        code = "outcome_unknown"
+
+    adapter = FakeAdapter()
+    adapter.place_errors = [UnknownError("frequency-like text on unknown write")]
+    snaps, bars = universe()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config=CONFIG, adapter=adapter,
+    )
+    order = result["orders"][0]
+    assert order["state"] == "outcome_unknown"
+    assert len(adapter.calls) == 1
+    assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_second_config_same_symbol_skips_instead_of_index_conflict(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    first = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config=CONFIG, adapter=adapter,
+    )
+    second = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config={**CONFIG, "account_id": "90000002"}, adapter=adapter,
+    )
+    assert first["orders"][0]["state"] == "submitted"
+    assert second["orders"] == []
+    assert any(
+        "existing order" in item["reason"]
+        for item in second["summary"]["skipped_intents"]
+    )
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_submit_marks_failed_after_rate_limit_retries_exhausted(env, monkeypatch):
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(service.asyncio, "sleep", fake_sleep)
+    rate = RuntimeError("查询未完成订单频率太高，请求失败，每30秒最多10次")
+    adapter = FakeAdapter()
+    adapter.place_errors = [rate, rate, rate]
+    snaps, bars = universe()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config=CONFIG, adapter=adapter,
+    )
+    order = result["orders"][0]
+    assert order["state"] == "failed"
+    assert "频率太高" in order["error"]
+    assert len(adapter.calls) == 3
+    assert sleeps == [15.0, 30.0]
+
+
+@pytest.mark.asyncio
+async def test_filled_legacy_sell_without_paper_position_is_skipped_once(env):
+    db = env["db"]
+    sell_id = "33333333-3333-3333-3333-333333333333"
+    row = _order_row(
+        id=sell_id,
+        owner_id=OWNER,
+        symbol="US.TSLA",
+        market="US",
+        side="SELL",
+        action="exit",
+        state="submitted",
+        futu_order_id="FUTU-LEGACY",
+        idempotency_key=sell_id,
+        dealt_qty=0,
+    )
+    row["paper_skipped_at"] = None
+    row["paper_recorded_at"] = None
+    db.orders[sell_id] = row
+    broker_rows = [_fill_row("FUTU-LEGACY", "FILLED_ALL", 5, 200.0)]
+    updated = await service.sync_broker_orders(OWNER, broker_rows)
+    assert [o["state"] for o in updated] == ["filled"]
+    stored = db.orders[sell_id]
+    assert stored["paper_recorded_at"] is None
+    assert stored["paper_skipped_at"] is not None
+    assert "legacy_close" in stored["error"]
+    assert env["paper_db"].trials == {}
+    assert env["paper_db"].trades == {}
+    assert await service.sync_broker_orders(OWNER, broker_rows) == []
+    assert db.orders[sell_id]["state"] == "filled"
