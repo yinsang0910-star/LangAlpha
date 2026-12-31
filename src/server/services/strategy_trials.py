@@ -24,6 +24,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import math
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import fields
@@ -54,6 +55,7 @@ INSUFFICIENT_GAPS = frozenset(
         "trials_length_mismatch",
         "min_periods",
         "paper_missing",
+        "benchmark_missing",
     }
 )
 #: States a run may move between; later states (paper/promoted/rejected/retired)
@@ -275,6 +277,12 @@ async def create_trial(
     end_date = _parse_date(data.get("end_date"), "end_date")
     if end_date < start_date:
         raise TrialInvalid("end_date must not be before start_date")
+    raw_benchmark = data.get("benchmark")
+    benchmark: str | None = None
+    if raw_benchmark is not None and str(raw_benchmark).strip():
+        benchmark = str(raw_benchmark).strip()
+        if len(benchmark) > 64:
+            raise TrialInvalid("benchmark must be at most 64 characters")
     initial_capital = _check_fee_bps(data.get("initial_capital", 100_000.0), "initial_capital")
     if initial_capital <= 0:
         raise TrialInvalid("initial_capital must be > 0")
@@ -299,6 +307,7 @@ async def create_trial(
         fee_config=fee_config,
         slippage_bps=slippage_bps,
         impact_bps=impact_bps,
+        benchmark=benchmark,
         family_id=family_id,
     )
 
@@ -343,7 +352,18 @@ async def get_trial(
 async def _default_bars_provider(symbol: str, start: str, end: str) -> list[dict]:
     from mcp_servers.futu_opend import history_store
 
-    return await asyncio.to_thread(history_store.load_bars, symbol, start, end)
+    rows = await asyncio.to_thread(history_store.load_bars, symbol, start, end)
+    # load_bars requests K_DAY/QFQ; older cache rows may omit the stamps.
+    return [
+        {
+            **row,
+            "autype": row.get("autype") or "QFQ",
+            "ktype": row.get("ktype") or "K_DAY",
+        }
+        if isinstance(row, Mapping)
+        else row
+        for row in rows
+    ]
 
 
 async def _fetch_bars(
@@ -353,6 +373,101 @@ async def _fetch_bars(
     if inspect.isawaitable(value):
         value = await value
     return list(value)
+
+
+def _market_of(code: str) -> str:
+    """Market of a trial code; mirrors backtest's HK default for bare codes."""
+    upper = str(code).strip().upper()
+    if upper.endswith(".US") or upper.startswith("US."):
+        return "US"
+    return "HK"
+
+
+def _bar_time(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=UTC)
+    if isinstance(value, str) and value.strip():
+        text = value.strip().replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return None
+
+
+def _bars_adjusted(bars: list[dict]) -> bool:
+    """True only when every bar declares a split/dividend adjusted series."""
+    if not bars:
+        return False
+    return all(
+        isinstance(bar, Mapping)
+        and str(bar.get("autype") or "").strip().lower() in ("qfq", "hfq")
+        for bar in bars
+    )
+
+
+def _bars_calendar_consistent(bars: list[dict], code: str) -> bool:
+    """Every bar date is a session on the code's market calendar, ascending."""
+    if not bars:
+        return False
+    cal_id = {"HK": "XHKG", "US": "XNYS"}.get(_market_of(code))
+    if cal_id is None:
+        return False
+    try:
+        from market_protocol.calendars import get_calendar
+
+        calendar = get_calendar(cal_id)
+    except Exception:
+        return False
+    previous: date | None = None
+    try:
+        for bar in bars:
+            stamp = _bar_time(bar.get("time_key"))
+            if stamp is None:
+                return False
+            day = stamp.date()
+            if previous is not None and day <= previous:
+                return False
+            previous = day
+            if not calendar.is_trading_day(day):
+                return False
+    except Exception:
+        return False
+    return True
+
+
+def _buy_and_hold_return(bars: list[dict]) -> float | None:
+    """Close-to-close return over the trial window; None when unusable."""
+    closes: list[float] = []
+    for bar in bars:
+        value = bar.get("close")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        if not math.isfinite(number):
+            return None
+        closes.append(number)
+    if len(closes) < 2 or closes[0] <= 0:
+        return None
+    return closes[-1] / closes[0] - 1.0
+
+
+def _benchmark_code(
+    symbol: str,
+    *,
+    benchmark_by_market: Mapping[str, str] | None,
+    trial_benchmark: str | None,
+) -> str | None:
+    """Benchmark code for a symbol's market, or None for same-symbol buy&hold."""
+    market = _market_of(symbol)
+    if benchmark_by_market and benchmark_by_market.get(market):
+        return str(benchmark_by_market[market]).strip()
+    if trial_benchmark and _market_of(trial_benchmark) == market:
+        return str(trial_benchmark).strip()
+    return None
 
 
 def _merge_metrics(
@@ -431,6 +546,7 @@ async def run_trial(
     *,
     paper: Mapping[str, Any] | None = None,
     config: Mapping[str, Any] | None = None,
+    benchmark_by_market: Mapping[str, str] | None = None,
     db_module: Any | None = None,
 ) -> dict[str, Any]:
     """Run one trial through the backtest and five-layer gates, storing the run.
@@ -438,6 +554,16 @@ async def run_trial(
     A run that fails (bars, backtest or gate error) is stored with status
     ``failed`` and its error text, and returned; only a missing or foreign
     trial raises.
+
+    Candidate provenance / L0: ``data`` is filled from the bars actually used
+    (last bar time as ``source_time``, run time as ``decision_time``,
+    ``adjusted_prices`` only when every bar declares QFQ/HFQ, and
+    ``calendar_consistent`` checked against the market's trading calendar).
+    L1 benchmark: same-window buy&hold close-to-close return, in the symbol's
+    currency. The code is ``benchmark_by_market[market]``, else the trial's
+    ``benchmark`` when it is on the same market, else the symbol itself (equal
+    weight across symbols). A missing benchmark leaves ``benchmark_return``
+    unset so L1 reports ``benchmark_missing`` (insufficient), never 0.
     """
     db = db_module or _db()
     trial = await _require_trial(db, owner_id, trial_id)
@@ -457,8 +583,82 @@ async def run_trial(
         results: list[tuple[str, dict[str, Any]]] = []
         trades: list[dict[str, Any]] = []
         candidate: dict[str, Any] = {}
+        decision_time = now
+        decision_iso = decision_time.isoformat()
+        provider_name = (
+            "futu_opend.history_kline"
+            if provider is _default_bars_provider
+            else f"bars_provider:{getattr(provider, '__name__', 'anonymous')}"
+        )
+        sources: list[dict[str, Any]] = []
+        latest_source_time: str | None = None
+        latest_source_dt: datetime | None = None
+        adjusted_all = True
+        calendar_all = True
+        benchmark_cache: dict[str, list[dict]] = {}
+        benchmark_values: list[float] = []
+        benchmark_basis: dict[str, str] = {}
+        benchmark_missing: list[str] = []
+        trial_benchmark = trial.get("benchmark")
         for symbol in symbols:
-            bars = await _fetch_bars(provider, symbol, start, end)
+            fetched = await _fetch_bars(provider, symbol, start, end)
+            # The trial window bounds the data actually used, whatever the provider returns.
+            bars = [
+                bar
+                for bar in fetched
+                if isinstance(bar, Mapping)
+                and start <= str(bar.get("time_key") or "")[:10] <= end
+            ]
+            last_key = bars[-1].get("time_key") if bars else None
+            last_dt = _bar_time(last_key)
+            sources.append(
+                {
+                    "name": provider_name,
+                    "symbol": symbol,
+                    "source_time": last_key,
+                    "decision_time": decision_iso,
+                }
+            )
+            if last_dt is not None and (
+                latest_source_dt is None or last_dt > latest_source_dt
+            ):
+                latest_source_dt = last_dt
+                latest_source_time = str(last_key)
+            adjusted_all = adjusted_all and _bars_adjusted(bars)
+            calendar_all = calendar_all and _bars_calendar_consistent(bars, symbol)
+
+            bench_code = _benchmark_code(
+                symbol,
+                benchmark_by_market=benchmark_by_market,
+                trial_benchmark=(
+                    str(trial_benchmark) if trial_benchmark else None
+                ),
+            )
+            if bench_code and bench_code.upper() != str(symbol).strip().upper():
+                cached = benchmark_cache.get(bench_code.upper())
+                if cached is None:
+                    try:
+                        raw = await _fetch_bars(provider, bench_code, start, end)
+                        cached = [
+                            bar
+                            for bar in raw
+                            if isinstance(bar, Mapping)
+                            and start <= str(bar.get("time_key") or "")[:10] <= end
+                        ]
+                    except Exception:
+                        cached = []
+                    benchmark_cache[bench_code.upper()] = cached
+                bench_bars = cached
+                benchmark_basis[symbol] = f"buy_and_hold:{bench_code}"
+            else:
+                bench_bars = bars
+                benchmark_basis[symbol] = f"buy_and_hold:{symbol}"
+            bench_return = _buy_and_hold_return(bench_bars)
+            if bench_return is None:
+                benchmark_missing.append(symbol)
+            else:
+                benchmark_values.append(bench_return)
+
             result = run_backtest(
                 bars,
                 trial["template"],
@@ -477,6 +677,23 @@ async def run_trial(
         metrics = _merge_metrics(results, capital)
         strategy_returns = [float(t["net_return"]) for t in trades]
         metrics["strategy_returns"] = strategy_returns
+        candidate["data"] = {
+            "source_time": latest_source_time,
+            "decision_time": decision_iso,
+            "adjusted_prices": adjusted_all,
+            "calendar_consistent": calendar_all,
+            "future_fields": [],
+            "sources": sources,
+        }
+        metrics["benchmark_basis"] = benchmark_basis
+        metrics["benchmark_missing"] = benchmark_missing
+        if len(benchmark_values) == len(symbols) and symbols:
+            benchmark_return = sum(benchmark_values) / len(benchmark_values)
+            candidate["benchmark_return"] = benchmark_return
+            metrics["benchmark_return"] = benchmark_return
+        else:
+            candidate.pop("benchmark_return", None)
+            metrics["benchmark_return"] = None
 
         series: list[list[float]] = []
         if trial.get("family_id"):

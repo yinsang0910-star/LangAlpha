@@ -37,7 +37,8 @@ Candidate stubs / candidate 缺口（调用方补）:
 - ``data`` defaults to optimistic provenance (``adjusted_prices=True``,
   ``calendar_consistent=True``, timestamps = last ``time_key`` when ISO/date);
   pass ``data=...`` with the real provenance.
-- ``benchmark_return`` defaults to ``0.0``; pass the real benchmark per group.
+- ``benchmark_return`` defaults to ``None`` (omitted from the candidate); pass
+  the real benchmark per group. L1 fails ``benchmark_missing`` without it.
 - ``trials`` (whole family, successes + failures) and ``strategy_returns`` feed
   L2, ``paper`` feeds L4 — pass them when available; without them the gate
   reports ``trials_missing`` / ``paper_missing`` rather than raising.
@@ -260,7 +261,7 @@ def run_backtest(
     available_depth: float | None = None,
     candidate_id: str | None = None,
     data: Mapping[str, Any] | None = None,
-    benchmark_return: float = 0.0,
+    benchmark_return: float | None = None,
     trials: Sequence[Sequence[float]] | None = None,
     strategy_returns: Sequence[float] | None = None,
     paper: Mapping[str, Any] | None = None,
@@ -489,7 +490,7 @@ def _candidate(
     trades: list[dict[str, Any]],
     candidate_id: str | None,
     data: Mapping[str, Any] | None,
-    benchmark_return: float,
+    benchmark_return: float | None,
     trials: Sequence[Sequence[float]] | None,
     strategy_returns: Sequence[float] | None,
     paper: Mapping[str, Any] | None,
@@ -508,10 +509,11 @@ def _candidate(
         "id": candidate_id or f"{template}:{code}",
         "data": {**stub, **dict(data or {})},
         "trades": trades,
-        "benchmark_return": float(benchmark_return),
         "template": template,
         "params": dict(params),
     }
+    if benchmark_return is not None:
+        candidate["benchmark_return"] = float(benchmark_return)
     if trials is not None:
         candidate["trials"] = [list(map(float, series)) for series in trials]
     if strategy_returns is not None:

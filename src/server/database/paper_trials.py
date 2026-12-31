@@ -24,23 +24,23 @@ _TRIAL_COLS = """
 _POSITION_COLS = """
     id::text AS id, paper_trial_id::text AS paper_trial_id, symbol, market,
     side, qty, entry_price, entry_time, stop_price, new_risk, status,
-    exit_price, exit_time, fees, net_return, updated_at
+    exit_price, exit_time, fees, fee_source, net_return, updated_at
 """
 _TRADE_COLS = """
     id::text AS id, paper_trial_id::text AS paper_trial_id, symbol, market,
     side, qty, entry_price, exit_price, entry_time, exit_time, fees,
-    net_return, holding_days, note
+    net_return, holding_days, note, fee_source
 """
 _POSITION_COLS_P = """
     p.id::text AS id, p.paper_trial_id::text AS paper_trial_id, p.symbol,
     p.market, p.side, p.qty, p.entry_price, p.entry_time, p.stop_price,
-    p.new_risk, p.status, p.exit_price, p.exit_time, p.fees, p.net_return,
-    p.updated_at
+    p.new_risk, p.status, p.exit_price, p.exit_time, p.fees, p.fee_source,
+    p.net_return, p.updated_at
 """
 _TRADE_COLS_P = """
     p.id::text AS id, p.paper_trial_id::text AS paper_trial_id, p.symbol,
     p.market, p.side, p.qty, p.entry_price, p.exit_price, p.entry_time,
-    p.exit_time, p.fees, p.net_return, p.holding_days, p.note
+    p.exit_time, p.fees, p.fee_source, p.net_return, p.holding_days, p.note
 """
 
 
@@ -171,6 +171,7 @@ async def create_position(
     stop_price: float | None,
     new_risk: float | None,
     fees: float,
+    fee_source: str | None = None,
     at: datetime,
 ) -> dict[str, Any] | None:
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -178,9 +179,9 @@ async def create_position(
             f"""
             INSERT INTO paper_position (
                 paper_trial_id, symbol, market, side, qty, entry_price,
-                entry_time, stop_price, new_risk, fees, updated_at
+                entry_time, stop_price, new_risk, fees, fee_source, updated_at
             )
-            SELECT t.id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            SELECT t.id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
             FROM paper_trial t
             WHERE t.id = %s AND t.owner_id = %s
             RETURNING {_POSITION_COLS}
@@ -195,6 +196,7 @@ async def create_position(
                 stop_price,
                 new_risk,
                 fees,
+                fee_source,
                 at,
                 trial_id,
                 owner_id,
@@ -256,6 +258,7 @@ async def close_position(
     exit_price: float,
     exit_time: datetime,
     fees: float,
+    fee_source: str | None,
     net_return: float,
     holding_days: float,
     note: str,
@@ -294,10 +297,10 @@ async def close_position(
                 f"""
                 INSERT INTO paper_trade (
                     paper_trial_id, symbol, market, side, qty, entry_price,
-                    exit_price, entry_time, exit_time, fees, net_return,
-                    holding_days, note
+                    exit_price, entry_time, exit_time, fees, fee_source,
+                    net_return, holding_days, note
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING {_TRADE_COLS}
                 """,
                 (
@@ -311,6 +314,7 @@ async def close_position(
                     position["entry_time"],
                     exit_time,
                     fees,
+                    fee_source,
                     net_return,
                     holding_days,
                     note,

@@ -47,7 +47,8 @@ Config shape / 配置形状 (unknown keys rejected; all required unless noted):
   "rotation_config": { ... },       // optional; else owner's rotation config asset
   "allocation_config": { ... },     // optional; else owner's allocation config asset
   "holdings": {"HK.00700": 100},    // optional symbol -> qty held, fallback without positions
-  "paper_trial_id": "<uuid>"        // optional paper_trial to mirror fills into
+  "paper_trial_id": "<uuid>",       // optional paper_trial to mirror fills into
+  "risk": {"stop_pct": 0.05}        // optional; per-trade stop distance (0 < x < 1)
 }
 ```
 
@@ -96,9 +97,18 @@ Cycle / 一轮流程:
    (``autopilot_order.paper_recorded_at`` marks the write). Only a terminal
    ``filled`` row is recorded; partial fills are not written until filled. A
    BUY opens a long position, a SELL closes the oldest open long position for
-   the symbol (whole position, fee 0, sync time, fill price from
-   ``dealt_avg_price`` else the order price; ``new_risk`` stays None so L4
-   reports it missing rather than zero). A SELL with no open paper position
+   the symbol (whole position, sync time, fill price from
+   ``dealt_avg_price`` else the order price). Fees are never written as 0:
+   a broker row carrying ``total_fee``/``fee`` marks ``fee_source="actual"``;
+   otherwise ``validation.fees.compute_fee`` estimates the Futu schedule
+   (``fee_source="estimated"``) from fill price x quantity. Every SELL computes
+   its closing fee the same way, and ``paper_trials.record_close`` recomputes
+   ``net_return`` after both legs' fees. When the order's autopilot config has
+   ``risk.stop_pct``, a BUY also records ``stop_price = entry * (1 - stop_pct)``
+   and ``new_risk = entry * qty * stop_pct / total_capital`` (fraction of
+   account equity, the L4 contract). Without ``risk.stop_pct`` no stop is
+   invented: ``new_risk`` stays None so L4 reports it missing, never a pass.
+   A SELL with no open paper position
    (a legacy holding) writes no trade: it is marked ``paper_skipped_at``
    with a ``legacy_close`` note in ``error`` and never retried. The trial is
    ``paper_trial_id`` from the config, or the owner's running
@@ -117,6 +127,11 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from typing import Any
 
+from src.packs.finance.validation.fees import (
+    DEFAULT_FEE_SCHEDULE,
+    FeeMode,
+    compute_fee,
+)
 from src.server.services import allocation, autopilot_risk, policy_evaluator, rotation
 from src.server.services.brokerage_orders.futu import _status as futu_status
 
@@ -147,6 +162,8 @@ BLOCKING_STATES = (
     "outcome_unknown",
 )
 _MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+#: Futu option codes: `<underlying><YYMMDD><C|P><strike>` (e.g. US.AAPL250117C00200000).
+_OPTION_CODE_RE = re.compile(r"^[A-Z0-9]{1,15}\d{6}[CP]\d+(?:\.\d+)?$")
 #: Days of broker order history ``reconcile_order`` searches.
 RECONCILE_LOOKBACK_DAYS = 7
 #: Waits before retrying a submit whose broker dedupe scan hit Futu's order
@@ -167,6 +184,7 @@ _CONFIG_KEYS = frozenset(
         "allocation_config",
         "holdings",
         "paper_trial_id",
+        "risk",
     }
 )
 _REQUIRED_KEYS = ("enabled", "account_id", "symbols", "total_capital", "lot_size")
@@ -340,6 +358,24 @@ def validate_config(config: Any) -> dict[str, Any]:
         except (ValueError, AttributeError):
             raise AutopilotInvalid("paper_trial_id must be a UUID") from None
 
+    raw_risk = config.get("risk")
+    risk: dict[str, float] | None = None
+    if raw_risk is not None:
+        if not isinstance(raw_risk, Mapping):
+            raise AutopilotInvalid("risk must be an object")
+        unknown_risk = sorted(set(raw_risk) - {"stop_pct"})
+        if unknown_risk:
+            raise AutopilotInvalid(f"unknown risk keys: {unknown_risk}")
+        if "stop_pct" not in raw_risk:
+            raise AutopilotInvalid("risk.stop_pct is required when risk is set")
+        stop_pct = raw_risk["stop_pct"]
+        if isinstance(stop_pct, bool) or not isinstance(stop_pct, (int, float)):
+            raise AutopilotInvalid("risk.stop_pct must be a number")
+        stop_pct = float(stop_pct)
+        if not math.isfinite(stop_pct) or not 0 < stop_pct < 1:
+            raise AutopilotInvalid("risk.stop_pct must be in (0, 1)")
+        risk = {"stop_pct": stop_pct}
+
     return {
         "enabled": enabled,
         "trd_env": trd_env,
@@ -353,6 +389,7 @@ def validate_config(config: Any) -> dict[str, Any]:
         "allocation_config": allocation_config,
         "holdings": holdings,
         "paper_trial_id": paper_trial_id,
+        "risk": risk,
     }
 
 
@@ -618,6 +655,92 @@ def _dealt_price(row: Mapping[str, Any]) -> float | None:
     return number if math.isfinite(number) and number > 0 else None
 
 
+def _dealt_fee(row: Mapping[str, Any]) -> float | None:
+    """Broker-reported fee on a fill row, when the venue supplies one."""
+    for key in ("total_fee", "dealt_fee", "fee", "fees"):
+        value = row.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number) and number >= 0:
+            return number
+    return None
+
+
+def _instrument_of(code: Any) -> str:
+    """``option`` for a Futu option code, else ``stock``."""
+    symbol = str(code or "").strip().upper()
+    if "." in symbol:
+        prefix, rest = symbol.split(".", 1)
+        symbol = rest if prefix in ("HK", "US") else prefix if rest in ("HK", "US") else symbol
+    return "option" if _OPTION_CODE_RE.match(symbol) else "stock"
+
+
+def _fill_fee(
+    order: Mapping[str, Any],
+    price: float,
+    qty: float,
+    actual_fee: float | None,
+) -> tuple[float | None, str | None]:
+    """Fee and its source for one fill leg; never an invented zero.
+
+    Returns ``(None, None)`` when the fee cannot be determined (a market with
+    no fee schedule and no broker-reported fee) so the caller can skip once.
+    """
+    if actual_fee is not None:
+        return float(actual_fee), FeeMode.ACTUAL.value
+    market = str(order.get("market") or "").strip().upper()
+    if market not in ("HK", "US"):
+        return None, None
+    side = "buy" if order["side"] == "BUY" else "sell"
+    breakdown = compute_fee(
+        DEFAULT_FEE_SCHEDULE,
+        market=market,
+        instrument=_instrument_of(order.get("symbol") or order.get("code")),
+        side=side,
+        price=price,
+        quantity=qty,
+        mode=FeeMode.ESTIMATED,
+    )
+    return float(breakdown.total), FeeMode.ESTIMATED.value
+
+
+def _open_risk(
+    config: Mapping[str, Any] | None, price: float, qty: float
+) -> tuple[float | None, float | None]:
+    """(stop_price, new_risk) from ``config.risk.stop_pct``; None without it.
+
+    ``new_risk`` is the fraction of account equity at risk
+    (``price * qty * stop_pct / total_capital``), the L4 gate contract.
+    """
+    if not config:
+        return None, None
+    stop_pct = (config.get("risk") or {}).get("stop_pct")
+    equity = config.get("total_capital")
+    if stop_pct is None or not equity:
+        return None, None
+    stop_pct_f, equity_f = float(stop_pct), float(equity)
+    if equity_f <= 0 or qty <= 0:
+        return None, None
+    return (
+        price * (1.0 - stop_pct_f),
+        (price * qty * stop_pct_f) / equity_f,
+    )
+
+
+def _config_for_order(
+    order: Mapping[str, Any], configs: Sequence[Mapping[str, Any]] | None
+) -> Mapping[str, Any] | None:
+    account = str(order.get("account_id") or "")
+    for cfg in configs or ():
+        if str(cfg.get("account_id") or "") == account:
+            return cfg
+    return None
+
+
 async def _resolve_paper_trial(
     owner_id: str,
     *,
@@ -655,6 +778,8 @@ async def _record_fill_in_paper(
     fill_price: float | None = None,
     paper_trial_id: str | None = None,
     symbols: Sequence[str] | None = None,
+    config: Mapping[str, Any] | None = None,
+    actual_fee: float | None = None,
 ) -> None:
     """Mirror one terminal filled autopilot order into the paper-trial ledger.
 
@@ -675,6 +800,21 @@ async def _record_fill_in_paper(
         if qty <= 0:
             raise paper.PaperTrialInvalid("filled quantity is missing")
         at = _now()
+        fees, fee_source = _fill_fee(order, price, qty, actual_fee)
+        if fees is None:
+            await db.update_order(
+                owner_id,
+                order["id"],
+                from_states=("filled",),
+                values={
+                    "paper_skipped_at": at,
+                    "error": (
+                        f"paper_skipped: no fee source for market "
+                        f"{order.get('market')!r} (order {order['id']})"
+                    ),
+                },
+            )
+            return
         if order["side"] == "BUY":
             trial_id = await _resolve_paper_trial(
                 owner_id,
@@ -682,20 +822,21 @@ async def _record_fill_in_paper(
                 symbols=list(symbols) if symbols else [str(order["symbol"])],
                 account_id=str(order.get("account_id") or "") or None,
             )
-            # new_risk stays omitted (None): autopilot orders carry no stop, and
-            # L4 must report it missing rather than treat it as zero risk.
-            await paper.record_open(
-                owner_id,
-                trial_id,
-                {
-                    "symbol": order["symbol"],
-                    "market": order["market"],
-                    "side": "long",
-                    "qty": qty,
-                    "entry_price": price,
-                    "entry_time": at,
-                },
-            )
+            stop_price, new_risk = _open_risk(config, price, qty)
+            open_data: dict[str, Any] = {
+                "symbol": order["symbol"],
+                "market": order["market"],
+                "side": "long",
+                "qty": qty,
+                "entry_price": price,
+                "entry_time": at,
+                "fees": fees,
+                "fee_source": fee_source,
+            }
+            if stop_price is not None and new_risk is not None:
+                open_data["stop_price"] = stop_price
+                open_data["new_risk"] = new_risk
+            await paper.record_open(owner_id, trial_id, open_data)
         else:
             # A SELL may close a legacy holding that has no paper position; do
             # not fabricate a trade, skip the writeback once with a marker so
@@ -740,6 +881,8 @@ async def _record_fill_in_paper(
                 {
                     "exit_price": price,
                     "exit_time": at,
+                    "fees": fees,
+                    "fee_source": fee_source,
                     "note": f"autopilot order {order['id']}",
                 },
             )
@@ -841,17 +984,24 @@ async def sync_broker_orders(
     db_module: Any | None = None,
     paper_trial_id: str | None = None,
     symbols: Sequence[str] | None = None,
+    configs: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Apply one cumulative broker snapshot per open order, never sum fills.
 
-    Filled orders are then mirrored into the paper-trial ledger once.
+    Filled orders are then mirrored into the paper-trial ledger once, with
+    fees from ``configs``-matched risk settings and broker-reported actual fees
+    when present.
     """
     db = db_module or _db()
+    if configs is not None:
+        configs = [validate_config(cfg) for cfg in configs]
     updated = []
     fill_prices: dict[str, float] = {}
+    fill_fees: dict[str, float] = {}
     for order in await db.orders_in_states(owner_id, _BROKER_STATES):
         best = None
         fill_price = None
+        fill_fee = None
         for row in broker_orders:
             broker_id = row.get("order_id") or row.get("order_id_ex")
             if not (
@@ -872,6 +1022,7 @@ async def sync_broker_orders(
             if best is None or candidate > best:
                 best = candidate
                 fill_price = _dealt_price(row)
+                fill_fee = _dealt_fee(row)
         if best is None:
             continue
         _, _, qty, state = best
@@ -887,6 +1038,8 @@ async def sync_broker_orders(
             updated.append(result)
             if state == "filled" and fill_price is not None:
                 fill_prices[result["id"]] = fill_price
+            if state == "filled" and fill_fee is not None:
+                fill_fees[result["id"]] = fill_fee
     for order in await db.filled_orders_unrecorded(owner_id):
         await _record_fill_in_paper(
             owner_id,
@@ -895,6 +1048,8 @@ async def sync_broker_orders(
             fill_price=fill_prices.get(order["id"]),
             paper_trial_id=paper_trial_id,
             symbols=symbols,
+            config=_config_for_order(order, configs),
+            actual_fee=fill_fees.get(order["id"]),
         )
     return updated
 
@@ -966,6 +1121,7 @@ async def sync_cycle(
                 db_module=db,
                 paper_trial_id=cfg.get("paper_trial_id"),
                 symbols=cfg["symbols"],
+                configs=[cfg],
             )
         if positions is not None:
             cfg["holdings"] = {}

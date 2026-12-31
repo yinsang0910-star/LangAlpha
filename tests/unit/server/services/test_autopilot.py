@@ -20,6 +20,7 @@ from src.server.app.autopilot import router
 from src.server.dependencies.principal import Principal, get_principal
 from src.server.services import autopilot as service
 from src.server.services import paper_trials as paper_service
+from src.packs.finance.validation.fees import compute_fee
 from src.server.services import policy_evaluator, private_assets, rotation as rotation_service
 
 pytestmark = pytest.mark.pack("finance")
@@ -534,6 +535,19 @@ def test_validate_config_normalizes_and_rejects_bad_shapes():
         service.validate_config({**CONFIG, "lot_size": {"US": 0}})
     with pytest.raises(service.AutopilotInvalid):
         service.validate_config({**CONFIG, "total_capital": 0})
+    assert cfg["risk"] is None
+    assert service.validate_config({**CONFIG, "risk": {"stop_pct": 0.05}})["risk"] == {
+        "stop_pct": 0.05
+    }
+    for bad_risk in (
+        {},
+        {"stop_pct": 0},
+        {"stop_pct": 1},
+        {"stop_pct": "0.05"},
+        {"stop_pct": 0.05, "extra": 1},
+    ):
+        with pytest.raises(service.AutopilotInvalid):
+            service.validate_config({**CONFIG, "risk": bad_risk})
 
 
 @pytest.mark.asyncio
@@ -1463,6 +1477,13 @@ async def test_filled_buy_opens_paper_position_once(env):
     assert (pos["symbol"], pos["market"], pos["side"]) == ("AAA.US", "US", "long")
     assert pos["qty"] == 20.0 and pos["entry_price"] == 9.5
     assert pos["new_risk"] is None and pos["status"] == "open"
+    open_fee = float(
+        compute_fee(
+            market="US", instrument="stock", side="buy", price=9.5, quantity=20
+        ).total
+    )
+    assert pos["fees"] == pytest.approx(open_fee) and pos["fees"] > 0
+    assert pos["fee_source"] == "estimated"
     assert env["db"].orders[order_id]["paper_recorded_at"] is not None
 
     # Replaying the same broker snapshot never writes a second position.
@@ -1512,12 +1533,222 @@ async def test_filled_sell_closes_paper_position_with_net_return(env):
     trades = await paper_db.list_trades(OWNER, trial_id)
     assert len(trades) == 1
     trade = trades[0]
-    assert trade["exit_price"] == 12.0 and trade["fees"] == 0.0
-    assert trade["net_return"] == pytest.approx(0.2)
+    open_fee = float(
+        compute_fee(
+            market="US", instrument="stock", side="buy", price=10.0, quantity=20
+        ).total
+    )
+    close_fee = float(
+        compute_fee(
+            market="US", instrument="stock", side="sell", price=12.0, quantity=20
+        ).total
+    )
+    assert trade["exit_price"] == 12.0
+    assert trade["fees"] == pytest.approx(open_fee + close_fee)
+    assert trade["fees"] > 0 and trade["fee_source"] == "estimated"
+    expected_net = (40.0 - open_fee - close_fee) / (10.0 * 20)
+    assert trade["net_return"] == pytest.approx(expected_net)
+    assert trade["net_return"] < 0.2
     assert sell_id in trade["note"]
     summary = await paper_service.summary(OWNER, trial_id)
     assert summary["closed_count"] == 1
-    assert summary["total_return"] == pytest.approx(0.2)
+    assert summary["total_return"] == pytest.approx(expected_net)
+
+
+def _fee(market: str, side: str, price: float, qty: float) -> float:
+    return float(
+        compute_fee(
+            market=market, instrument="stock", side=side, price=price, quantity=qty
+        ).total
+    )
+
+
+def _submitted_order(
+    order_id: str,
+    *,
+    symbol: str,
+    market: str,
+    side: str,
+    qty: float,
+    price: float,
+    futu_order_id: str,
+) -> dict:
+    return _order_row(
+        id=order_id,
+        owner_id=OWNER,
+        symbol=symbol,
+        market=market,
+        side=side,
+        qty=qty,
+        price=price,
+        state="submitted",
+        futu_order_id=futu_order_id,
+        idempotency_key=order_id,
+        dealt_qty=0,
+        action="enter" if side == "BUY" else "exit",
+        paper_recorded_at=None,
+        paper_skipped_at=None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("symbol", "market", "qty", "buy_price", "sell_price"),
+    [("AAA.US", "US", 20.0, 10.0, 12.0), ("HK.00700", "HK", 100.0, 10.0, 12.0)],
+)
+async def test_paper_writeback_fees_match_compute_fee_and_net_return(
+    env, symbol, market, qty, buy_price, sell_price
+):
+    db = env["db"]
+    buy_id, sell_id = str(uuid.uuid4()), str(uuid.uuid4())
+    db.orders[buy_id] = _submitted_order(
+        buy_id,
+        symbol=symbol,
+        market=market,
+        side="BUY",
+        qty=qty,
+        price=buy_price,
+        futu_order_id="FUTU-B",
+    )
+    await service.sync_broker_orders(
+        OWNER, [_fill_row("FUTU-B", "FILLED_ALL", qty, buy_price)]
+    )
+    paper_db = env["paper_db"]
+    trial_id = next(iter(paper_db.trials))
+    pos = (await paper_db.list_positions(OWNER, trial_id))[0]
+    open_fee = _fee(market, "buy", buy_price, qty)
+    assert open_fee > 0
+    assert pos["fees"] == pytest.approx(open_fee)
+    assert pos["fee_source"] == "estimated"
+
+    db.orders[sell_id] = _submitted_order(
+        sell_id,
+        symbol=symbol,
+        market=market,
+        side="SELL",
+        qty=qty,
+        price=sell_price,
+        futu_order_id="FUTU-S",
+    )
+    await service.sync_broker_orders(
+        OWNER, [_fill_row("FUTU-S", "FILLED_ALL", qty, sell_price)]
+    )
+    trade = (await paper_db.list_trades(OWNER, trial_id))[0]
+    close_fee = _fee(market, "sell", sell_price, qty)
+    assert trade["fees"] == pytest.approx(open_fee + close_fee)
+    assert trade["fee_source"] == "estimated"
+    gross = (sell_price - buy_price) * qty
+    expected = (gross - open_fee - close_fee) / (buy_price * qty)
+    assert trade["net_return"] == pytest.approx(expected)
+    assert trade["net_return"] < (sell_price - buy_price) / buy_price
+
+
+@pytest.mark.asyncio
+async def test_paper_writeback_prefers_actual_broker_fee(env):
+    db = env["db"]
+    buy_id = str(uuid.uuid4())
+    db.orders[buy_id] = _submitted_order(
+        buy_id,
+        symbol="AAA.US",
+        market="US",
+        side="BUY",
+        qty=20.0,
+        price=10.0,
+        futu_order_id="FUTU-B",
+    )
+    row = _fill_row("FUTU-B", "FILLED_ALL", 20.0, 10.0)
+    row["total_fee"] = 1.25
+    await service.sync_broker_orders(OWNER, [row])
+    trial_id = next(iter(env["paper_db"].trials))
+    pos = (await env["paper_db"].list_positions(OWNER, trial_id))[0]
+    assert pos["fees"] == pytest.approx(1.25)
+    assert pos["fee_source"] == "actual"
+
+
+def test_instrument_of_detects_option_codes():
+    assert service._instrument_of("US.AAPL250117C00200000") == "option"
+    assert service._instrument_of("HK.TCH250130P400000") == "option"
+    assert service._instrument_of("HK.00700") == "stock"
+    assert service._instrument_of("US.AAPL") == "stock"
+    assert service._instrument_of("US.BRK.B") == "stock"
+
+
+@pytest.mark.asyncio
+async def test_option_fill_uses_option_fee_schedule(env):
+    db = env["db"]
+    buy_id = str(uuid.uuid4())
+    symbol = "US.AAPL250117C00200000"
+    db.orders[buy_id] = _submitted_order(
+        buy_id,
+        symbol=symbol,
+        market="US",
+        side="BUY",
+        qty=1.0,
+        price=2.5,
+        futu_order_id="FUTU-OPT",
+    )
+    await service.sync_broker_orders(OWNER, [_fill_row("FUTU-OPT", "FILLED_ALL", 1.0, 2.5)])
+    trial_id = next(iter(env["paper_db"].trials))
+    pos = (await env["paper_db"].list_positions(OWNER, trial_id))[0]
+    expected = float(
+        compute_fee(
+            market="US", instrument="option", side="buy", price=2.5, quantity=1
+        ).total
+    )
+    stock_fee = _fee("US", "buy", 2.5, 1.0)
+    assert pos["fees"] == pytest.approx(expected) and expected > 0
+    assert pos["fees"] != pytest.approx(stock_fee)
+    assert pos["fee_source"] == "estimated"
+
+
+@pytest.mark.asyncio
+async def test_fill_in_unsupported_market_is_skipped_once_with_note(env):
+    db = env["db"]
+    buy_id = str(uuid.uuid4())
+    db.orders[buy_id] = _submitted_order(
+        buy_id,
+        symbol="JP.7203",
+        market="JP",
+        side="BUY",
+        qty=100.0,
+        price=2500.0,
+        futu_order_id="FUTU-JP",
+    )
+    rows = [_fill_row("FUTU-JP", "FILLED_ALL", 100.0, 2500.0)]
+    updated = await service.sync_broker_orders(OWNER, rows)
+    assert [o["state"] for o in updated] == ["filled"]
+    stored = db.orders[buy_id]
+    assert stored["paper_recorded_at"] is None
+    assert stored["paper_skipped_at"] is not None
+    assert "paper_skipped: no fee source" in stored["error"]
+    assert env["paper_db"].trials == {}
+    assert await service.sync_broker_orders(OWNER, rows) == []
+
+
+@pytest.mark.asyncio
+async def test_filled_buy_records_new_risk_from_stop_pct_config(env):
+    snaps, bars = universe()
+    cfg = {**CONFIG, "risk": {"stop_pct": 0.05}}
+    await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config=cfg,
+        adapter=FakeAdapter(),
+    )
+    await service.sync_broker_orders(
+        OWNER,
+        [_fill_row("FUTU-1", "FILLED_ALL", 20, 9.5)],
+        configs=[cfg],
+    )
+    trial_id = next(iter(env["paper_db"].trials))
+    pos = (await env["paper_db"].list_positions(OWNER, trial_id))[0]
+    assert pos["stop_price"] == pytest.approx(9.5 * 0.95)
+    # equity fraction: notional 190 * 5% / total_capital 1000 = 0.0095
+    assert pos["new_risk"] == pytest.approx(0.0095)
+    candidate = paper_service.build_candidate([pos], [])
+    assert candidate["open_positions"][0]["new_risk"] == pytest.approx(0.0095)
 
 
 @pytest.mark.asyncio
