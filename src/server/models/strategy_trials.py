@@ -15,10 +15,10 @@ class TrialCreateIn(BaseModel):
     symbols: list[str] = Field(min_length=1)
     start_date: date
     end_date: date
-    initial_capital: float = Field(default=100_000.0, gt=0)
+    initial_capital: float = Field(gt=0)
     fee_config: dict[str, Any] = Field(default_factory=dict)
-    slippage_bps: float = Field(default=0.0, ge=0)
-    impact_bps: float = Field(default=0.0, ge=0)
+    slippage_bps: float = Field(ge=0)
+    impact_bps: float = Field(ge=0)
     benchmark: str | None = Field(default=None, max_length=64)
 
 

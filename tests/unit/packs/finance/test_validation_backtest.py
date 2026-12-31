@@ -55,6 +55,43 @@ def make_paper() -> dict:
     }
 
 
+TREND_PARAMS = {
+    "ma_window": 20,
+    "lookback": 20,
+    "min_return": 0.03,
+    "band": None,
+    "arm_gain": 0.15,
+    "give_back": 0.05,
+    "stale_days": 10,
+    "stale_max_return": 0.02,
+    "target_weight": 1.0,
+    "lot_size": 1,
+    "min_holding_bars": 1,
+}
+BREAKOUT_PARAMS = {
+    "breakout_window": 20,
+    "volume_window": 20,
+    "volume_ratio": 1.5,
+    "stop_loss": 0.05,
+    "take_profit": 0.15,
+    "max_holding_days": 10,
+    "target_weight": 1.0,
+    "lot_size": 1,
+    "min_holding_bars": 1,
+}
+
+
+def run(bars, template, params=None, **kwargs):
+    """Explicit fixture params/capital/costs for the engine's required args."""
+    kwargs.setdefault("initial_capital", 100_000.0)
+    kwargs.setdefault("slippage_bps", 0.0)
+    kwargs.setdefault("impact_bps", 0.0)
+    base = {"trend": TREND_PARAMS, "breakout": BREAKOUT_PARAMS}.get(template)
+    if base is not None:
+        params = {**base, **(params or {})}
+    return run_backtest(bars, template, params, **kwargs)
+
+
 def index_of(bars: list[dict]) -> dict[str, int]:
     return {bar["time_key"]: i for i, bar in enumerate(bars)}
 
@@ -65,7 +102,7 @@ def index_of(bars: list[dict]) -> dict[str, int]:
 def test_trend_uptrend_profitable_t1_fill() -> None:
     closes = [100.0 * (1.01**i) for i in range(60)]
     bars = make_bars(closes)
-    result = run_backtest(bars, "trend", code="TEST.HK")
+    result = run(bars, "trend", code="TEST.HK")
     trades = result["trades"]
     assert trades
     assert result["metrics"]["total_return"] > 0
@@ -89,7 +126,7 @@ def test_trend_uptrend_profitable_t1_fill() -> None:
 
 def test_trend_falling_market_no_trade() -> None:
     bars = make_bars([100.0 * (0.99**i) for i in range(60)])
-    result = run_backtest(bars, "trend")
+    result = run(bars, "trend")
     assert result["trades"] == []
     assert result["metrics"]["n_trades"] == 0
     assert result["metrics"]["total_return"] == 0.0
@@ -99,7 +136,7 @@ def test_trend_falling_market_no_trade() -> None:
 def test_trend_trailing_stop_exits_profitable() -> None:
     closes = [100.0] * 20 + [104.0, 108.0, 112.0, 116.0, 120.0, 124.0] + [110.0, 108.0]
     bars = make_bars(closes)
-    result = run_backtest(bars, "trend")
+    result = run(bars, "trend")
     trades = result["trades"]
     assert trades
     assert trades[0]["exit_reason"] == "trailing_stop"
@@ -109,7 +146,7 @@ def test_trend_trailing_stop_exits_profitable() -> None:
 def test_trend_band_stop_loss() -> None:
     closes = [100.0] * 20 + [105.0, 110.25, 115.76, 98.0, 98.0]
     bars = make_bars(closes)
-    result = run_backtest(bars, "trend", {"band": 0.05})
+    result = run(bars, "trend", {"band": 0.05})
     trades = result["trades"]
     assert trades
     assert trades[0]["exit_reason"] == "stop_loss"
@@ -122,7 +159,7 @@ def test_trend_band_stop_loss() -> None:
 
 def test_breakout_flat_market_no_trade() -> None:
     bars = make_bars([100.0] * 40)
-    result = run_backtest(bars, "breakout")
+    result = run(bars, "breakout")
     assert result["trades"] == []
 
 
@@ -130,7 +167,7 @@ def test_breakout_entry_and_stop_loss() -> None:
     closes = [100.0] * 25 + [105.0, 105.0, 98.0, 98.0]
     volumes = [1_000_000.0] * 25 + [3_000_000.0, 1_000_000.0, 1_000_000.0, 1_000_000.0]
     bars = make_bars(closes, volumes=volumes)
-    result = run_backtest(bars, "breakout")
+    result = run(bars, "breakout")
     trades = result["trades"]
     assert len(trades) == 1
     trade = trades[0]
@@ -147,7 +184,7 @@ def test_breakout_entry_and_stop_loss() -> None:
 def test_future_bars_do_not_change_past_decisions() -> None:
     closes = [100.0 * (1.008**i) + (3.0 if i % 5 == 0 else 0.0) for i in range(80)]
     base_bars = make_bars(closes)
-    base = run_backtest(base_bars, "trend")
+    base = run(base_bars, "trend")
     cutoff = 69
 
     changed_bars = [dict(bar) for bar in base_bars]
@@ -159,7 +196,7 @@ def test_future_bars_do_not_change_past_decisions() -> None:
             "low": 1.0,
             "close": 1.0,
         }
-    changed = run_backtest(changed_bars, "trend")
+    changed = run(changed_bars, "trend")
 
     idx = index_of(base_bars)
     cutoff_key = base_bars[cutoff]["time_key"]
@@ -187,9 +224,9 @@ def test_future_bars_do_not_change_past_decisions() -> None:
 def test_time_key_must_be_strictly_increasing() -> None:
     bars = make_bars([100.0] * 5)
     with pytest.raises(ValueError, match="strictly increasing"):
-        run_backtest([bars[0], bars[0], *bars[1:]], "trend")
+        run([bars[0], bars[0], *bars[1:]], "trend")
     with pytest.raises(ValueError, match="strictly increasing"):
-        run_backtest(list(reversed(bars)), "trend")
+        run(list(reversed(bars)), "trend")
 
 
 # --------------------------------------------------------------------------- costs
@@ -197,7 +234,7 @@ def test_time_key_must_be_strictly_increasing() -> None:
 
 def test_fees_slippage_and_impact_match_schedule() -> None:
     bars = make_bars([100.0 * (1.01**i) for i in range(60)])
-    result = run_backtest(
+    result = run(
         bars,
         "trend",
         initial_capital=100_000.0,
@@ -245,7 +282,7 @@ def test_fees_slippage_and_impact_match_schedule() -> None:
 def test_candidate_runs_through_validation_gates() -> None:
     bars = make_bars([100.0 * (1.01**i) for i in range(60)])
     trials = stable_trials()
-    result = run_backtest(
+    result = run(
         bars,
         "trend",
         code="TEST.HK",
@@ -264,7 +301,7 @@ def test_candidate_runs_through_validation_gates() -> None:
     assert layers["passed"] is True
 
     # Without caller-supplied family / paper the gates report gaps, not errors.
-    bare = run_backtest(bars, "trend", code="TEST.HK")["candidate"]
+    bare = run(bars, "trend", code="TEST.HK")["candidate"]
     verdict = evaluate_layers(bare, {"L1": {"min_risk_groups": 1}})
     assert verdict["L0"]["passed"]
     # No benchmark supplied: L1 reports it missing instead of assuming 0.
@@ -278,6 +315,30 @@ def test_candidate_runs_through_validation_gates() -> None:
 def test_invalid_template_and_params_rejected() -> None:
     bars = make_bars([100.0] * 5)
     with pytest.raises(ValueError, match="unknown template"):
-        run_backtest(bars, "mean_reversion")
+        run(bars, "mean_reversion")
     with pytest.raises(ValueError, match="unknown params"):
-        run_backtest(bars, "trend", {"not_a_param": 1})
+        run(bars, "trend", {"not_a_param": 1})
+
+
+def test_params_and_cost_assumptions_are_required() -> None:
+    bars = make_bars([100.0] * 5)
+    with pytest.raises(ValueError, match="missing params"):
+        run_backtest(
+            bars,
+            "trend",
+            {"ma_window": 20},
+            initial_capital=100_000.0,
+            slippage_bps=0.0,
+            impact_bps=0.0,
+        )
+    with pytest.raises(ValueError, match="must be an object"):
+        run_backtest(
+            bars,
+            "trend",
+            None,
+            initial_capital=100_000.0,
+            slippage_bps=0.0,
+            impact_bps=0.0,
+        )
+    with pytest.raises(TypeError):
+        run_backtest(bars, "trend", TREND_PARAMS)

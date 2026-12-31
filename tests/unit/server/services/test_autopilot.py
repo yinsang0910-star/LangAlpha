@@ -67,6 +67,7 @@ CONFIG = {
     "symbols": ["AAA.US", "BBB.US", "CCC.US"],
     "total_capital": 1000.0,
     "lot_size": {"US": 10},
+    "order_type": "NORMAL",
     "rotation_config": ROTATION_CONFIG,
     "allocation_config": ALLOCATION_CONFIG,
 }
@@ -537,8 +538,10 @@ def test_validate_config_normalizes_and_rejects_bad_shapes():
     assert cfg["days"] == 90
     assert cfg["holdings"] == {}
 
-    without_env = {k: v for k, v in CONFIG.items() if k != "trd_env"}
-    assert service.validate_config(without_env)["trd_env"] == "SIMULATE"
+    for required in ("trd_env", "order_type"):
+        without = {k: v for k, v in CONFIG.items() if k != required}
+        with pytest.raises(service.AutopilotInvalid, match=required):
+            service.validate_config(without)
     with pytest.raises(service.AutopilotInvalid):
         service.validate_config({**CONFIG, "unknown_key": 1})
     with pytest.raises(service.AutopilotInvalid):

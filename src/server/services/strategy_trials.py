@@ -1,6 +1,9 @@
 """Strategy trial ledger: persist a trial, run it through the five-layer gates.
 
 A trial fixes a template, its params, symbols, date range and cost assumptions.
+``params``, ``initial_capital``, ``slippage_bps`` and ``impact_bps`` are all
+required and never defaulted: a missing template parameter or cost assumption
+is refused instead of filled with a code-side value.
 ``run_trial`` loads daily bars (an injected ``bars_provider`` or the local
 Futu history store), runs ``backtest.run_backtest``, builds a gate candidate
 from the result and the run's family history, evaluates the five layers with
@@ -44,7 +47,7 @@ from src.packs.finance.validation import (
     merge_config,
     run_backtest,
 )
-from src.packs.finance.validation.backtest import TEMPLATE_DEFAULTS
+from src.packs.finance.validation.backtest import TEMPLATE_PARAMS
 
 GATE_POLICY_SCOPE = {"validation": "gates"}
 #: Layer gaps that mean "input data is not there", not "the strategy failed".
@@ -238,14 +241,21 @@ def _normalize_symbols(symbols: Any) -> list[str]:
 
 
 def _validate_params(template: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
-    if template not in TEMPLATE_DEFAULTS:
+    if template not in TEMPLATE_PARAMS:
         raise TrialInvalid(
-            f"unknown template {template!r}; expected one of {sorted(TEMPLATE_DEFAULTS)}"
+            f"unknown template {template!r}; expected one of {sorted(TEMPLATE_PARAMS)}"
         )
-    params = dict(params or {})
-    unknown = sorted(set(params) - set(TEMPLATE_DEFAULTS[template]))
+    if params is None:
+        params = {}
+    if not isinstance(params, Mapping):
+        raise TrialInvalid("params must be an object")
+    params = dict(params)
+    unknown = sorted(set(params) - TEMPLATE_PARAMS[template])
     if unknown:
         raise TrialInvalid(f"unknown params for template {template!r}: {unknown}")
+    missing = sorted(TEMPLATE_PARAMS[template] - set(params))
+    if missing:
+        raise TrialInvalid(f"missing params for template {template!r}: {missing}")
     return params
 
 
@@ -283,11 +293,14 @@ async def create_trial(
         benchmark = str(raw_benchmark).strip()
         if len(benchmark) > 64:
             raise TrialInvalid("benchmark must be at most 64 characters")
-    initial_capital = _check_fee_bps(data.get("initial_capital", 100_000.0), "initial_capital")
+    for required in ("initial_capital", "slippage_bps", "impact_bps"):
+        if data.get(required) is None:
+            raise TrialInvalid(f"{required} is required")
+    initial_capital = _check_fee_bps(data["initial_capital"], "initial_capital")
     if initial_capital <= 0:
         raise TrialInvalid("initial_capital must be > 0")
-    slippage_bps = _check_fee_bps(data.get("slippage_bps", 0.0), "slippage_bps")
-    impact_bps = _check_fee_bps(data.get("impact_bps", 0.0), "impact_bps")
+    slippage_bps = _check_fee_bps(data["slippage_bps"], "slippage_bps")
+    impact_bps = _check_fee_bps(data["impact_bps"], "impact_bps")
     fee_config = data.get("fee_config") or {}
     if not isinstance(fee_config, Mapping):
         raise TrialInvalid("fee_config must be an object")

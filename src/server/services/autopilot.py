@@ -37,12 +37,12 @@ Config shape / 配置形状 (unknown keys rejected; all required unless noted):
 ```json
 {
   "enabled": true,                  // false -> cycle records a skipped run
-  "trd_env": "SIMULATE",            // optional, default "SIMULATE"; "SIMULATE"|"REAL"
+  "trd_env": "SIMULATE",            // required; "SIMULATE"|"REAL", never defaulted
   "account_id": "90000001",         // Futu account id, int-convertible
   "symbols": ["HK.00700", "US.AAPL"],
   "total_capital": 100000,          // > 0, passed to allocation as total_capital
   "lot_size": {"HK": 100, "US": 1}, // per-market board lot, positive ints
-  "order_type": "NORMAL",           // optional, default "NORMAL"
+  "order_type": "NORMAL",           // required; never defaulted
   "days": 90,                       // optional bar lookback for the CLI, default 90
   "rotation_config": { ... },       // optional; else owner's rotation config asset
   "allocation_config": { ... },     // optional; else owner's allocation config asset
@@ -190,7 +190,15 @@ _CONFIG_KEYS = frozenset(
         "risk",
     }
 )
-_REQUIRED_KEYS = ("enabled", "account_id", "symbols", "total_capital", "lot_size")
+_REQUIRED_KEYS = (
+    "enabled",
+    "trd_env",
+    "account_id",
+    "symbols",
+    "total_capital",
+    "lot_size",
+    "order_type",
+)
 
 
 class AutopilotError(Exception):
@@ -275,7 +283,7 @@ def validate_config(config: Any) -> dict[str, Any]:
     if not isinstance(enabled, bool):
         raise AutopilotInvalid("enabled must be true or false")
 
-    trd_env = config.get("trd_env", "SIMULATE")
+    trd_env = config["trd_env"]
     if not isinstance(trd_env, str) or trd_env.strip().upper() not in TRD_ENVS:
         raise AutopilotInvalid(f"trd_env must be one of {list(TRD_ENVS)}")
     trd_env = trd_env.strip().upper()
@@ -314,7 +322,7 @@ def validate_config(config: Any) -> dict[str, Any]:
             raise AutopilotInvalid(f"lot_size.{market} must be an integer >= 1")
         lot_size[market.strip().upper()] = lot
 
-    order_type = config.get("order_type", "NORMAL")
+    order_type = config["order_type"]
     if not isinstance(order_type, str) or not order_type.strip():
         raise AutopilotInvalid("order_type must be a non-empty string")
     order_type = order_type.strip().upper()
@@ -506,10 +514,15 @@ def _apply_risk(
     if fresh:
         # Reuse the rotation-exit sizing (lot floor, capped by holdings, no
         # snapshot -> skipped) so risk SELLs follow the exact same path.
+        snapshots_by_code = {
+            str(row["code"]).strip(): row
+            for row in snapshots
+            if isinstance(row, Mapping) and row.get("code") is not None
+        }
         risk_intents, risk_skipped = _intents(
             cfg=cfg,
             rotation_items=[{"action": "exit", "code": e["symbol"]} for e in fresh],
-            snapshots=snapshots,
+            snapshots_by_code=snapshots_by_code,
             per_position_budget=None,
         )
         intents.extend(risk_intents)

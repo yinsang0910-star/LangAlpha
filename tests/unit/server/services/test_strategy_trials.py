@@ -39,6 +39,19 @@ PAPER = {
     "closed_trades": [0.01],
     "oos_returns": [0.01],
 }
+TREND_PARAMS = {
+    "ma_window": 20,
+    "lookback": 20,
+    "min_return": 0.03,
+    "band": None,
+    "arm_gain": 0.15,
+    "give_back": 0.05,
+    "stale_days": 10,
+    "stale_max_return": 0.02,
+    "target_weight": 1.0,
+    "lot_size": 1,
+    "min_holding_bars": 1,
+}
 
 
 class FakeDb:
@@ -209,11 +222,13 @@ def trial_in(**overrides) -> dict:
     data = {
         "name": "trend trial",
         "template": "trend",
-        "params": {"ma_window": 20, "lookback": 20, "min_return": 0.03},
+        "params": dict(TREND_PARAMS),
         "symbols": ["TEST.HK"],
         "start_date": date(2026, 1, 2),
         "end_date": date(2026, 6, 30),
         "initial_capital": 100_000.0,
+        "slippage_bps": 0.0,
+        "impact_bps": 0.0,
     }
     data.update(overrides)
     return data
@@ -237,7 +252,8 @@ async def test_create_get_list_and_family_grouping():
     db = FakeDb()
     a = await service.create_trial(OWNER, trial_in(), db_module=db)
     b = await service.create_trial(
-        OWNER, trial_in(name="same family", params={"min_return": 0.05}), db_module=db
+        OWNER, trial_in(name="same family", params={**TREND_PARAMS, "min_return": 0.05}),
+        db_module=db
     )
     c = await service.create_trial(
         OWNER,
@@ -269,6 +285,8 @@ async def test_create_validates_input():
     for bad in (
         trial_in(template="nope"),
         trial_in(params={"unknown": 1}),
+        trial_in(params={k: v for k, v in TREND_PARAMS.items() if k != "band"}),
+        trial_in(params={}),
         trial_in(symbols=[]),
         trial_in(start_date=date(2026, 6, 1), end_date=date(2026, 1, 1)),
         trial_in(initial_capital=0),
@@ -277,6 +295,37 @@ async def test_create_validates_input():
     ):
         with pytest.raises(service.TrialInvalid):
             await service.create_trial(OWNER, bad, db_module=db)
+
+    for required in ("initial_capital", "slippage_bps", "impact_bps"):
+        missing = trial_in()
+        missing.pop(required)
+        with pytest.raises(service.TrialInvalid, match=required):
+            await service.create_trial(OWNER, missing, db_module=db)
+
+
+@pytest.mark.asyncio
+async def test_load_gate_config_reads_private_asset_and_newer_wins(monkeypatch):
+    async def active(owner_id, *, as_of=None, scope=None):
+        assert scope == service.GATE_POLICY_SCOPE
+        # active_policies is newest first; the newer asset overrides the older
+        # and an older layer that fails validation (confidence > 1) is skipped.
+        return [
+            {"structured": {"L4": {"max_parallel_positions": 7}, "L1": {"confidence": 0.9}}},
+            {"structured": {"L4": {"max_parallel_positions": 4}, "L1": {"confidence": 1.5}}},
+        ]
+
+    monkeypatch.setattr(
+        "src.server.services.private_assets.active_policies", active
+    )
+    overrides = await service.load_gate_config(OWNER)
+    # newer asset wins per key; unknown layer keys are dropped; invalid layers skip
+    assert overrides == {"L4": {"max_parallel_positions": 7}, "L1": {"confidence": 0.9}}
+    from src.packs.finance.validation import merge_config
+
+    merged = merge_config(overrides)
+    assert merged["L4"]["max_parallel_positions"] == 7
+    assert merged["L4"]["max_new_risk_per_position"] == 0.005  # untouched default
+    assert merged["L1"]["confidence"] == 0.9
 
 
 def test_fee_schedule_from_config_builds_and_validates():
@@ -596,10 +645,13 @@ async def test_api_routes_scope_to_owner_and_map_errors(api_app, monkeypatch):
             json={
                 "name": "t",
                 "template": "trend",
-                "params": {},
+                "params": TREND_PARAMS,
                 "symbols": ["TEST.HK"],
                 "start_date": "2026-01-02",
                 "end_date": "2026-06-30",
+                "initial_capital": 100_000.0,
+                "slippage_bps": 0.0,
+                "impact_bps": 0.0,
             },
         )
         assert created.status_code == 200
@@ -636,9 +688,13 @@ async def test_api_routes_scope_to_owner_and_map_errors(api_app, monkeypatch):
             json={
                 "name": "t",
                 "template": "nope",
+                "params": TREND_PARAMS,
                 "symbols": ["TEST.HK"],
                 "start_date": "2026-01-02",
                 "end_date": "2026-06-30",
+                "initial_capital": 100_000.0,
+                "slippage_bps": 0.0,
+                "impact_bps": 0.0,
             },
         )
         assert bad.status_code == 422
@@ -657,9 +713,13 @@ async def test_api_routes_scope_to_owner_and_map_errors(api_app, monkeypatch):
             json={
                 "name": "t",
                 "template": "trend",
+                "params": TREND_PARAMS,
                 "symbols": ["TEST.HK"],
                 "start_date": "2026-01-02",
                 "end_date": "2026-06-30",
+                "initial_capital": 100_000.0,
+                "slippage_bps": 0.0,
+                "impact_bps": 0.0,
             },
         )
         assert refused_create.status_code == 403
