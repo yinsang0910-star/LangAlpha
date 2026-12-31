@@ -17,7 +17,6 @@ const SRC = path.resolve(__dirname, '..');
 
 /** Spellings that never follow the name, each with why. */
 const KEEPS: Record<string, [count: number, why: string]> = {
-  'config/brand.ts': [1, 'the default name itself'],
   'lib/providerLabels.ts': [2, '"LangAlpha Data", a data source\'s own name'],
   'packs/finance/locales/marketView/en-US.json': [1, '"LangAlpha Data", a data source\'s own name'],
   'packs/finance/locales/marketView/zh-CN.json': [1, '"LangAlpha Data", a data source\'s own name'],

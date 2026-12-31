@@ -16,13 +16,13 @@ describe('the brand module', () => {
     vi.resetModules();
   });
 
-  it('reads the build variable, and is LangAlpha without one', async () => {
+  it('reads the build variable, and is Aodink without one', async () => {
     vi.stubEnv('VITE_BRAND_NAME', 'Acme');
     vi.resetModules();
     expect((await import('@/config/brand')).BRAND_NAME).toBe('Acme');
     vi.stubEnv('VITE_BRAND_NAME', '');
     vi.resetModules();
-    expect((await import('@/config/brand')).BRAND_NAME).toBe('LangAlpha');
+    expect((await import('@/config/brand')).BRAND_NAME).toBe('Aodink');
   });
 
   it('is what the app instance fills {{brand}} with', () => {

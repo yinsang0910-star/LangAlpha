@@ -85,8 +85,6 @@ const DesktopMenubar = React.lazy(withCopy(() => import('./pages/DesktopMenubar/
   'settings', ...__PACK_COPY_MENUBAR__,
 ]));
 const ResetPassword = React.lazy(() => import('./pages/Login/ResetPassword'));
-// Aodink 中文工作台：独立外壳，登录后从 /aodink 进入。
-const AodinkWorkbench = React.lazy(withCopy(() => import('./pages/Aodink/AodinkWorkbench'), ['aodink']));
 
 /** How long a callback may sit holding neither a session nor a stated reason
  *  before it is called a failure. What it waits on is the `?code=` exchange the
@@ -630,18 +628,6 @@ function App() {
         <Suspense fallback={null}>
           <DesktopMenubar />
         </Suspense>
-      } />
-      {/* Aodink 中文工作台：沿用同一套登录守卫，独立于主应用外壳。 */}
-      <Route path="/aodink/*" element={
-        isLoggedIn ? (
-          <SuspendedGate>
-            <Suspense fallback={<PageLoading />}>
-              <AodinkWorkbench />
-            </Suspense>
-          </SuspendedGate>
-        ) : (
-          <SignedOutRedirect left={wasLoggedIn} />
-        )
       } />
       {/* The pages packs serve signed in or out (`ShellPart.publicPages`). */}
       {packPublicRoutes}
