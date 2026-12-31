@@ -494,7 +494,12 @@ def env(monkeypatch):
     async def fake_policies(owner_id: str, as_of):
         return list(policies)
 
+    async def no_risk_assets(owner_id: str, **kwargs):
+        return []
+
     monkeypatch.setattr(policy_evaluator, "_load_policies", fake_policies)
+    # No risk limits asset unless a test provides one.
+    monkeypatch.setattr(private_assets, "active_policies", no_risk_assets)
     return {
         "db": db,
         "rotation_db": rotation_db,

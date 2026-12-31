@@ -188,6 +188,27 @@ async def account_belongs_to_other_owner(
         return bool(row and row[0])
 
 
+async def snapshot_equity_series(
+    owner_id: str, acc_id: int, trd_env: str | None = None, *, limit: int = 500
+) -> list[dict[str, Any]]:
+    """Recorded ``total_assets`` points (oldest first) for drawdown tracking."""
+    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT observed_at AS date, total_assets AS equity
+            FROM broker_snapshot
+            WHERE owner_id = %s AND acc_id = %s
+              AND (%s::text IS NULL OR trd_env = %s)
+              AND total_assets IS NOT NULL
+            ORDER BY observed_at DESC, snapshot_id DESC
+            LIMIT %s
+            """,
+            (owner_id, acc_id, trd_env, trd_env, limit),
+        )
+        rows = await cur.fetchall()
+    return list(reversed(rows))
+
+
 async def list_snapshot_positions(
     owner_id: str, snapshot_id: int
 ) -> list[dict[str, Any]]:

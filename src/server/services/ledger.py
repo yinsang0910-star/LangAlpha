@@ -776,6 +776,19 @@ async def latest_positions(
     )
 
 
+async def equity_series(
+    owner_id: str,
+    acc_id: int,
+    trd_env: str | None = None,
+    *,
+    limit: int = 500,
+    db_module: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Recorded account equity points (oldest first), for drawdown limits."""
+    db = db_module or _db()
+    return await db.snapshot_equity_series(owner_id, acc_id, trd_env, limit=limit)
+
+
 async def list_orders(
     owner_id: str,
     acc_id: int,

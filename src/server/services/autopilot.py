@@ -61,6 +61,17 @@ Cycle / 一轮流程:
    non-positive qty is skipped with a reason, not ordered.
 4. Skip ``exit`` without a holding. Otherwise qty is ``floor(holding / lot) * lot`` (SELL, never above
    the holding).
+4b. Runtime risk overlay (``autopilot_risk``): the owner's active private
+   asset with scope ``{"risk": "limits"}`` (or an explicit ``risk_config``)
+   may trigger SELL intents for held symbols (stop loss / take profit / max
+   holding days) and skip new BUY intents (daily / max drawdown; max drawdown
+   with ``max_drawdown_halt_all`` also skips SELLs). It is applied after
+   ``_intents`` and before order creation: risk SELLs go through the same
+   sizing and blocking path (an existing rotation exit for the symbol wins,
+   no duplicate), skipped intents and the verdict land in
+   ``summary.skipped_intents`` / ``summary.risk``. No config or empty config
+   records ``summary.risk.status = "unconfigured"`` and changes nothing; no
+   denied state is invented. ``policy_evaluator`` still runs as before.
 5. Before creating an order the cycle applies direction-aware blocking:
    ``enter`` (BUY) is skipped when the symbol is already in ``holdings`` or
    the owner has any blocking order for that symbol (either side, state in
@@ -106,7 +117,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from typing import Any
 
-from src.server.services import allocation, policy_evaluator, rotation
+from src.server.services import allocation, autopilot_risk, policy_evaluator, rotation
 from src.server.services.brokerage_orders.futu import _status as futu_status
 
 CONFIG_SCOPE = {"autopilot": "config"}
@@ -395,6 +406,77 @@ async def load_config(owner_id: str, *, as_of: datetime | None = None) -> dict[s
 # -- cycle ------------------------------------------------------------------
 
 
+_UNSET = object()
+
+
+def _apply_risk(
+    *,
+    cfg: Mapping[str, Any],
+    intents: list[dict[str, Any]],
+    skipped: list[dict[str, Any]],
+    risk: Mapping[str, Any],
+    snapshots: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Overlay risk verdicts on rotation intents (no order states involved)."""
+    if risk["block_all"]:
+        reason = "risk: " + "; ".join(risk["block_all"])
+        for intent in intents:
+            skipped.append(
+                {
+                    "symbol": intent["symbol"],
+                    "action": intent["action"],
+                    "reason": reason,
+                }
+            )
+        return [], skipped, []
+    if risk["block_opens"]:
+        reason = "risk: " + "; ".join(risk["block_opens"])
+        kept: list[dict[str, Any]] = []
+        for intent in intents:
+            if intent["side"] == "BUY":
+                skipped.append(
+                    {
+                        "symbol": intent["symbol"],
+                        "action": intent["action"],
+                        "reason": reason,
+                    }
+                )
+            else:
+                kept.append(intent)
+        intents = kept
+    sold = {
+        str(intent["symbol"]).strip().upper()
+        for intent in intents
+        if intent["side"] == "SELL"
+    }
+    fresh: list[dict[str, Any]] = []
+    deduped: list[dict[str, Any]] = []
+    for exit_signal in risk["exits"]:
+        symbol = str(exit_signal["symbol"]).strip().upper()
+        if symbol in sold:
+            deduped.append(
+                {
+                    "symbol": exit_signal["symbol"],
+                    "reason": exit_signal["reason"],
+                    "note": "already exiting from rotation",
+                }
+            )
+        else:
+            fresh.append(exit_signal)
+    if fresh:
+        # Reuse the rotation-exit sizing (lot floor, capped by holdings, no
+        # snapshot -> skipped) so risk SELLs follow the exact same path.
+        risk_intents, risk_skipped = _intents(
+            cfg=cfg,
+            rotation_items=[{"action": "exit", "code": e["symbol"]} for e in fresh],
+            snapshots=snapshots,
+            per_position_budget=None,
+        )
+        intents.extend(risk_intents)
+        skipped.extend(risk_skipped)
+    return intents, skipped, deduped
+
+
 def _parse_date(value: Any) -> date:
     if isinstance(value, datetime):
         return value.date()
@@ -429,6 +511,15 @@ def _lots(amount: float, price: float, lot: int) -> float:
         Decimal(str(amount)) / Decimal(str(price)) / Decimal(lot)
     ).to_integral_value(rounding=ROUND_FLOOR)
     return float(lots) * lot
+
+
+async def _load_equity_series(
+    owner_id: str, account_id: str, trd_env: str
+) -> list[dict[str, Any]]:
+    """Recorded account equity points for the risk overlay's drawdown rules."""
+    from src.server.services import ledger
+
+    return await ledger.equity_series(owner_id, int(account_id), trd_env)
 
 
 def _futu_order_id(orders: Any) -> str | None:
@@ -821,12 +912,20 @@ async def sync_cycle(
     trigger: str = "manual",
     adapter: Any | None = None,
     db_module: Any | None = None,
+    risk_config: Mapping[str, Any] | None | object = _UNSET,
+    equity_series: Sequence[Mapping[str, Any]] | None = None,
+    position_entries: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one rotation -> allocation -> policy -> execution cycle.
 
     Returns ``{"run", "orders", "rotation_run", "summary"}``. ``place=False``
     is the dry-run: allowed orders land in the non-blocking ``dry_run`` state
-    and no adapter is called.
+    and no adapter is called. ``risk_config`` defaults to the owner's risk
+    limits asset; pass ``None`` or ``{}`` to disable the risk overlay, or a
+    mapping to apply it directly. ``positions`` supply ``cost_price`` (and
+    optional ``opened_at``); ``position_entries`` / ``equity_series`` are the
+    injection points for entries and equity history (see
+    ``autopilot_risk``).
     """
     db = db_module or _db()
     cfg = validate_config(config if config is not None else await load_config(owner_id))
@@ -916,6 +1015,54 @@ async def sync_cycle(
             per_position_budget=per_position_budget,
         )
         summary["skipped_intents"] = skipped
+
+        risk_positions = (
+            list(positions)
+            if positions is not None
+            else [
+                {"code": code, "qty": qty}
+                for code, qty in holdings.items()
+                if qty > 0
+            ]
+        )
+        risk_cfg = (
+            await autopilot_risk.load_risk_config(owner_id, as_of=as_of_date)
+            if risk_config is _UNSET
+            else risk_config
+        )
+        if (
+            equity_series is None
+            and isinstance(risk_cfg, Mapping)
+            and (risk_cfg.get("daily_drawdown_pct") or risk_cfg.get("max_drawdown_pct"))
+        ):
+            equity_series = await _load_equity_series(
+                owner_id, cfg["account_id"], cfg["trd_env"]
+            )
+        risk = autopilot_risk.evaluate(
+            config=risk_cfg,
+            positions=risk_positions,
+            snapshots=snapshots,
+            as_of=as_of_date,
+            equity_series=equity_series,
+            position_entries=position_entries,
+        )
+        summary["risk"] = {
+            "status": risk["status"],
+            "notes": risk["notes"],
+            "exits": risk["exits"],
+            "block_opens": risk["block_opens"],
+            "block_all": risk["block_all"],
+            "deduped": [],
+        }
+        if risk["status"] == "active":
+            intents, skipped, risk["deduped"] = _apply_risk(
+                cfg=cfg,
+                intents=intents,
+                skipped=skipped,
+                risk=risk,
+                snapshots=snapshots,
+            )
+            summary["risk"]["deduped"] = risk["deduped"]
 
         for intent in intents:
             if intent["action"] == "enter" and float(
