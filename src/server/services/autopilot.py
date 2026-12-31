@@ -295,12 +295,18 @@ def validate_config(config: Any) -> dict[str, Any]:
     if rotation_config is not None:
         if not isinstance(rotation_config, Mapping):
             raise AutopilotInvalid("rotation_config must be an object")
-        rotation_config = rotation.validate_config(rotation_config)
+        try:
+            rotation_config = rotation.validate_config(rotation_config)
+        except rotation.RotationInvalid as exc:
+            raise AutopilotInvalid(f"rotation_config invalid: {exc}") from None
     allocation_config = config.get("allocation_config")
     if allocation_config is not None:
         if not isinstance(allocation_config, Mapping):
             raise AutopilotInvalid("allocation_config must be an object")
-        allocation_config = allocation.validate_config(allocation_config)
+        try:
+            allocation_config = allocation.validate_config(allocation_config)
+        except allocation.AllocationInvalid as exc:
+            raise AutopilotInvalid(f"allocation_config invalid: {exc}") from None
 
     raw_holdings = config.get("holdings", {})
     if not isinstance(raw_holdings, Mapping):

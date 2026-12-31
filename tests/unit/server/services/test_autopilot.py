@@ -1602,6 +1602,61 @@ async def test_load_configs_skips_invalid_config_and_keeps_valid_ones(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_validate_config_wraps_nested_rotation_and_allocation_errors():
+    bad_rotation = {**CONFIG, "rotation_config": {"universe": {}}}
+    with pytest.raises(service.AutopilotInvalid) as err:
+        service.validate_config(bad_rotation)
+    assert "rotation_config" in str(err.value)
+
+    bad_allocation = {**CONFIG, "allocation_config": {"reserve_pct": 9}}
+    with pytest.raises(service.AutopilotInvalid) as err:
+        service.validate_config(bad_allocation)
+    assert "allocation_config" in str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_load_configs_skips_bad_nested_configs_and_keeps_good(monkeypatch):
+    bad_rotation = {**CONFIG, "rotation_config": {"universe": {}}}
+    bad_allocation = {**CONFIG, "allocation_config": {"reserve_pct": 9}}
+
+    async def active(owner_id, **kwargs):
+        return [
+            {"asset_id": "bad-rotation", "structured": bad_rotation},
+            {"asset_id": "bad-allocation", "structured": bad_allocation},
+            {"asset_id": "good", "structured": CONFIG},
+        ]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    configs, errors = await service.load_configs(OWNER)
+    assert [c["account_id"] for c in configs] == ["90000001"]
+    assert len(errors) == 2
+    assert any("bad-rotation" in e and "rotation_config" in e for e in errors)
+    assert any("bad-allocation" in e and "allocation_config" in e for e in errors)
+    assert (await service.load_config(OWNER))["rotation_config"]["selection"][
+        "max_positions"
+    ] == 1
+
+
+@pytest.mark.asyncio
+async def test_api_config_skips_bad_nested_rotation_config(api_app, monkeypatch):
+    bad_rotation = {**CONFIG, "rotation_config": {"universe": {}}}
+
+    async def active(owner_id, **kwargs):
+        return [
+            {"asset_id": "bad-rotation", "structured": bad_rotation},
+            {"asset_id": "good", "structured": CONFIG},
+        ]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    async with AsyncClient(
+        transport=ASGITransport(app=api_app), base_url="http://test"
+    ) as client:
+        response = await client.get("/api/v1/autopilot/config")
+    assert response.status_code == 200
+    assert response.json()["account_id"] == "****0001"
+
+
+@pytest.mark.asyncio
 async def test_load_configs_all_invalid_reports_reasons(monkeypatch):
     bad = {**CONFIG, "account_id": "not-an-int"}
 
