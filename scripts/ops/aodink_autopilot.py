@@ -168,12 +168,13 @@ def _print_order(order: dict[str, Any]) -> None:
 async def _with_pool(call: Any) -> Any:
     from src.server.database import pool as db_pool
 
+    # One process opens the shared pool once and reuses it across the
+    # reconcile / load-configs / per-config cycle calls; closing it after the
+    # first call leaves the cached pool unusable (psycopg PoolClosed).
     app_pool = db_pool.get_or_create_pool()
-    await app_pool.open()
-    try:
-        return await call()
-    finally:
-        await app_pool.close()
+    if app_pool.closed:
+        await app_pool.open()
+    return await call()
 
 
 async def _run_cycle(
