@@ -5,7 +5,8 @@ All data is synthetic; no broker, no database, no network.
 
 from __future__ import annotations
 
-from datetime import date
+import uuid
+from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock
 
 import pytest
@@ -513,3 +514,182 @@ async def test_cycle_loads_ledger_equity_only_when_drawdown_is_configured(env, m
     )
     assert unconfigured["summary"]["risk"]["status"] == "unconfigured"
     load.assert_not_called()
+
+
+def test_halt_all_with_daily_drawdown_only_halts_everything():
+    series = [
+        {"date": AS_OF, "equity": 1000.0},
+        {"date": AS_OF, "equity": 960.0},
+    ]
+    result = risk.evaluate(
+        config={"daily_drawdown_pct": 0.03, "max_drawdown_halt_all": True},
+        as_of=AS_OF,
+        equity_series=series,
+    )
+    assert result["block_opens"] == ["daily_drawdown: 4.00% >= 3.00%"]
+    assert result["block_all"] == ["daily_drawdown: 4.00% >= 3.00% (halt_all)"]
+    opens_only = risk.evaluate(
+        config={"daily_drawdown_pct": 0.03}, as_of=AS_OF, equity_series=series
+    )
+    assert opens_only["block_all"] == []
+
+
+def test_halt_all_alone_is_noted_as_needing_a_threshold():
+    result = risk.evaluate(
+        config={"max_drawdown_halt_all": True},
+        as_of=AS_OF,
+        equity_series=[{"date": AS_OF, "equity": 900.0}],
+    )
+    assert result["block_opens"] == []
+    assert result["block_all"] == []
+    assert any(
+        "max_drawdown_halt_all" in note and "no threshold" in note
+        for note in result["notes"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_cycle_invalid_risk_asset_is_skipped_not_fatal(env, monkeypatch):
+    async def invalid(owner_id: str, **kwargs):
+        return [{"version": {"structured": {"stop_loss_pct": 5}}}]
+
+    monkeypatch.setattr(private_assets, "active_policies", invalid)
+    _mock_rotation(monkeypatch, [{"action": "enter", "code": "AAA.US"}])
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=[snapshot("AAA.US", last_price=10.0)],
+        bars_by_code={},
+        as_of=AS_OF,
+        config=CONFIG,
+        adapter=adapter,
+    )
+    assert result["run"]["status"] == "done"
+    assert [(o["symbol"], o["side"]) for o in result["orders"]] == [("AAA.US", "BUY")]
+    assert result["summary"]["risk"]["status"] == "invalid"
+    assert "invalid config skipped" in result["summary"]["risk"]["notes"][0]
+
+
+@pytest.mark.asyncio
+async def test_cycle_invalid_explicit_risk_config_does_not_block_sells(env, monkeypatch):
+    _mock_rotation(monkeypatch, [{"action": "exit", "code": "AAA.US"}])
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=[snapshot("AAA.US", last_price=9.0)],
+        bars_by_code={},
+        as_of=AS_OF,
+        config=CONFIG,
+        positions=[_held(cost=10.0)],
+        adapter=adapter,
+        risk_config={"stop_loss_pct": 5},
+    )
+    assert [(o["symbol"], o["side"]) for o in result["orders"]] == [("AAA.US", "SELL")]
+    assert result["summary"]["risk"]["status"] == "invalid"
+
+
+def _filled_buy(db, symbol: str, at: datetime, side: str = "BUY") -> None:
+    order_id = str(uuid.uuid4())
+    db.orders[order_id] = {
+        "id": order_id,
+        "owner_id": OWNER,
+        "run_id": None,
+        "symbol": symbol,
+        "market": "US",
+        "side": side,
+        "qty": 20.0,
+        "dealt_qty": 20.0,
+        "price": 10.0,
+        "order_type": "NORMAL",
+        "trd_env": "SIMULATE",
+        "account_id": "90000001",
+        "action": "enter" if side == "BUY" else "exit",
+        "state": "filled",
+        "policy_verdict": {},
+        "futu_order_id": "FUTU-1",
+        "error": None,
+        "idempotency_key": order_id,
+        "paper_recorded_at": None,
+        "paper_skipped_at": None,
+        "created_at": at,
+        "updated_at": at,
+        "decided_at": at,
+        "submitted_at": at,
+    }
+
+
+@pytest.mark.asyncio
+async def test_cycle_max_holding_days_falls_back_to_latest_filled_buy(env, monkeypatch):
+    _mock_rotation(monkeypatch, [{"action": "hold", "code": "AAA.US"}])
+    _filled_buy(env["db"], "AAA.US", datetime(2025, 11, 1, tzinfo=UTC))
+    _filled_buy(env["db"], "AAA.US", datetime(2025, 12, 1, tzinfo=UTC))
+    # A later SELL fill must not reset the holding period.
+    _filled_buy(env["db"], "AAA.US", datetime(2026, 1, 5, tzinfo=UTC), side="SELL")
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=[snapshot("AAA.US", last_price=10.0)],
+        bars_by_code={},
+        as_of=AS_OF,
+        config=CONFIG,
+        positions=[_held()],
+        adapter=adapter,
+        risk_config={"max_holding_days": 30},
+    )
+    assert [(o["symbol"], o["side"]) for o in result["orders"]] == [("AAA.US", "SELL")]
+    assert "max_holding_days" in result["summary"]["risk"]["exits"][0]["reason"]
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_cycle_max_holding_days_without_any_date_is_noted(env, monkeypatch):
+    _mock_rotation(monkeypatch, [{"action": "hold", "code": "AAA.US"}])
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=[snapshot("AAA.US", last_price=10.0)],
+        bars_by_code={},
+        as_of=AS_OF,
+        config=CONFIG,
+        positions=[_held()],
+        adapter=adapter,
+        risk_config={"max_holding_days": 30},
+    )
+    assert result["orders"] == []
+    assert adapter.calls == []
+    assert any(
+        "no opened_at" in note and "max_holding_days" in note
+        for note in result["summary"]["risk"]["notes"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_cycle_daily_drawdown_with_halt_all_also_stops_sells(env, monkeypatch):
+    _mock_rotation(
+        monkeypatch,
+        [{"action": "enter", "code": "AAA.US"}, {"action": "exit", "code": "BBB.US"}],
+    )
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=[
+            snapshot("AAA.US", last_price=10.0),
+            snapshot("BBB.US", last_price=10.0),
+        ],
+        bars_by_code={},
+        as_of=AS_OF,
+        config=CONFIG,
+        positions=[_held(code="BBB.US", cost=10.0)],
+        equity_series=[
+            {"date": AS_OF, "equity": 1000.0},
+            {"date": AS_OF, "equity": 960.0},
+        ],
+        adapter=adapter,
+        risk_config={"daily_drawdown_pct": 0.03, "max_drawdown_halt_all": True},
+    )
+    assert result["orders"] == []
+    assert adapter.calls == []
+    assert any(
+        item["symbol"] == "BBB.US" and "halt_all" in item["reason"]
+        for item in result["summary"]["skipped_intents"]
+    )

@@ -216,6 +216,28 @@ async def list_orders(
         return list(await cur.fetchall())
 
 
+async def latest_filled_buy_times(owner_id: str) -> dict[str, datetime]:
+    """Per symbol, the latest filled BUY order's timestamp for the owner."""
+    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT DISTINCT ON (symbol) symbol,
+                   COALESCE(updated_at, submitted_at, decided_at, created_at) AS filled_at
+            FROM autopilot_order
+            WHERE owner_id = %s AND state = 'filled' AND side = 'BUY'
+            ORDER BY symbol,
+                     COALESCE(updated_at, submitted_at, decided_at, created_at) DESC,
+                     id DESC
+            """,
+            (owner_id,),
+        )
+        return {
+            str(row["symbol"]): row["filled_at"]
+            for row in await cur.fetchall()
+            if row["filled_at"] is not None
+        }
+
+
 async def update_order(
     owner_id: str,
     order_id: str,

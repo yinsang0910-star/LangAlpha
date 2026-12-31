@@ -232,6 +232,24 @@ class FakeAutopilotDb:
         ]
         return dict(rows[-1]) if rows else None
 
+    async def latest_filled_buy_times(self, owner_id: str) -> dict[str, datetime]:
+        out: dict[str, datetime] = {}
+        for row in self.orders.values():
+            if (
+                row["owner_id"] != owner_id
+                or row["state"] != "filled"
+                or row["side"] != "BUY"
+            ):
+                continue
+            at = (
+                row.get("updated_at")
+                or row.get("submitted_at")
+                or row.get("created_at")
+            )
+            if at is not None and (row["symbol"] not in out or at > out[row["symbol"]]):
+                out[row["symbol"]] = at
+        return out
+
     async def orders_in_states(self, owner_id, states):
         return [
             dict(row) for row in self.orders.values()
