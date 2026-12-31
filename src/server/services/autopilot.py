@@ -573,14 +573,17 @@ def _market(code: str, snapshot: Mapping[str, Any] | None) -> str:
     return code.rsplit(".", 1)[-1].upper() if "." in code else ""
 
 
-def _price(snapshot: Mapping[str, Any] | None) -> float | None:
+def _price(snapshot: Mapping[str, Any] | None, *, sell: bool) -> float | None:
     if snapshot is None:
         return None
-    value = snapshot.get("last_price")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    number = float(value)
-    return number if math.isfinite(number) and number > 0 else None
+    fields = ("bid_price", "last_price") if sell else ("last_price",)
+    for field in fields:
+        value = snapshot.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if math.isfinite(value) and value > 0:
+            return float(value)
+    return None
 
 
 def _lots(amount: float, price: float, lot: int) -> float:
@@ -616,14 +619,10 @@ def _intents(
     *,
     cfg: Mapping[str, Any],
     rotation_items: Sequence[Mapping[str, Any]],
-    snapshots: Sequence[Mapping[str, Any]],
+    snapshots_by_code: Mapping[str, Mapping[str, Any]],
     per_position_budget: float | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Turn rotation enter/exit actions into sized order intents."""
-    snapshots_by_code: dict[str, Mapping[str, Any]] = {}
-    for row in snapshots:
-        if isinstance(row, Mapping) and row.get("code") is not None:
-            snapshots_by_code[str(row["code"]).strip()] = row
     holdings = cfg.get("holdings") or {}
     intents: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -634,7 +633,7 @@ def _intents(
             continue
         code = str(item.get("code") or "").strip()
         snap = snapshots_by_code.get(code)
-        price = _price(snap)
+        price = _price(snap, sell=action == "exit")
         market = _market(code, snap)
         lot = cfg["lot_size"].get(market)
         reason: str | None = None
@@ -1205,10 +1204,43 @@ async def sync_cycle(
                 "per_position_budget": per_position_budget,
             }
 
+        snapshots_by_code: dict[str, Mapping[str, Any]] = {}
+        for row in snapshots:
+            if isinstance(row, Mapping) and row.get("code") is not None:
+                snapshots_by_code[str(row["code"]).strip()] = row
+        cancel = getattr(adapter, "cancel_order", None)
+        if place and callable(cancel):
+            for order in await db.orders_in_states(owner_id, ("submitted",)):
+                if order["side"] != "SELL" or not order.get("futu_order_id"):
+                    continue
+                price = _price(snapshots_by_code.get(order["symbol"]), sell=True)
+                limit = order["price"]
+                if price is None or limit is None or price >= float(limit):
+                    continue
+                try:
+                    await asyncio.to_thread(
+                        cancel,
+                        int(order["account_id"]),
+                        order["trd_env"],
+                        order["market"],
+                        order_id=order["futu_order_id"],
+                    )
+                except Exception:
+                    continue
+                await db.update_order(
+                    owner_id,
+                    order["id"],
+                    from_states=("submitted",),
+                    values={
+                        "state": "cancelled",
+                        "error": f"repriced: limit {limit} > quote {price}",
+                    },
+                )
+
         intents, skipped = _intents(
             cfg=cfg,
             rotation_items=items,
-            snapshots=snapshots,
+            snapshots_by_code=snapshots_by_code,
             per_position_budget=per_position_budget,
         )
         summary["skipped_intents"] = skipped

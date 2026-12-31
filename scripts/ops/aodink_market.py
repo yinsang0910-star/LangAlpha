@@ -131,7 +131,7 @@ def fetch_daily_bars(
 def fetch_snapshots(
     codes: Sequence[str], adapter: Any | None = None
 ) -> list[dict[str, Any]]:
-    """Current snapshots (code, last_price, turnover, market) for ``codes``."""
+    """Current snapshots (code, last_price, bid_price, ask_price, turnover, market) for ``codes``."""
     requested = _codes(codes)
     rows = _adapter(adapter).market_snapshot(requested)
     snapshots: list[dict[str, Any]] = []
@@ -146,6 +146,8 @@ def fetch_snapshots(
             {
                 "code": code,
                 "last_price": _num(row.get("last_price")),
+                "bid_price": _num(row.get("bid_price")),
+                "ask_price": _num(row.get("ask_price")),
                 "turnover": _num(row.get("turnover")),
                 "market": prefix or None,
             }

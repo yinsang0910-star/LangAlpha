@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, date, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -844,7 +844,8 @@ async def test_real_requires_unlock_env_and_then_submits(env, monkeypatch):
 @pytest.mark.asyncio
 async def test_exit_uses_holdings_capped_by_lot_and_enter_without_snapshot_is_skipped(env):
     snaps, bars = universe()
-    snaps.append(snapshot("ZZZ.US", last_price=5.0))
+    snaps[0]["bid_price"] = 9.9
+    snaps.append({**snapshot("ZZZ.US", last_price=5.0), "bid_price": 0})
     bars["ZZZ.US"] = []
     cfg = {
         **CONFIG,
@@ -857,6 +858,7 @@ async def test_exit_uses_holdings_capped_by_lot_and_enter_without_snapshot_is_sk
     )
     by_symbol = {o["symbol"]: o for o in result["orders"]}
     assert by_symbol["AAA.US"]["side"] == "BUY"
+    assert by_symbol["AAA.US"]["price"] == 10.0
     assert float(by_symbol["AAA.US"]["qty"]) == 20.0
     exit_order = by_symbol["ZZZ.US"]
     assert exit_order["action"] == "exit"
@@ -865,6 +867,62 @@ async def test_exit_uses_holdings_capped_by_lot_and_enter_without_snapshot_is_sk
     assert float(exit_order["qty"]) == 20.0
     assert exit_order["price"] == 5.0
     assert len(adapter.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides,place,cancel_error,should_cancel",
+    [
+        ({}, True, None, True),
+        ({"price": 6.155}, True, None, False),
+        ({"side": "BUY"}, True, None, False),
+        ({"state": "deduped"}, True, None, False),
+        ({"futu_order_id": None}, True, None, False),
+        ({"symbol": "MISSING.US"}, True, None, False),
+        ({}, True, RuntimeError("cancel failed"), True),
+        ({}, False, None, False),
+    ],
+)
+async def test_reprice_resting_exit(env, overrides, place, cancel_error, should_cancel):
+    snaps, bars = universe()
+    snaps.append({**snapshot("ZZZ.US", last_price=6.16), "bid_price": 6.155})
+    bars["ZZZ.US"] = []
+    cfg = {
+        **CONFIG,
+        "symbols": [*CONFIG["symbols"], "ZZZ.US"],
+        "holdings": {"ZZZ.US": 18000},
+    }
+    old = _order_row(
+        owner_id=OWNER, symbol="ZZZ.US", side="SELL", action="exit", qty=18000,
+        state="submitted", price=6.17, futu_order_id="7588844",
+    )
+    old.update(overrides)
+    env["db"].orders[old["id"]] = old
+    before = old.copy()
+    adapter = FakeAdapter()
+    adapter.cancel_order = Mock(side_effect=cancel_error)
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=cfg,
+        adapter=adapter, place=place,
+    )
+    assert result["run"]["status"] == "done"
+    if should_cancel:
+        adapter.cancel_order.assert_called_once_with(
+            90000001, "SIMULATE", "US", order_id="7588844"
+        )
+    else:
+        adapter.cancel_order.assert_not_called()
+    sells = [call for call in adapter.calls if call["trd_side"] == "SELL"]
+    if should_cancel and not cancel_error:
+        assert old["state"] == "cancelled"
+        assert "repriced" in old["error"]
+        assert [(call["code"], call["price"], call["qty"]) for call in sells] == [
+            ("ZZZ.US", 6.155, 18000)
+        ]
+    else:
+        assert old == before
+        if cancel_error:
+            assert not sells
 
 
 @pytest.mark.asyncio

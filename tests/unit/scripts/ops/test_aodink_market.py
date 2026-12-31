@@ -129,6 +129,8 @@ def test_fetch_snapshots_maps_code_price_turnover_and_market():
             {
                 "code": "hk.00700",
                 "last_price": 380.2,
+                "bid_price": "380.0",
+                "ask_price": 380.4,
                 "turnover": "1234567.5",
                 "volume": 100,
             },
@@ -143,12 +145,16 @@ def test_fetch_snapshots_maps_code_price_turnover_and_market():
         {
             "code": "HK.00700",
             "last_price": 380.2,
+            "bid_price": 380.0,
+            "ask_price": 380.4,
             "turnover": 1234567.5,
             "market": "HK",
         },
         {
             "code": "US.AAPL",
             "last_price": None,
+            "bid_price": None,
+            "ask_price": None,
             "turnover": 2_000_000_000.0,
             "market": "US",
         },
