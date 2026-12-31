@@ -5,4 +5,4 @@
  * whatever the name is (`langalpha://` links, storage and cookie keys, the
  * `la:` bridge), since stored data and other programs depend on them.
  */
-export const BRAND_NAME: string = import.meta.env.VITE_BRAND_NAME || 'LangAlpha';
+export const BRAND_NAME: string = import.meta.env.VITE_BRAND_NAME || 'Aodink';

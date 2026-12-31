@@ -3,7 +3,7 @@
 // outside its own body.
 
 /** The last resort when neither the cookie nor the browser names a catalog. */
-export const DEFAULT_LOCALE = 'en-US';
+export const DEFAULT_LOCALE = 'zh-CN';
 
 /**
  * The locale a visitor gets: the `locale` cookie, then the browser language
