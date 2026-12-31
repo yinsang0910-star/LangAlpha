@@ -10,10 +10,11 @@ assets allow them and ``--dry-run`` is not set; ``trd_env`` comes from the
 config (SIMULATE by default, REAL only when the config says so and
 ``FUTU_TRADE_UNLOCK_PASSWORD_MD5`` is set in the environment).
 
-Every ``--once``/``--loop`` round first reconciles all non-terminal orders of
-the owner against broker order history (``reconcile_open_orders``), whatever
-account or market the current config now uses; only fills/terminal states are
-applied, no new order is placed.
+Every live (non ``--dry-run``) ``--once``/``--loop`` round first reconciles
+all non-terminal orders of the owner against broker order history
+(``reconcile_open_orders``), whatever account or market the current config now
+uses; only fills/terminal states are applied, no new order is placed. An
+invalid active config is skipped with its reason while valid ones still run.
 
 Usage:
     uv run python scripts/ops/aodink_autopilot.py --owner-id <user_id> --once
@@ -61,7 +62,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -181,6 +182,7 @@ async def _run_cycle(
     place: bool,
     adapter: Any | None = None,
     config: dict[str, Any] | None = None,
+    history_cache: dict[tuple[str, str, str], list[Any]] | None = None,
 ) -> dict[str, Any]:
     from src.server.services import autopilot as service
 
@@ -221,9 +223,15 @@ async def _run_cycle(
                 # a day roll a recently submitted order must be read from
                 # order history so its terminal state can be applied.
                 if callable(order_history):
-                    try:
-                        broker_rows.extend(
-                            await asyncio.to_thread(
+                    key = (str(account_id), str(cfg["trd_env"]), str(market))
+                    rows = (
+                        history_cache.get(key)
+                        if history_cache is not None
+                        else None
+                    )
+                    if rows is None:
+                        try:
+                            fetched = await asyncio.to_thread(
                                 order_history,
                                 account_id,
                                 cfg["trd_env"],
@@ -231,9 +239,18 @@ async def _run_cycle(
                                 start=lookback,
                                 end=as_of.isoformat(),
                             )
+                        except Exception:
+                            fetched = None
+                        rows = (
+                            [row for row in fetched if isinstance(row, Mapping)]
+                            if isinstance(fetched, (list, tuple))
+                            else []
                         )
-                    except Exception:
-                        pass
+                        if history_cache is not None and isinstance(
+                            fetched, (list, tuple)
+                        ):
+                            history_cache[key] = rows
+                    broker_rows.extend(rows)
                 position_rows.extend(
                     await asyncio.to_thread(
                         api.positions,
@@ -279,17 +296,22 @@ async def _run_cycle(
 
 
 async def _reconcile_open_orders(
-    owner_id: str, *, adapter: Any | None = None
+    owner_id: str,
+    *,
+    adapter: Any | None = None,
+    history_cache: dict[tuple[str, str, str], list[Any]] | None = None,
 ) -> list[dict[str, Any]]:
     from src.server.services import autopilot as service
 
     api = adapter or FutuOpenD(OpenDConfig.from_env())
     return await _with_pool(
-        lambda: service.reconcile_open_orders(owner_id, adapter=api)
+        lambda: service.reconcile_open_orders(
+            owner_id, adapter=api, history_cache=history_cache
+        )
     )
 
 
-async def _load_configs(owner_id: str) -> list[dict[str, Any]]:
+async def _load_configs(owner_id: str) -> tuple[list[dict[str, Any]], list[str]]:
     from src.server.services import autopilot as service
 
     return await _with_pool(lambda: service.load_configs(owner_id))
@@ -298,21 +320,32 @@ async def _load_configs(owner_id: str) -> list[dict[str, Any]]:
 async def _run_cycles(
     owner_id: str, *, place: bool, adapter: Any | None = None
 ) -> list[dict[str, Any]]:
-    """Reconcile open orders for the whole account, then one cycle per config."""
+    """Reconcile open orders (live rounds only), then one cycle per valid config."""
     api = adapter or FutuOpenD(OpenDConfig.from_env())
-    try:
-        await _reconcile_open_orders(owner_id, adapter=api)
-    except Exception as exc:  # reconciliation must never block the cycles
-        print(
-            f"reconcile failed: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
+    history_cache: dict[tuple[str, str, str], list[Any]] = {}
+    if place:
+        try:
+            await _reconcile_open_orders(
+                owner_id, adapter=api, history_cache=history_cache
+            )
+        except Exception as exc:  # reconciliation must never block the cycles
+            print(
+                f"reconcile failed: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+    configs, errors = await _load_configs(owner_id)
+    for error in errors:
+        print(f"skipped invalid config: {error}", file=sys.stderr, flush=True)
     results: list[dict[str, Any]] = []
-    for cfg in await _load_configs(owner_id):
+    for cfg in configs:
         try:
             result = await _run_cycle(
-                owner_id, place=place, adapter=api, config=cfg
+                owner_id,
+                place=place,
+                adapter=api,
+                config=cfg,
+                history_cache=history_cache,
             )
         except Exception as exc:  # one failing config must not stop the others
             error = f"{type(exc).__name__}: {exc}"

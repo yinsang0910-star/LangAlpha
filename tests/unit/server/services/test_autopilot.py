@@ -1577,9 +1577,62 @@ async def test_load_configs_returns_every_active_config(monkeypatch):
         ]
 
     monkeypatch.setattr(private_assets, "active_policies", active)
-    configs = await service.load_configs(OWNER)
+    configs, errors = await service.load_configs(OWNER)
     assert [c["account_id"] for c in configs] == ["90000001", "90000002"]
+    assert errors == []
     assert (await service.load_config(OWNER))["account_id"] == "90000001"
+
+
+@pytest.mark.asyncio
+async def test_load_configs_skips_invalid_config_and_keeps_valid_ones(monkeypatch):
+    bad = {**CONFIG, "account_id": "not-an-int"}
+
+    async def active(owner_id, **kwargs):
+        return [
+            {"asset_id": "bad-asset", "structured": bad},
+            {"asset_id": "good-asset", "structured": CONFIG},
+        ]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    configs, errors = await service.load_configs(OWNER)
+    assert [c["account_id"] for c in configs] == ["90000001"]
+    assert len(errors) == 1
+    assert "bad-asset" in errors[0] and "account_id" in errors[0]
+    assert (await service.load_config(OWNER))["account_id"] == "90000001"
+
+
+@pytest.mark.asyncio
+async def test_load_configs_all_invalid_reports_reasons(monkeypatch):
+    bad = {**CONFIG, "account_id": "not-an-int"}
+
+    async def active(owner_id, **kwargs):
+        return [{"asset_id": "bad-asset", "structured": bad}]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    with pytest.raises(service.AutopilotConfigMissing) as err:
+        await service.load_configs(OWNER)
+    assert "bad-asset" in str(err.value)
+    assert "account_id" in str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_api_config_skips_invalid_first_config(api_app, monkeypatch):
+    bad = {**CONFIG, "account_id": "not-an-int"}
+
+    async def active(owner_id, **kwargs):
+        return [
+            {"asset_id": "bad-asset", "structured": bad},
+            {"asset_id": "good-asset", "structured": CONFIG},
+        ]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    async with AsyncClient(
+        transport=ASGITransport(app=api_app), base_url="http://test"
+    ) as client:
+        response = await client.get("/api/v1/autopilot/config")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["account_id"] == "****0001"
 
 
 @pytest.mark.asyncio
@@ -1663,6 +1716,52 @@ async def test_submit_retries_on_order_rate_limit_then_succeeds(env, monkeypatch
     assert order["state"] == "submitted"
     assert len(adapter.calls) == 3
     assert sleeps == [15.0, 30.0]
+
+
+@pytest.mark.asyncio
+async def test_outcome_unknown_is_not_retried_as_rate_limit(env, monkeypatch):
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(service.asyncio, "sleep", fake_sleep)
+
+    class UnknownError(Exception):
+        code = "outcome_unknown"
+
+    adapter = FakeAdapter()
+    adapter.place_errors = [UnknownError("frequency-like text on unknown write")]
+    snaps, bars = universe()
+    result = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config=CONFIG, adapter=adapter,
+    )
+    order = result["orders"][0]
+    assert order["state"] == "outcome_unknown"
+    assert len(adapter.calls) == 1
+    assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_second_config_same_symbol_skips_instead_of_index_conflict(env):
+    snaps, bars = universe()
+    adapter = FakeAdapter()
+    first = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config=CONFIG, adapter=adapter,
+    )
+    second = await service.sync_cycle(
+        OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
+        config={**CONFIG, "account_id": "90000002"}, adapter=adapter,
+    )
+    assert first["orders"][0]["state"] == "submitted"
+    assert second["orders"] == []
+    assert any(
+        "existing order" in item["reason"]
+        for item in second["summary"]["skipped_intents"]
+    )
+    assert len(adapter.calls) == 1
 
 
 @pytest.mark.asyncio

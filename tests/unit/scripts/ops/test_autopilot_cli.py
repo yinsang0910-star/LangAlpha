@@ -137,15 +137,19 @@ async def test_run_cycles_reconciles_once_then_runs_every_config(monkeypatch, ca
     cfg2 = {"enabled": True, "account_id": "90000002", "symbols": ["HK.00700"]}
     order = []
 
-    async def reconcile(owner_id, *, adapter=None):
+    async def reconcile(owner_id, *, adapter=None, history_cache=None):
         order.append(("reconcile", owner_id))
+        if history_cache is not None:
+            history_cache[("90000001", "SIMULATE", "US")] = [{"order_id": "H-1"}]
         return []
 
     async def load_configs(owner_id):
         order.append(("configs", owner_id))
-        return [cfg1, cfg2]
+        return [cfg1, cfg2], ["bad-asset: account_id must be an integer account id"]
 
-    async def run_cycle(owner_id, *, place, adapter=None, config=None):
+    async def run_cycle(
+        owner_id, *, place, adapter=None, config=None, history_cache=None
+    ):
         order.append(("cycle", config["account_id"]))
         if config is cfg1:
             raise RuntimeError("first config broke")
@@ -162,18 +166,20 @@ async def test_run_cycles_reconciles_once_then_runs_every_config(monkeypatch, ca
         ("cycle", "90000002"),
     ]
     assert [r["run"]["status"] for r in results] == ["failed", "done"]
-    assert "first config broke" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "first config broke" in err
+    assert "skipped invalid config: bad-asset" in err
 
 
 @pytest.mark.asyncio
 async def test_run_cycles_continues_when_reconcile_fails(monkeypatch, capsys):
     cfg = {"enabled": True, "account_id": "90000001", "symbols": ["US.AAPL"]}
 
-    async def broken_reconcile(owner_id, *, adapter=None):
+    async def broken_reconcile(owner_id, *, adapter=None, history_cache=None):
         raise OSError("OpenD offline")
 
     async def load_configs(owner_id):
-        return [cfg]
+        return [cfg], []
 
     run_cycle = AsyncMock(
         return_value={"run": {"status": "done"}, "summary": {}, "orders": []}
@@ -181,10 +187,76 @@ async def test_run_cycles_continues_when_reconcile_fails(monkeypatch, capsys):
     monkeypatch.setattr(aodink_autopilot, "_reconcile_open_orders", broken_reconcile)
     monkeypatch.setattr(aodink_autopilot, "_load_configs", load_configs)
     monkeypatch.setattr(aodink_autopilot, "_run_cycle", run_cycle)
-    results = await aodink_autopilot._run_cycles("owner", place=False, adapter=object())
+    results = await aodink_autopilot._run_cycles("owner", place=True, adapter=object())
     assert [r["run"]["status"] for r in results] == ["done"]
     run_cycle.assert_awaited_once()
     assert "reconcile failed" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_dry_run_skips_reconcile_writes(monkeypatch, capsys):
+    cfg = {"enabled": True, "account_id": "90000001", "symbols": ["US.AAPL"]}
+    reconcile = AsyncMock(return_value=[])
+    run_cycle = AsyncMock(
+        return_value={"run": {"status": "done"}, "summary": {}, "orders": []}
+    )
+    monkeypatch.setattr(aodink_autopilot, "_reconcile_open_orders", reconcile)
+    monkeypatch.setattr(
+        aodink_autopilot, "_load_configs", AsyncMock(return_value=([cfg], []))
+    )
+    monkeypatch.setattr(aodink_autopilot, "_run_cycle", run_cycle)
+    await aodink_autopilot._run_cycles("owner", place=False, adapter=object())
+    reconcile.assert_not_awaited()
+    run_cycle.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_cycles_reuses_history_cache_across_round(monkeypatch):
+    cfg = {"enabled": True, "account_id": "90000001", "symbols": ["US.AAPL"]}
+    cache_seen = {}
+
+    async def reconcile(owner_id, *, adapter=None, history_cache=None):
+        cache_seen["reconcile"] = history_cache
+        history_cache[("123", "SIMULATE", "US")] = [{"order_id": "H-1"}]
+        return []
+
+    async def run_cycle(owner_id, *, place, adapter=None, config=None, history_cache=None):
+        cache_seen["cycle"] = history_cache
+        return {"run": {"status": "done"}, "summary": {}, "orders": []}
+
+    monkeypatch.setattr(aodink_autopilot, "_reconcile_open_orders", reconcile)
+    monkeypatch.setattr(
+        aodink_autopilot, "_load_configs", AsyncMock(return_value=([cfg], []))
+    )
+    monkeypatch.setattr(aodink_autopilot, "_run_cycle", run_cycle)
+    await aodink_autopilot._run_cycles("owner", place=True, adapter=object())
+    assert cache_seen["reconcile"] is cache_seen["cycle"]
+    assert cache_seen["cycle"][("123", "SIMULATE", "US")] == [{"order_id": "H-1"}]
+
+
+@pytest.mark.asyncio
+async def test_run_cycle_reuses_cached_order_history(monkeypatch):
+    cfg = {
+        "enabled": True,
+        "symbols": ["US.AAPL"],
+        "days": 90,
+        "account_id": "123",
+        "trd_env": "SIMULATE",
+    }
+    monkeypatch.setattr(aodink_autopilot, "_with_pool", lambda fn: fn())
+    monkeypatch.setattr(aodink_autopilot, "fetch_snapshots", Mock(return_value=[]))
+    monkeypatch.setattr(aodink_autopilot, "fetch_daily_bars", Mock(return_value={}))
+    sync = AsyncMock(return_value={"run": {"status": "done"}, "summary": {}})
+    monkeypatch.setattr(service, "sync_cycle", sync)
+    api = Mock()
+    api.orders.return_value = []
+    api.positions.return_value = []
+    cache = {("123", "SIMULATE", "US"): [{"order_id": "CACHED"}]}
+    await aodink_autopilot._run_cycle(
+        "owner", place=True, adapter=api, config=cfg, history_cache=cache
+    )
+    api.order_history.assert_not_called()
+    assert sync.await_args.kwargs["broker_orders"] == [{"order_id": "CACHED"}]
 
 
 @pytest.mark.asyncio

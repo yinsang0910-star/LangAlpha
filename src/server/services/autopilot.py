@@ -341,12 +341,14 @@ def validate_config(config: Any) -> dict[str, Any]:
 
 async def load_configs(
     owner_id: str, *, as_of: datetime | None = None
-) -> list[dict[str, Any]]:
-    """Every active autopilot config asset of the owner, in priority order.
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Valid active autopilot configs of the owner plus skipped-config errors.
 
     Each active asset with scope ``{"autopilot": "config"}`` whose
-    ``structured`` object is non-empty is validated in full; one owner may
-    run several accounts/markets in parallel.
+    ``structured`` object is non-empty is validated; an invalid asset is
+    skipped with its error instead of failing the other valid configs. One
+    owner may run several accounts/markets in parallel. Raises
+    ``AutopilotConfigMissing`` only when no config is valid at all.
     """
     from src.server.services import private_assets
 
@@ -354,24 +356,34 @@ async def load_configs(
         owner_id, as_of=as_of, scope=CONFIG_SCOPE
     )
     configs: list[dict[str, Any]] = []
-    for asset in assets:
+    errors: list[str] = []
+    for index, asset in enumerate(assets):
         structured = asset.get("structured")
         if not isinstance(structured, dict):
             structured = (asset.get("version") or {}).get("structured")
-        if isinstance(structured, dict) and structured:
+        if not isinstance(structured, dict) or not structured:
+            continue
+        try:
             configs.append(validate_config(structured))
+        except AutopilotInvalid as exc:
+            asset_id = str(
+                asset.get("asset_id") or asset.get("id") or f"#{index}"
+            )
+            errors.append(f"{asset_id}: {exc}")
     if not configs:
+        detail = f"; skipped invalid configs: {' | '.join(errors)}" if errors else ""
         raise AutopilotConfigMissing(
-            "no active autopilot config: approve a private asset with scope "
-            f"{CONFIG_SCOPE} whose structured object holds enabled, account_id, "
-            "symbols, total_capital and lot_size"
+            "no valid active autopilot config: approve a private asset with "
+            f"scope {CONFIG_SCOPE} whose structured object holds enabled, "
+            "account_id, symbols, total_capital and lot_size" + detail
         )
-    return configs
+    return configs, errors
 
 
 async def load_config(owner_id: str, *, as_of: datetime | None = None) -> dict[str, Any]:
-    """The owner's first active autopilot config from private assets."""
-    return (await load_configs(owner_id, as_of=as_of))[0]
+    """The owner's first valid active autopilot config (invalid ones skipped)."""
+    configs, _ = await load_configs(owner_id, as_of=as_of)
+    return configs[0]
 
 
 # -- cycle ------------------------------------------------------------------
@@ -652,6 +664,9 @@ async def _record_fill_in_paper(
 
 
 def _is_rate_limited(exc: Exception) -> bool:
+    # A write whose outcome is unknown must be reconciled, never retried.
+    if getattr(exc, "code", None) == "outcome_unknown":
+        return False
     text = f"{getattr(exc, 'message', '')} {exc}".lower()
     return any(hint in text for hint in _RATE_LIMIT_HINTS)
 
@@ -662,13 +677,16 @@ async def reconcile_open_orders(
     adapter: Any | None = None,
     as_of: date | datetime | str | None = None,
     db_module: Any | None = None,
+    history_cache: dict[tuple[str, str, str], list[Mapping[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Sync every non-terminal order of the owner against broker history.
 
     Orders left open for an account/market the current config no longer
     covers are grouped by ``(account_id, trd_env, market)`` and looked up in
     broker order history; only fills/terminal states are applied, nothing is
-    submitted. A query error for one group is ignored.
+    submitted. A query error for one group is ignored. When ``history_cache``
+    is given, fetched history rows are stored by group for reuse in the same
+    round.
     """
     db = db_module or _db()
     open_orders = await db.orders_in_states(
@@ -691,6 +709,10 @@ async def reconcile_open_orders(
     )
     rows: list[Mapping[str, Any]] = []
     for account_id, trd_env, market in groups:
+        key = (account_id, trd_env, market)
+        if history_cache is not None and key in history_cache:
+            rows.extend(history_cache[key])
+            continue
         try:
             fetched = await asyncio.to_thread(
                 history,
@@ -702,7 +724,14 @@ async def reconcile_open_orders(
             )
         except Exception:
             continue
-        rows.extend(row for row in (fetched or []) if isinstance(row, Mapping))
+        group_rows = (
+            [row for row in fetched if isinstance(row, Mapping)]
+            if isinstance(fetched, (list, tuple))
+            else []
+        )
+        if history_cache is not None:
+            history_cache[key] = group_rows
+        rows.extend(group_rows)
     if not rows:
         return []
     return await sync_broker_orders(owner_id, rows, db_module=db)
