@@ -49,9 +49,33 @@ def claude_code_managed_sh() -> str:
     )
 
 
+def _windows_managed() -> tuple[str, ...]:
+    """Managed sources on Windows, read with plain file checks (no /bin/sh)."""
+    import os
+    from pathlib import Path
+
+    base = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ClaudeCode"
+    found: list[str] = []
+    if (base / "managed-settings.json").exists():
+        found.append("settings")
+    dropins = base / "managed-settings.d"
+    try:
+        if dropins.is_dir() and any(c.is_file() or c.is_symlink() for c in dropins.glob("*.json")):
+            found.append("dropins")
+    except OSError:
+        pass
+    if (base / "managed-mcp.json").exists():
+        found.append("mcp")
+    return parse_managed(" ".join(found))
+
+
 async def local_managed() -> tuple[str, ...]:
     """The managed sources on this machine, found by ``claude_code_managed_sh``
     as on any other: for the CLI the backend runs itself."""
+    import os
+
+    if os.name == "nt":
+        return _windows_managed()
     process = await asyncio.create_subprocess_exec(
         "/bin/sh", "-c", claude_code_managed_sh() + 'printf %s "$cm"',
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
