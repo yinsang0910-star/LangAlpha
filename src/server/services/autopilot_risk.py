@@ -17,7 +17,7 @@ must be set to be "configured"; percentages are fractions, 0.05 = 5%):
   "max_holding_days": 30,         // held >= 30 natural days -> SELL
   "daily_drawdown_pct": 0.03,     // day equity vs day-open drawdown >= 3% -> skip new BUY (SELL allowed)
   "max_drawdown_pct": 0.10,       // equity vs recorded peak drawdown >= 10% -> skip new BUY
-  "max_drawdown_halt_all": false  // true: max drawdown also skips every SELL ("halt all")
+  "max_drawdown_halt_all": false  // true: any drawdown breach (daily or max) also skips every SELL ("halt all"); works with either threshold, without one it is noted as ineffective
 }
 ```
 
@@ -242,6 +242,12 @@ def evaluate(
 
     block_opens: list[str] = []
     block_all: list[str] = []
+    halt_all = bool(cfg.get("max_drawdown_halt_all"))
+    if halt_all and not (cfg.get("daily_drawdown_pct") or cfg.get("max_drawdown_pct")):
+        notes.append(
+            "risk: max_drawdown_halt_all has no threshold, set daily_drawdown_pct "
+            "or max_drawdown_pct"
+        )
     if cfg.get("daily_drawdown_pct") or cfg.get("max_drawdown_pct"):
         points = [point for point in _equity_points(equity_series) if point[0] <= as_of_date]
         if not points:
@@ -259,9 +265,10 @@ def evaluate(
                 else:
                     drawdown = (day_points[0] - current) / day_points[0]
                     if drawdown >= daily:
-                        block_opens.append(
-                            f"daily_drawdown: {drawdown * 100:.2f}% >= {daily * 100:.2f}%"
-                        )
+                        reason = f"daily_drawdown: {drawdown * 100:.2f}% >= {daily * 100:.2f}%"
+                        block_opens.append(reason)
+                        if halt_all:
+                            block_all.append(f"{reason} (halt_all)")
             max_dd = cfg.get("max_drawdown_pct")
             if max_dd is not None:
                 peak = max(value for _, value in points)
@@ -269,7 +276,7 @@ def evaluate(
                 if drawdown >= max_dd:
                     reason = f"max_drawdown: {drawdown * 100:.2f}% >= {max_dd * 100:.2f}%"
                     block_opens.append(reason)
-                    if cfg.get("max_drawdown_halt_all"):
+                    if halt_all:
                         block_all.append(f"{reason} (halt_all)")
 
     return {

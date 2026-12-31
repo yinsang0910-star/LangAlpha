@@ -152,6 +152,10 @@ def _print_result(result: dict[str, Any]) -> None:
             + (f" futu_order_id={order['futu_order_id']}" if order.get("futu_order_id") else "")
             + (f" error={order['error']}" if order.get("error") else "")
         )
+    risk = summary.get("risk")
+    if isinstance(risk, dict):
+        notes = "; ".join(str(note) for note in risk.get("notes") or [])
+        print(f"risk status={risk.get('status')}" + (f" notes: {notes}" if notes else ""))
     for item in summary.get("skipped_intents") or []:
         print(f"skipped {item.get('action')} {item.get('symbol')}: {item.get('reason')}")
 

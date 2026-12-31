@@ -70,8 +70,11 @@ Cycle / 一轮流程:
    sizing and blocking path (an existing rotation exit for the symbol wins,
    no duplicate), skipped intents and the verdict land in
    ``summary.skipped_intents`` / ``summary.risk``. No config or empty config
-   records ``summary.risk.status = "unconfigured"`` and changes nothing; no
-   denied state is invented. ``policy_evaluator`` still runs as before.
+   records ``summary.risk.status = "unconfigured"`` and changes nothing; an
+   invalid one is recorded as ``status = "invalid"`` and skipped (the cycle
+   still rotates and sells). Missing ``opened_at`` for ``max_holding_days``
+   falls back to the latest filled BUY order's timestamp. No denied state is
+   invented. ``policy_evaluator`` still runs as before.
 5. Before creating an order the cycle applies direction-aware blocking:
    ``enter`` (BUY) is skipped when the symbol is already in ``holdings`` or
    the owner has any blocking order for that symbol (either side, state in
@@ -475,6 +478,43 @@ def _apply_risk(
         intents.extend(risk_intents)
         skipped.extend(risk_skipped)
     return intents, skipped, deduped
+
+
+def _merge_risk_entries(position_entries: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(position_entries, Mapping):
+        return {}
+    return {
+        str(symbol).strip().upper(): value for symbol, value in position_entries.items()
+    }
+
+
+async def _with_filled_buy_entries(
+    entries: dict[str, Any],
+    db: Any,
+    owner_id: str,
+    holdings: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Fill missing ``opened_at`` from the owner's latest filled BUY order.
+
+    Broker position rows usually carry no open date, so the filled BUY order's
+    timestamp is the fallback (see ``db.latest_filled_buy_times``); an explicit
+    ``position_entries`` value still wins.
+    """
+    wanted = {str(code).strip().upper() for code, qty in holdings.items() if qty > 0}
+    times = await db.latest_filled_buy_times(owner_id)
+    merged = dict(entries)
+    for symbol, when in times.items():
+        key = str(symbol).strip().upper()
+        if key not in wanted or when is None:
+            continue
+        existing = merged.get(key)
+        if isinstance(existing, Mapping):
+            merged[key] = {"opened_at": when, **existing}
+        elif existing is not None:
+            merged[key] = {"cost_price": existing, "opened_at": when}
+        else:
+            merged[key] = {"opened_at": when}
+    return merged
 
 
 def _parse_date(value: Any) -> date:
@@ -924,8 +964,9 @@ async def sync_cycle(
     limits asset; pass ``None`` or ``{}`` to disable the risk overlay, or a
     mapping to apply it directly. ``positions`` supply ``cost_price`` (and
     optional ``opened_at``); ``position_entries`` / ``equity_series`` are the
-    injection points for entries and equity history (see
-    ``autopilot_risk``).
+    injection points for entries and equity history, and for ``max_holding_days``
+    a missing opened date falls back to the owner's latest filled BUY order for
+    that symbol (see ``autopilot_risk``).
     """
     db = db_module or _db()
     cfg = validate_config(config if config is not None else await load_config(owner_id))
@@ -1025,27 +1066,44 @@ async def sync_cycle(
                 if qty > 0
             ]
         )
-        risk_cfg = (
-            await autopilot_risk.load_risk_config(owner_id, as_of=as_of_date)
-            if risk_config is _UNSET
-            else risk_config
-        )
-        if (
-            equity_series is None
-            and isinstance(risk_cfg, Mapping)
-            and (risk_cfg.get("daily_drawdown_pct") or risk_cfg.get("max_drawdown_pct"))
-        ):
-            equity_series = await _load_equity_series(
-                owner_id, cfg["account_id"], cfg["trd_env"]
+        try:
+            risk_cfg = (
+                await autopilot_risk.load_risk_config(owner_id, as_of=as_of_date)
+                if risk_config is _UNSET
+                else risk_config
             )
-        risk = autopilot_risk.evaluate(
-            config=risk_cfg,
-            positions=risk_positions,
-            snapshots=snapshots,
-            as_of=as_of_date,
-            equity_series=equity_series,
-            position_entries=position_entries,
-        )
+            entries = _merge_risk_entries(position_entries)
+            if isinstance(risk_cfg, Mapping) and risk_cfg.get("max_holding_days"):
+                entries = await _with_filled_buy_entries(entries, db, owner_id, holdings)
+            if (
+                equity_series is None
+                and isinstance(risk_cfg, Mapping)
+                and (
+                    risk_cfg.get("daily_drawdown_pct")
+                    or risk_cfg.get("max_drawdown_pct")
+                )
+            ):
+                equity_series = await _load_equity_series(
+                    owner_id, cfg["account_id"], cfg["trd_env"]
+                )
+            risk = autopilot_risk.evaluate(
+                config=risk_cfg,
+                positions=risk_positions,
+                snapshots=snapshots,
+                as_of=as_of_date,
+                equity_series=equity_series,
+                position_entries=entries,
+            )
+        except autopilot_risk.RiskInvalid as exc:
+            # A bad risk asset must not take rotation or its sells down with
+            # it: record it and run the cycle without the risk overlay.
+            risk = {
+                "status": "invalid",
+                "notes": [f"risk: invalid config skipped: {exc}"],
+                "exits": [],
+                "block_opens": [],
+                "block_all": [],
+            }
         summary["risk"] = {
             "status": risk["status"],
             "notes": risk["notes"],

@@ -290,3 +290,21 @@ async def test_once_returns_nonzero_when_any_config_fails(monkeypatch, statuses,
         ["--owner-id", "owner", "--once"]
     )
     assert await aodink_autopilot.run(args) == code
+
+
+def test_print_result_prints_one_risk_line_with_notes(capsys):
+    aodink_autopilot._print_result(
+        {
+            "run": {"id": "r1", "status": "done"},
+            "orders": [],
+            "summary": {
+                "risk": {
+                    "status": "active",
+                    "notes": ["risk: no equity data, daily_drawdown/max_drawdown skipped"],
+                }
+            },
+        }
+    )
+    out = capsys.readouterr().out
+    assert "risk status=active notes: risk: no equity data" in out
+    assert len([line for line in out.splitlines() if line.startswith("risk ")]) == 1
