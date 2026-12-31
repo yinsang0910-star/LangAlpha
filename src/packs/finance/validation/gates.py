@@ -3,9 +3,12 @@
 五层验证引擎的“判官”：输入通用 candidate dict 与可覆盖 config，逐层返回
 ``{"passed": bool, "reasons": [...], "metrics": {...}, "gaps": {...}}``。
 
-Thresholds are read from the merged config (business defaults below, meant to
-be overridden by private assets later); tightening is automatic and loosening
-is meant to require sign-off — that governance is out of scope here.
+Thresholds are read from the merged config. ``DEFAULT_CONFIG`` below is the
+fallback when no owner asset overrides a layer; the product path
+(``strategy_trials.run_trial`` -> ``load_gate_config``) overlays the owner's
+active private asset with scope ``{"validation": "gates"}`` on top of it (see
+``merge_config``). Tightening is automatic and loosening is meant to require
+sign-off — that governance is out of scope here.
 
 Candidate schema (all keys optional unless noted; unknown keys ignored):
 
@@ -483,7 +486,7 @@ def _gate_l1(
             "bootstrap_ci_lower",
             ci.lower,
             0.0,
-            f"L1: mean 95% CI lower {ci.lower:.6f} <= 0",
+            f"L1: mean {float(cfg['confidence']):.0%} CI lower {ci.lower:.6f} <= 0",
         )
 
     dd = max_drawdown(returns)

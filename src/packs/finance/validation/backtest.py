@@ -8,20 +8,26 @@ Execution model / 执行口径（无未来数据）:
 - Orders fill at the **open of bar ``t+1``** (T+1 / next-bar fill); an open
   position at the last bar is liquidated at that bar's close with
   ``exit_reason="end_of_data"``.
-- ``min_holding_bars`` (default 1) is the minimum number of bars between the
+- ``min_holding_bars`` is the minimum number of bars between the
   entry fill and the exit fill; an entry is skipped when fewer bars remain.
 - ``time_key`` must be strictly increasing; bars are never sorted silently.
 
 Costs / 成本:
-- Fees come from :func:`compute_fee` (``FeeSchedule``, default Futu snapshot),
-  both sides, marked ``fee_source="estimated"``; the buy/sell totals are summed
-  into ``trade["fees"]``.
+- Fees come from :func:`compute_fee` (``FeeSchedule``; callers pass one from a
+  trial's ``fee_config``, else the replaceable Futu snapshot
+  ``DEFAULT_FEE_SCHEDULE``), both sides, marked ``fee_source="estimated"``; the
+  buy/sell totals are summed into ``trade["fees"]``.
+- ``initial_capital``, ``slippage_bps`` and ``impact_bps`` are required; the
+  engine has no default amount or cost assumption.
 - Slippage and impact are ``notional * bps / 1e4`` per side, reported separately
   in ``trade["slippage"]`` / ``trade["impact"]`` so the gate's
   ``net_pnl = cashflow - fees - slippage - impact`` matches this engine's
   ``net_return`` exactly (prices stay raw; costs are itemised).
 
 Templates / 模板:
+Every template parameter must be supplied by the caller; there are no built-in
+default values (``TEMPLATE_PARAMS`` is the contract only). A missing parameter
+is refused, never filled with a developer-chosen threshold.
 ``trend`` — long when ``close > SMA(ma_window)`` and the ``lookback``-bar return
   exceeds ``min_return``. Exits (priority order), all on close decisions:
   ``stop_loss`` when close return <= ``-band`` (only if ``band`` is set);
@@ -60,45 +66,55 @@ from src.packs.finance.validation.fees import (
     compute_fee,
 )
 
-TEMPLATE_DEFAULTS: dict[str, dict[str, Any]] = {
-    "trend": {
-        "ma_window": 20,
-        "lookback": 20,
-        "min_return": 0.03,
-        "band": None,
-        "arm_gain": 0.15,
-        "give_back": 0.05,
-        "stale_days": 10,
-        "stale_max_return": 0.02,
-        "target_weight": 1.0,
-        "lot_size": 1,
-        "min_holding_bars": 1,
-    },
-    "breakout": {
-        "breakout_window": 20,
-        "volume_window": 20,
-        "volume_ratio": 1.5,
-        "stop_loss": 0.05,
-        "take_profit": 0.15,
-        "max_holding_days": 10,
-        "target_weight": 1.0,
-        "lot_size": 1,
-        "min_holding_bars": 1,
-    },
+#: Parameter names each template requires; values come only from the caller.
+TEMPLATE_PARAMS: dict[str, frozenset[str]] = {
+    "trend": frozenset(
+        {
+            "ma_window",
+            "lookback",
+            "min_return",
+            "band",
+            "arm_gain",
+            "give_back",
+            "stale_days",
+            "stale_max_return",
+            "target_weight",
+            "lot_size",
+            "min_holding_bars",
+        }
+    ),
+    "breakout": frozenset(
+        {
+            "breakout_window",
+            "volume_window",
+            "volume_ratio",
+            "stop_loss",
+            "take_profit",
+            "max_holding_days",
+            "target_weight",
+            "lot_size",
+            "min_holding_bars",
+        }
+    ),
 }
 
 
 def _merge_params(template: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
-    if template not in TEMPLATE_DEFAULTS:
+    if template not in TEMPLATE_PARAMS:
         raise ValueError(
-            f"unknown template {template!r}; expected one of {sorted(TEMPLATE_DEFAULTS)}"
+            f"unknown template {template!r}; expected one of {sorted(TEMPLATE_PARAMS)}"
         )
-    merged = dict(TEMPLATE_DEFAULTS[template])
-    if params:
-        unknown = sorted(set(params) - set(merged))
-        if unknown:
-            raise ValueError(f"unknown params for template {template!r}: {unknown}")
-        merged.update(params)
+    if not isinstance(params, Mapping):
+        raise ValueError(
+            f"params for template {template!r} must be an object with every param"
+        )
+    unknown = sorted(set(params) - TEMPLATE_PARAMS[template])
+    if unknown:
+        raise ValueError(f"unknown params for template {template!r}: {unknown}")
+    missing = sorted(TEMPLATE_PARAMS[template] - set(params))
+    if missing:
+        raise ValueError(f"missing params for template {template!r}: {missing}")
+    merged = dict(params)
     for key in (
         "ma_window",
         "lookback",
@@ -250,12 +266,12 @@ def _iso_time(value: Any) -> str | None:
 def run_backtest(
     bars: Sequence[Mapping[str, Any]],
     template: str,
-    params: Mapping[str, Any] | None = None,
+    params: Mapping[str, Any],
     *,
-    initial_capital: float = 100_000.0,
+    initial_capital: float,
+    slippage_bps: float,
+    impact_bps: float,
     fee_schedule: FeeSchedule = DEFAULT_FEE_SCHEDULE,
-    slippage_bps: float = 0.0,
-    impact_bps: float = 0.0,
     code: str = "UNKNOWN",
     market: str | None = None,
     available_depth: float | None = None,

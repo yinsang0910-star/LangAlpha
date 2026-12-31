@@ -4,7 +4,7 @@
 """
 
 from src.packs.finance.validation.backtest import (
-    TEMPLATE_DEFAULTS,
+    TEMPLATE_PARAMS,
     run_backtest,
 )
 from src.packs.finance.validation.fees import (
@@ -53,7 +53,7 @@ __all__ = [
     "HkOptionRates",
     "HkStockRates",
     "PboResult",
-    "TEMPLATE_DEFAULTS",
+    "TEMPLATE_PARAMS",
     "UsOptionRates",
     "UsStockRates",
     "block_bootstrap_ci",

@@ -6,9 +6,9 @@ Reads the owner's active autopilot config asset(s) (scope ``{"autopilot":
 bars and snapshots from the local Futu OpenD (``FUTU_OPEND_HOST``, default
 127.0.0.1), runs ``src.server.services.autopilot.sync_cycle`` and prints the
 run, order states and skipped intents. Orders are only sent when the policy
-assets allow them and ``--dry-run`` is not set; ``trd_env`` comes from the
-config (SIMULATE by default, REAL only when the config says so and
-``FUTU_TRADE_UNLOCK_PASSWORD_MD5`` is set in the environment).
+assets allow them and ``--dry-run`` is not set; ``trd_env`` and ``order_type``
+come from the config (required, no default; REAL only when the config says so
+and ``FUTU_TRADE_UNLOCK_PASSWORD_MD5`` is set in the environment).
 
 Every live (non ``--dry-run``) ``--once``/``--loop`` round first reconciles
 all non-terminal orders of the owner against broker order history
