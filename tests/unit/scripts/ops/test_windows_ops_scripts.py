@@ -56,6 +56,7 @@ def test_no_secret_or_removed_route_lives_in_the_scripts():
 def test_start_is_hidden_and_checks_real_entry_points():
     text = _read("start-aodink.ps1")
     assert "Win32_ProcessStartup" in text and "ShowWindow = [uint16]0" in text
+    assert r'-X utf8 `"$Repo\server.py`"' in text
     assert "/api/v1/autopilot/config" in text
     assert "http://127.0.0.1:$FrontendPort/" in text
     assert "Test-Listening" in text and "Wait-Port" in text
@@ -155,34 +156,38 @@ def test_stop_ownership_filter_requires_this_repo_and_matching_role(tmp_path):
     assert powershell, "PowerShell is required on Windows"
     script = WINDOWS / "stop-aodink.ps1"
 
-    def verify(proc, role):
+    def verify(pid, role, repo=ROOT):
         done = subprocess.run(
             [
                 powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
-                "-Repo", str(ROOT), "-Root", str(tmp_path / "native"),
-                "-VerifyPid", str(proc.pid), "-VerifyRole", role,
+                "-Repo", str(repo), "-Root", str(tmp_path / "native"),
+                "-VerifyPid", str(pid), "-VerifyRole", role,
             ],
             capture_output=True, text=True, timeout=60,
         )
         return done.returncode, done.stdout.strip(), done.stderr.strip()
 
-    foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", r"C:\OtherProject\server.py"])
-    try:
-        rc, out, err = verify(foreign, "backend")
-        assert rc == 1 and "NOT_AODINK_PROCESS" in out, (rc, out, err)
-    finally:
-        foreign.kill()
-        foreign.wait(timeout=10)
+    # The interpreter itself may live in the checkout under .venv/Scripts.
+    exe = Path(sys.executable)
+    repo = exe.parents[2] if exe.parent.name.lower() == "scripts" else exe.parent
+    wait = "import sys; sys.stdin.read()"
+    with subprocess.Popen([exe, "-c", wait, r"C:\OtherProject\server.py"], stdin=subprocess.PIPE) as foreign:
+        assert verify(foreign.pid, "backend", repo)[:2] == (1, "NOT_AODINK_PROCESS")
 
-    owned = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", str(ROOT / "server.py")])
-    try:
-        rc, out, err = verify(owned, "backend")
-        assert rc == 0 and "AODINK_PROCESS" in out, (rc, out, err)
-        rc, out, err = verify(owned, "web")
-        assert rc == 1 and "NOT_AODINK_PROCESS" in out, (rc, out, err)
-    finally:
-        owned.kill()
-        owned.wait(timeout=10)
+    with subprocess.Popen([exe, "-c", wait, ROOT / "server.py"], stdin=subprocess.PIPE) as owned:
+        assert verify(owned.pid, "backend")[:2] == (0, "AODINK_PROCESS")
+        assert verify(owned.pid, "web")[:2] == (1, "NOT_AODINK_PROCESS")
+
+    # Only the parent names the checkout, as with the old cmd /c launcher.
+    launcher = (
+        "import subprocess, sys; "
+        "subprocess.run([sys.executable, '-c', sys.argv[1], 'server.py'])"
+    )
+    child = "import os; print(os.getpid(), flush=True); " + wait
+    with subprocess.Popen(
+        [sys._base_executable, "-c", launcher, child, ROOT], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as parent:
+        assert verify(int(parent.stdout.readline()), "backend")[:2] == (0, "AODINK_PROCESS")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell parser is available on Windows")
