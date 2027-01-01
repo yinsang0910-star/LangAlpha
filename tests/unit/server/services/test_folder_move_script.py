@@ -22,6 +22,8 @@ from src.server.services.computer_manager._folders import _SCRIPT, _SCRIPT_LIMIT
 from tests.unit import roomy_disk
 from tests.unit.restored_overlay import archive, pinned, prefix
 
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="runs POSIX sh move scripts")
+
 LEFTOVERS = "_internal/leftovers"
 MOVING = "_internal/moving"
 MARKER = ".file_sync_marker"

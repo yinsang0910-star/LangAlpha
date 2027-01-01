@@ -160,7 +160,8 @@ def scan_tree(roots: tuple[str, ...]) -> tuple[list[Violation], list[tuple[str, 
                 if fn.startswith("test_") or fn.endswith("_test.py"):
                     continue
                 abs_path = os.path.join(dirpath, fn)
-                rel_path = os.path.relpath(abs_path, REPO_ROOT)
+                # Forward slashes: allowlist keys and messages use them on every OS.
+                rel_path = os.path.relpath(abs_path, REPO_ROOT).replace(os.sep, "/")
                 try:
                     with open(abs_path, encoding="utf-8") as fh:
                         source = fh.read()

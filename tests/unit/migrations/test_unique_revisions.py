@@ -18,7 +18,7 @@ _VERSIONS = Path(__file__).resolve().parents[3] / "migrations" / "versions"
 
 def _declared(path: Path) -> dict[str, object]:
     values: dict[str, object] = {}
-    for node in ast.parse(path.read_text()).body:
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             target, value = node.targets[0], node.value
         elif isinstance(node, ast.AnnAssign) and node.value is not None:

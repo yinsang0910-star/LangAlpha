@@ -198,7 +198,7 @@ class PromptLoader:
         """Load configuration from prompts.yaml."""
         config_path = Path(__file__).parent / "config" / "prompts.yaml"
         if config_path.exists():
-            return yaml.safe_load(config_path.read_text())
+            return yaml.safe_load(config_path.read_text(encoding="utf-8"))
         return {}
 
     def render(self, template_name: str, **kwargs: Any) -> str:

@@ -1,0 +1,200 @@
+"""The Windows ops scripts: hidden launch, no secrets, calendar precheck."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[4]
+WINDOWS = ROOT / "scripts" / "ops" / "windows"
+CHECK = ROOT / "scripts" / "ops" / "check_trading_day.py"
+
+SCRIPTS = (
+    "start-aodink.ps1",
+    "stop-aodink.ps1",
+    "start-services.vbs",
+    "run-autopilot.cmd",
+    "run-autopilot.vbs",
+    "run-ledger-sync.cmd",
+    "run-ledger-sync.vbs",
+    "install-aodink-tasks.ps1",
+    "README.md",
+)
+
+
+def _read(name: str) -> str:
+    return (WINDOWS / name).read_text(encoding="utf-8")
+
+
+def test_every_script_and_readme_is_tracked():
+    for name in SCRIPTS:
+        assert (WINDOWS / name).is_file(), name
+    assert CHECK.is_file()
+
+
+def test_no_secret_or_removed_route_lives_in_the_scripts():
+    combined = "\n".join(_read(name) for name in SCRIPTS if not name.endswith(".md"))
+    assert "PYTHONUTF8=1" in combined  # runtime encoding, not a test-environment hack
+    for name in SCRIPTS:
+        if name.endswith(".md"):
+            continue
+        text = _read(name)
+        assert "/aodink" not in text, name
+    # No literal password assignment or redis-cli -a with a fixed secret.
+    assert not re.search(r"PASSWORD\s*=\s*['\"][^$'\"]+['\"]", combined)
+    assert not re.search(r"-a\s+redis\b", combined)
+    # Machine paths and owner are parameters / .env, never secrets.
+    assert "Read-DotEnv" in _read("start-aodink.ps1")
+    assert "Read-DotEnv" in _read("stop-aodink.ps1")
+
+
+def test_start_is_hidden_and_checks_real_entry_points():
+    text = _read("start-aodink.ps1")
+    assert "Win32_ProcessStartup" in text and "ShowWindow = [uint16]0" in text
+    assert "/api/v1/autopilot/config" in text
+    assert "http://127.0.0.1:$FrontendPort/" in text
+    assert "Test-Listening" in text and "Wait-Port" in text
+
+
+def test_stop_is_reverse_order_and_guards_pid_files():
+    text = _read("stop-aodink.ps1")
+    order = [
+        text.index("Stop-Port $FrontendPort"),
+        text.index("Stop-Port $BackendPort"),
+        text.index("Test-Listening $RedisPort"),
+        text.index("Test-Listening $PgPort"),
+    ]
+    assert order == sorted(order)
+    assert "Read-PidFile" in text and "Get-ProcessParents" in text
+    assert "Remove-Item $PidFile" in text
+    # A port listener is killed only when its process name and command line
+    # identify it as Aodink's.
+    assert "Test-AodinkProcess" in text and "CommandLine" in text and "$proc.Name" in text
+    assert "Win32_Process" in text and "refusing to stop" in text
+    assert "Test-PathMention" in text and "ExecutablePath" in text
+    assert "Test-AodinkProcess $procId 'redis'" in text
+    assert "VerifyPid" in text
+
+
+def test_autopilot_wrapper_prechecks_calendar_and_logs_failures():
+    text = _read("run-autopilot.cmd")
+    assert "check_trading_day.py" in text
+    assert "--require-open" in text
+    assert "autopilot-failures.log" in text
+    assert "--trigger" in text and "run-ledger-sync.cmd" in text
+    assert "--force" in text
+    vbs = _read("run-autopilot.vbs")
+    assert "wscript.exe //B //Nologo" in vbs
+    assert "shell.Run(cmd, 0, True)" in vbs and "WScript.Quit rc" in vbs
+
+
+def test_ledger_sync_wrapper_runs_reconciliation_even_when_closed():
+    text = _read("run-ledger-sync.cmd")
+    assert "check_trading_day.py" in text
+    assert "ledger reconciliation still runs" in text
+    assert "autopilot-failures.log" in text
+    vbs = _read("run-ledger-sync.vbs")
+    assert "wscript.exe //B //Nologo" in vbs
+    assert "shell.Run(cmd, 0, True)" in vbs and "WScript.Quit rc" in vbs
+    assert "WScript.Quit shell.Run(cmd, 0, True)" in _read("start-services.vbs")
+
+
+def test_install_registers_both_sessions_and_ledger_sync_hidden():
+    text = _read("install-aodink-tasks.ps1")
+    for name in (
+        "Aodink-Services",
+        "Aodink-Autopilot-HK",
+        "Aodink-Autopilot-US",
+        "Aodink-Ledger-Sync",
+    ):
+        assert name in text
+    assert "09:25" in text and "21:25" in text and "17:10" in text
+    assert "New-TimeSpan -Hours 7 -Minutes 40" in text
+    assert "//B" in text and "//Nologo" in text and "wscript.exe" in text
+    assert "-DryRun" in text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a Windows checkout keeps .cmd/.vbs CRLF")
+def test_cmd_and_vbs_files_use_crlf_line_endings():
+    for name in (
+        "run-autopilot.cmd",
+        "run-autopilot.vbs",
+        "run-ledger-sync.cmd",
+        "run-ledger-sync.vbs",
+        "start-services.vbs",
+    ):
+        raw = (WINDOWS / name).read_bytes()
+        assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b""), name
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell and process command lines are Windows-only")
+def test_stop_ownership_filter_requires_this_repo_and_matching_role(tmp_path):
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    assert powershell, "PowerShell is required on Windows"
+    script = WINDOWS / "stop-aodink.ps1"
+
+    def verify(proc, role):
+        done = subprocess.run(
+            [
+                powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                "-Repo", str(ROOT), "-Root", str(tmp_path / "native"),
+                "-VerifyPid", str(proc.pid), "-VerifyRole", role,
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        return done.returncode, done.stdout.strip(), done.stderr.strip()
+
+    foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", r"C:\OtherProject\server.py"])
+    try:
+        rc, out, err = verify(foreign, "backend")
+        assert rc == 1 and "NOT_AODINK_PROCESS" in out, (rc, out, err)
+    finally:
+        foreign.kill()
+        foreign.wait(timeout=10)
+
+    owned = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", str(ROOT / "server.py")])
+    try:
+        rc, out, err = verify(owned, "backend")
+        assert rc == 0 and "AODINK_PROCESS" in out, (rc, out, err)
+        rc, out, err = verify(owned, "web")
+        assert rc == 1 and "NOT_AODINK_PROCESS" in out, (rc, out, err)
+    finally:
+        owned.kill()
+        owned.wait(timeout=10)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell parser is available on Windows")
+def test_powershell_scripts_parse_without_syntax_errors():
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    assert powershell, "PowerShell is required on Windows"
+    for name in ("start-aodink.ps1", "stop-aodink.ps1", "install-aodink-tasks.ps1"):
+        path = str(WINDOWS / name).replace("'", "''")
+        command = (
+            "$t=$null; $e=$null; "
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$t, [ref]$e); "
+            "if ($e.Count -gt 0) { $e | ForEach-Object { $_.Message }; exit 1 } else { exit 0 }"
+        )
+        done = subprocess.run(
+            [powershell, "-NoProfile", "-Command", command],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert done.returncode == 0, f"{name}: {done.stdout} {done.stderr}"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe runs the wrapper syntax check")
+def test_windows_wrappers_accept_help_free_unknown_option_error():
+    done = subprocess.run(
+        ["cmd.exe", "/c", str(WINDOWS / "run-autopilot.cmd"), "--definitely-unknown"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 2
+    assert "unknown option" in done.stdout + done.stderr

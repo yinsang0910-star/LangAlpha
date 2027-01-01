@@ -41,7 +41,7 @@ DIR_NAME = "acme-a1b2"
 
 def _resolve(link: str, target: str) -> str:
     """Where a symlink at ``link`` holding ``target`` actually lands."""
-    return os.path.normpath(os.path.join(os.path.dirname(link), target))
+    return os.path.normpath(os.path.join(os.path.dirname(link), target)).replace(os.sep, "/")
 
 
 class TestOverlaySymlinkRelativity:
@@ -461,6 +461,8 @@ class _Computer:
         tool_version: str | None = None,
         held: tuple[str, ...] = (),
     ) -> dict:
+        if sys.platform == "win32":
+            pytest.skip("the standalone overlay sync script uses POSIX fcntl")
         ws = self.layout.for_workspace(project.dir_name)
         os.makedirs(ws.tools, exist_ok=True)
         names = sorted(s.name for s in servers)

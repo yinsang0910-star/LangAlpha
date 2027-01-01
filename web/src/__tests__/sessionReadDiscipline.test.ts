@@ -50,6 +50,9 @@ const ALLOWED = new Map<string, string>([
 const SESSION_READ =
   /\bauth\s*(?:\.\s*(getSession|refreshSession|getUser|getClaims)\s*\(|\[\s*['"](getSession|refreshSession|getUser|getClaims)['"]\s*\]\s*\()/;
 
+/** A path relative to the app root as the allowlist and its messages spell it. */
+const shown = (file: string) => path.relative(SRC, file).replaceAll('\\', '/');
+
 function sourceFiles(dir: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir)) {
@@ -69,7 +72,7 @@ describe('who is allowed to read the Supabase session', () => {
   it('is only the token cache and the auth bootstrap', () => {
     const offenders = sourceFiles(SRC)
       .filter((file) => SESSION_READ.test(readFileSync(file, 'utf8')))
-      .map((file) => path.relative(SRC, file))
+      .map(shown)
       .filter((rel) => !ALLOWED.has(rel));
 
     expect(offenders).toEqual([]);
@@ -95,7 +98,7 @@ describe('who is allowed to read the Supabase session', () => {
     const BEARER_BUILD = /Authorization["']?\s*[:=]\s*(?:`Bearer \$\{|['"]Bearer['"]\s*\+)/;
     const builders = sourceFiles(SRC)
       .filter((file) => BEARER_BUILD.test(readFileSync(file, 'utf8')))
-      .map((file) => path.relative(SRC, file));
+      .map(shown);
 
     expect(builders.sort()).toEqual([
       // The API client stamps the header it was handed. It reads the

@@ -37,6 +37,14 @@ _LAST_USE = "last-use"
 _ACTIVE_PORT = "DevToolsActivePort"
 
 
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+
+
+def _uid() -> int:
+    """This user's id; Windows has none, and files there carry st_uid 0."""
+    return os.getuid() if hasattr(os, "getuid") else 0
+
+
 def note_use() -> None:
     """Mark the page as used now: an agent command admitted, or the person
     taking, keeping, handing back or moving the page."""
@@ -293,7 +301,7 @@ class Look:
         ended = False
         for p in tree:
             try:
-                os.kill(p.pid, signal.SIGKILL)
+                os.kill(p.pid, _SIGKILL)
                 ended = True
             except OSError:
                 continue
@@ -369,7 +377,7 @@ class Look:
         from the same path, is left alone, as is another engine's on the same
         machine, whose throwaway profiles are named the same. With *kept_only*,
         only those on the kept one."""
-        uid = os.getuid()
+        uid = _uid()
         kept = signin.profile()
         ours = f"--proxy-server={self.host.proxy_url}"
         return [
@@ -399,20 +407,20 @@ class Look:
 
     def daemons(self) -> list[Process]:
         """The engine's daemons: its binary run with no arguments."""
-        uid = os.getuid()
+        uid = _uid()
         return [
             p for p in self.processes if p.uid == uid and not any(p.argv[1:]) and self._runs_engine(p)
         ]
 
     def commands(self) -> list[Process]:
         """The engine's commands: its binary run with arguments."""
-        uid = os.getuid()
+        uid = _uid()
         return [p for p in self.processes if p.uid == uid and any(p.argv[1:]) and self._runs_engine(p)]
 
     def services(self) -> list[Process]:
         """This runtime's proxy and bridge, which outlive the stream by a grace."""
         package = str(Path(__file__).resolve().parent)
-        uid = os.getuid()
+        uid = _uid()
         return [
             p
             for p in self.processes
@@ -450,7 +458,7 @@ class Look:
         would keep a person's start from opening anything for that long.
         """
         wrapper = str(Path(__file__).resolve().parent)
-        uid, me = os.getuid(), os.getpid()
+        uid, me = _uid(), os.getpid()
         for p in self.processes:
             if p.uid != uid or p.pid == me:
                 continue
@@ -531,7 +539,7 @@ class Look:
         is left to it, another engine's on the same machine included. Nothing
         else of the browser goes with it: what lasted as long as the browser
         went with its Chrome."""
-        uid = os.getuid()
+        uid = _uid()
         running = {p.pid: p for p in self.processes}
         for p in self.processes:
             auth = _screen_auth(p)
@@ -539,7 +547,7 @@ class Look:
             if p.uid != uid or auth is None or (parent is not None and _is_engine(parent)):
                 continue
             with suppress(OSError):
-                os.kill(p.pid, signal.SIGKILL)
+                os.kill(p.pid, _SIGKILL)
             with suppress(OSError):
                 os.unlink(auth)
 

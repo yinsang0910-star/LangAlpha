@@ -333,7 +333,7 @@ def _resolve(dotted: str) -> str | None:
 @functools.cache
 def _imports(rel: str) -> tuple[frozenset[str], ...]:
     """Per import statement in the file, the files under ``src`` it reaches."""
-    return _imports_in(_sources()[rel].read_text(), rel)
+    return _imports_in(_sources()[rel].read_text(encoding="utf-8"), rel)
 
 
 def _imports_in(source: str, rel: str) -> tuple[frozenset[str], ...]:
@@ -522,7 +522,7 @@ def _seam_exports() -> dict[str, frozenset[str]]:
     exports = {}
     for name in PUBLIC_MODULES:
         rel = modules[name.removeprefix("src.")]
-        tree = ast.parse(_sources()[rel].read_text(), filename=rel)
+        tree = ast.parse(_sources()[rel].read_text(encoding="utf-8"), filename=rel)
         exports[rel] = frozenset(
             listed
             for node in tree.body
@@ -694,7 +694,7 @@ def test_a_pack_outside_src_reaches_only_the_pack_api_and_the_harness_public_mod
         for path in sorted(root.rglob("*.py")):
             scanned += 1
             found += _outside_pack_findings(
-                path.read_text(), path.relative_to(root).as_posix(), packs
+                path.read_text(encoding="utf-8"), path.relative_to(root).as_posix(), packs
             )
     assert scanned, f"no pack source under {OUTSIDE_PACK_ROOTS}"
     assert not found, (
@@ -712,7 +712,7 @@ def test_packs_reach_the_server_through_its_pack_api():
         parts = rel.split("/")
         if parts[0] != "packs" or len(parts) < 3:
             continue
-        areas, taken = _pack_crossings(path.read_text(), rel)
+        areas, taken = _pack_crossings(path.read_text(encoding="utf-8"), rel)
         found.update({(parts[1], area): n for area, n in areas.items()})
         unexported += taken
     assert not unexported, (

@@ -3,15 +3,20 @@
 import hashlib
 import json
 import os
-import pty
 import re
 import select
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip("Linux helper pairing tests need a POSIX pty", allow_module_level=True)
+
+import pty
 from fastapi import HTTPException
 
 from src.server.app import computers_ssh as routes

@@ -7,6 +7,8 @@ allowed: asyncio's event loop self-pipe is a unix socketpair.
 """
 
 import contextlib
+import socket
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,43 @@ import pytest_socket
 # worker and refuses a listener to every later test that is allowed one.
 with contextlib.suppress(ImportError):  # Windows has no uvloop
     import uvloop  # noqa: F401
+
+if sys.platform == "win32":
+    # Windows' SelectorEventLoop builds its self-pipe from a loopback TCP
+    # socketpair, which pytest_socket's guard refuses. Build only that pair
+    # with the real socket class kept aside; the process-wide guard is never
+    # lifted, so another thread cannot slip an unguarded socket through.
+    _REAL_SOCKET = pytest_socket._true_socket
+
+    def _loopback_socketpair(family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0):
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            raise ValueError("only a loopback socketpair is allowed in unit tests")
+        if type != socket.SOCK_STREAM or proto != 0:
+            raise ValueError("only a stream loopback socketpair is allowed in unit tests")
+        host = "127.0.0.1" if family == socket.AF_INET else "::1"
+        lsock = _REAL_SOCKET(family, type, proto)
+        try:
+            lsock.bind((host, 0))
+            lsock.listen()
+            addr, port = lsock.getsockname()[:2]
+            csock = _REAL_SOCKET(family, type, proto)
+            try:
+                csock.setblocking(False)
+                try:
+                    csock.connect((addr, port))
+                except (BlockingIOError, InterruptedError):
+                    pass
+                csock.setblocking(True)
+                fd, _ = lsock._accept()
+                ssock = _REAL_SOCKET(family, type, proto, fileno=fd)
+            except BaseException:
+                csock.close()
+                raise
+        finally:
+            lsock.close()
+        return ssock, csock
+
+    socket.socketpair = _loopback_socketpair
 
 
 @pytest.fixture(autouse=True)
@@ -107,6 +146,25 @@ def _no_host_claude_code_managed(monkeypatch, tmp_path_factory):
     empty = tmp_path_factory.getbasetemp() / "no-claude-code-managed"
     for name in ("CLAUDE_CODE_MANAGED_DIR_LINUX", "CLAUDE_CODE_MANAGED_DIR_MAC", "MAC_MANAGED_PREFERENCES_DIR"):
         monkeypatch.setattr(claude_code_managed, name, str(empty / name))
+    # Windows reads the host's ProgramData\ClaudeCode; point it at nothing too.
+    monkeypatch.setenv("ProgramData", str(empty / "ProgramData"))
+
+
+@pytest.fixture(autouse=True)
+def _no_db_observability_connection(monkeypatch):
+    """Keep OTel metric callbacks from dialling the host's Postgres.
+
+    ``src.observability.db_callbacks`` opens a real sync connection when its
+    gauges are collected; a unit test has no database and must never reach
+    the production one.
+    """
+    from src.observability import db_callbacks
+
+    def _refuse():
+        raise RuntimeError("unit tests must not open the observability DB connection")
+
+    monkeypatch.setattr(db_callbacks, "_connect", _refuse)
+    db_callbacks._reset_conn()
 
 
 @pytest.fixture(autouse=True)

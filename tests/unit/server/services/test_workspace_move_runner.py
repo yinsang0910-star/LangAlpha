@@ -8,7 +8,9 @@ dependencies; until then the row stays staged and the sweep tries again.
 
 import asyncio
 import json
+import shutil
 import subprocess
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -191,6 +193,7 @@ async def test_a_put_back_says_whether_trying_again_can_help(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("sh") is None, reason="requires POSIX sh")
 @pytest.mark.parametrize(
     ("aside", "under_name", "outcome"),
     [(True, False, "back"), (False, True, "back"), (True, True, "never"), (False, False, "never")],
@@ -317,6 +320,7 @@ class _LocalShell:
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a POSIX sh overlay executor")
 async def test_a_put_back_finishes_the_delete_a_copy_aside_left(tmp_path, monkeypatch):
     """The folder was copied aside and its delete where it is cut short: both
     paths exist. The copy is whole and the folder is not, so what is left of
@@ -360,6 +364,7 @@ async def test_a_put_back_finishes_the_delete_a_copy_aside_left(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a POSIX sh overlay executor")
 async def test_a_folder_with_no_room_for_its_copy_is_deleted_after_its_backup(
     tmp_path, monkeypatch
 ):
@@ -408,6 +413,7 @@ async def test_a_folder_with_no_room_for_its_copy_is_deleted_after_its_backup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a POSIX sh overlay executor")
 async def test_a_folder_with_no_room_on_its_owners_machine_stays_and_fails_the_move(
     tmp_path, monkeypatch
 ):
@@ -461,6 +467,7 @@ async def test_a_folder_with_no_room_on_its_owners_machine_stays_and_fails_the_m
         ("ssh", {"state": "moving_workspaces", "move_id": MOVE_ID}, False),
     ],
 )
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a POSIX sh overlay executor")
 async def test_a_sandbox_about_to_be_removed_is_backed_up_again_under_the_hold(
     tmp_path, kind, removal, again
 ):

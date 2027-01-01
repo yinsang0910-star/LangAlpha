@@ -17,22 +17,27 @@ import { LIGHT_PALETTE, paletteCss, THEME_VARS } from '../frameTheme';
 import widgetInlineFixture from './__fixtures__/widget-inline.srcdoc.html?raw';
 import widgetInlineNodataFixture from './__fixtures__/widget-inline-nodata.srcdoc.html?raw';
 
+// `?raw` keeps the checkout's CRLF on Windows; the lock is against the document
+// the builder emits, which is LF everywhere.
+const widgetInline = widgetInlineFixture.replaceAll('\r\n', '\n');
+const widgetInlineNodata = widgetInlineNodataFixture.replaceAll('\r\n', '\n');
+
 // The fixtures were captured with these exact inputs.
 const WITH_DATA = { html: '<div>hi</div>', data: { 'a.json': '{"x":1}' } };
 const NO_DATA = { html: '<p>no data</p>' };
 
 describe('buildHtmlSrcDoc — widget-inline document lock', () => {
   it('emits the locked inline document (with data)', () => {
-    expect(buildHtmlSrcDoc(WITH_DATA)).toBe(widgetInlineFixture);
+    expect(buildHtmlSrcDoc(WITH_DATA)).toBe(widgetInline);
   });
 
   it('emits the locked inline document (no data)', () => {
-    expect(buildHtmlSrcDoc(NO_DATA)).toBe(widgetInlineNodataFixture);
+    expect(buildHtmlSrcDoc(NO_DATA)).toBe(widgetInlineNodata);
   });
 
   it('omits the data script when data is an empty object', () => {
     expect(buildHtmlSrcDoc({ html: '<p>no data</p>', data: {} })).toBe(
-      widgetInlineNodataFixture,
+      widgetInlineNodata,
     );
   });
 });
@@ -147,7 +152,7 @@ describe('buildHtmlSrcDoc — host color-scheme mirroring', () => {
 
   it('omits color-scheme when the host resolves to normal', () => {
     document.documentElement.style.setProperty('color-scheme', 'normal');
-    expect(buildHtmlSrcDoc(NO_DATA)).toBe(widgetInlineNodataFixture);
+    expect(buildHtmlSrcDoc(NO_DATA)).toBe(widgetInlineNodata);
   });
 });
 

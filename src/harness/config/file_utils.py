@@ -151,7 +151,8 @@ def langalpha_config_dir(home: str, config_home: str | None = None) -> str:
     """LangAlpha's folder in the config home of a login whose home is ``home``
     and whose ``$XDG_CONFIG_HOME`` is ``config_home``; a relative one is
     ignored, as the XDG spec has it."""
-    base = config_home if config_home and config_home.startswith("/") else home.rstrip("/") + "/.config"
+    absolute = bool(config_home) and (config_home.startswith("/") or os.path.isabs(config_home))
+    base = config_home if absolute else home.rstrip("/") + "/.config"
     return f"{base.rstrip('/')}/{LANGALPHA_CONFIG_DIR}"
 
 

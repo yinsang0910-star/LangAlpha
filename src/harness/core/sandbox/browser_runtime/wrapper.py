@@ -52,6 +52,11 @@ Takes = Literal["value", "flag", "optional"]
 Policy = Literal["allow", "login", "restart"]
 
 
+def _uid() -> int:
+    """This user's id; Windows has none, and files there carry st_uid 0."""
+    return os.getuid() if hasattr(os, "getuid") else 0
+
+
 def _options(takes: Takes, policy: Policy, *names: str) -> dict[str, tuple[Takes, Policy]]:
     return dict.fromkeys(names, (takes, policy))
 
@@ -543,7 +548,7 @@ def main(args: list[str]) -> int:
     # The version the open browser started on, so an update that landed since
     # reaches it only when it next starts.
     argv = [for_launch(launched, here), *args]
-    if os.getuid() == 0 and _can_drop_nice():
+    if _uid() == 0 and _can_drop_nice():
         argv = [*_DROP_NICE, *argv]
     if hidden:
         return _run_hiding_signins(argv, env, release)

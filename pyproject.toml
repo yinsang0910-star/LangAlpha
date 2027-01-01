@@ -249,6 +249,8 @@ markers = [
     "needs_host(capability, ...): needs the machine to allow loopback, unix_socket, ps, boot_id or setuid; skipped in a sandbox that forbids one (tests/conftest.py)",
 ]
 addopts = "-m 'not integration and not slow and not regression'"
+# Built-in pytest option: dump every thread's stack if one test hangs this long.
+faulthandler_timeout = 300
 
 [dependency-groups]
 dev = [

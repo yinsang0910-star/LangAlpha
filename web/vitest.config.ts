@@ -52,10 +52,11 @@ export default defineConfig({
   test: {
     // LangAlpha's name, pages and opening whatever .env or the shell says, as
     // the packs and art above: the suite's copy and links are LangAlpha's.
-    // Empty is the default for the name and the opening; for a page it means
-    // the product has none, so those carry LangAlpha's addresses.
+    // The product's builds default the name to Aodink; the fixtures here were
+    // written for LangAlpha, so the suite sets it, and brand.test.tsx checks
+    // the empty-name default on its own.
     env: {
-      VITE_BRAND_NAME: '',
+      VITE_BRAND_NAME: 'LangAlpha',
       VITE_OPENING: '',
       VITE_DOCS_URL: 'https://docs.langalpha.ai',
       VITE_DOWNLOAD_URL: 'https://langalpha.ai/download',

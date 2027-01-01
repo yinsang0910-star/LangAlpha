@@ -290,15 +290,19 @@ def _record() -> Optional[tuple[int, int, str]]:
     if not folder:
         return None
     try:
-        fd = os.open(Path(folder) / DESKTOP_RECORD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(Path(folder) / DESKTOP_RECORD, flags)
     except OSError:
         return None
     try:
         opened = os.fstat(fd)
+        # Windows has no uid, and chmod there does not clear group/other bits.
+        private = not hasattr(os, "getuid") or (
+            opened.st_uid == os.getuid() and not opened.st_mode & 0o077
+        )
         if (
             not stat.S_ISREG(opened.st_mode)
-            or opened.st_uid != os.getuid()
-            or opened.st_mode & 0o077
+            or not private
             or opened.st_size > _RECORD_MAX
         ):
             return None

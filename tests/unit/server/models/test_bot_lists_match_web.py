@@ -17,7 +17,7 @@ _CONST = re.compile(r"export const (\w+) = \[(.*?)\] as const;", re.S)
 
 
 def _web_lists(path: Path) -> dict[str, list[str]]:
-    raw = {name: body for name, body in _CONST.findall(path.read_text())}
+    raw = {name: body for name, body in _CONST.findall(path.read_text(encoding="utf-8"))}
     lists: dict[str, list[str]] = {}
     for name, body in raw.items():
         items: list[str] = []

@@ -29,7 +29,9 @@ def _install_fcntl() -> None:
     mod.LOCK_SH, mod.LOCK_EX, mod.LOCK_NB, mod.LOCK_UN = LOCK_SH, LOCK_EX, LOCK_NB, LOCK_UN
     mod.FIONREAD = 0x541B
 
-    def _one(fd: int, mode: int) -> None:
+    def _one(held: object, mode: int) -> None:
+        # flock() takes an open file or an fd; msvcrt.locking only an fd.
+        fd = held.fileno() if hasattr(held, "fileno") else held
         pos = os.lseek(fd, 0, os.SEEK_CUR)
         try:
             os.lseek(fd, 0, os.SEEK_SET)
@@ -75,7 +77,14 @@ def _install_pwd() -> None:
             self.pw_dir = os.path.expanduser("~")
 
     mod = types.ModuleType("pwd")
-    mod.getpwuid = lambda uid: _Passwd()
+
+    def getpwuid(uid: int) -> _Passwd:
+        # Only the machine's own uid (0 here) is known, as in the POSIX table.
+        if uid != 0:
+            raise KeyError(uid)
+        return _Passwd()
+
+    mod.getpwuid = getpwuid
     mod.getpwnam = lambda name: _Passwd()
     sys.modules.setdefault("pwd", mod)
 

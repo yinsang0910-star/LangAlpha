@@ -17,6 +17,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -36,7 +37,7 @@ from src.server.services.user_skills.validate import (
 from tests.unit.sandbox_call_fakes import FakeSandboxCalls
 
 _ENTRY = {"owner": "platform", "sourceType": "platform"}
-_ROOT = os.geteuid() == 0
+_SKIP_MODES = sys.platform == "win32" or os.geteuid() == 0
 
 
 class _ShellRuntime:
@@ -73,6 +74,8 @@ class _FakeSandbox(FakeSandboxCalls):
 
 @pytest.fixture
 def box(tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("runs the POSIX sh skill-sync script with flock and mode bits")
     layout = SandboxLayout(str(tmp_path))
     shared = Path(layout.skills)
     ws = Path(layout.for_workspace("acme-ab12").skills)
@@ -304,7 +307,7 @@ class TestReadOnly:
         assert _mode(skill / "SKILL.md") == 0o444
         assert _mode(skill / "scripts/run.sh") == 0o555
 
-    @pytest.mark.skipif(_ROOT, reason="root writes through any mode")
+    @pytest.mark.skipif(_SKIP_MODES, reason="needs POSIX permission modes")
     def test_a_write_fails_at_once(self, box):
         _install(box, V1, readonly=["brief"])
         with pytest.raises(PermissionError):
@@ -333,7 +336,7 @@ class TestReadOnly:
         asyncio.run(skill_sync.report(box.sandbox))
         assert not trash.exists()
 
-    @pytest.mark.skipif(_ROOT, reason="root deletes through any mode")
+    @pytest.mark.skipif(_SKIP_MODES, reason="needs POSIX permission modes")
     def test_remove_path_raises_when_anything_survives(self, tmp_path):
         parent = tmp_path / "locked"
         (parent / "victim").mkdir(parents=True)

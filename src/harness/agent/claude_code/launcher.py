@@ -72,6 +72,12 @@ from src.utils.error_text import sanitize_error_text, single_line
 _INHERITED = (
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
     "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "NODE_EXTRA_CA_CERTS",
+    # Windows only, where the CLI's Bun runtime reads SystemRoot and the
+    # profile folders to start; names that exist on POSIX are inherited there
+    # already for the same reason.
+    "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE", "HOMEDRIVE", "HOMEPATH",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData", "TEMP", "TMP",
+    "ProgramFiles", "ProgramFiles(x86)",
 )
 _THREAD_KEY = re.compile(r"[A-Za-z0-9_-]{1,128}")
 #: The lines of the CLI's stderr kept, how long an exit waits for the last
@@ -162,7 +168,9 @@ def _own_dir(path: str) -> None:
     """Make ``path`` a private directory of this user, refusing one another user or a symlink put there."""
     os.makedirs(path, mode=0o700, exist_ok=True)
     st = os.lstat(path)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+    # Windows has no uid: a directory is the user's own within their profile.
+    owned = st.st_uid == os.getuid() if hasattr(os, "getuid") else True
+    if not stat.S_ISDIR(st.st_mode) or not owned:
         raise RuntimeError(f"{path} is not a directory this user owns")
     os.chmod(path, 0o700)
 

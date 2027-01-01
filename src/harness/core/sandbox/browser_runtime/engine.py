@@ -24,7 +24,9 @@ def pinned(h: Host) -> str:
     """What a browser starting now records as its engine: the version the
     host's engine resolves to when that is a link, else nothing to pin."""
     real = os.path.realpath(h.engine)
-    return real if real != h.engine else ""
+    # A missing POSIX-style path resolves to a drive-prefixed one on Windows;
+    # nothing there is a link to pin.
+    return real if real != h.engine and os.path.exists(real) else ""
 
 
 def held_by(h: Host, daemon_pid: int) -> str:

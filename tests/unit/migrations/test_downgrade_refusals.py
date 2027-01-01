@@ -54,7 +54,7 @@ def _shown(path: Path) -> str:
 
 class _Revision:
     def __init__(self, path: Path):
-        tree = ast.parse(path.read_text(), filename=str(path))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         self.functions = {
             node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
         }

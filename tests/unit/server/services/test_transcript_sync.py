@@ -650,6 +650,7 @@ class _Shell:
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="runs POSIX sh scripts with a python3 shim")
 async def test_the_set_aside_and_the_removal_run_in_a_real_shell(monkeypatch, tmp_path):
     """Both bases hold a dir of the same name, so each needs its own slot in
     the set-aside folder; the live thread's dirs stay where they are."""
@@ -676,6 +677,7 @@ async def test_the_set_aside_and_the_removal_run_in_a_real_shell(monkeypatch, tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="runs POSIX sh scripts with a python3 shim")
 async def test_dead_dirs_a_restored_sandbox_cannot_rename_are_deleted_where_they_are(
     monkeypatch, tmp_path
 ):
@@ -748,6 +750,7 @@ async def test_a_set_aside_that_starts_too_late_moves_nothing(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="runs POSIX sh scripts with a python3 shim")
 async def test_a_set_aside_that_stalls_past_its_deadline_moves_nothing_more(
     monkeypatch, tmp_path
 ):
@@ -828,7 +831,7 @@ async def test_the_fence_outlasts_a_set_aside_that_may_still_be_running(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.geteuid() == 0, reason="root deletes past any mode")
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permission modes")
 async def test_a_sweep_that_cannot_finish_leaves_the_workspace_unpruned(monkeypatch, tmp_path):
     """The set-aside is still on disk, so no bring-up may stamp the workspace
     done and stop coming back to it."""

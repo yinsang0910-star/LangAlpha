@@ -820,8 +820,10 @@ async def _headless_shell() -> str | None:
     """
     from playwright._impl._driver import compute_driver_executable, get_driver_env
 
+    from src.server.services.async_process import spawn
+
     node, cli = compute_driver_executable()
-    process = await asyncio.create_subprocess_exec(
+    process = await spawn(
         node,
         cli,
         "install",
