@@ -190,37 +190,75 @@ def pbo_cscv(
     if n_trials < 2:
         raise ValueError("need at least 2 distinct trial series")
     bounds = [int(round(i * n_periods / n_splits)) for i in range(n_splits + 1)]
-    blocks = [matrix[bounds[i] : bounds[i + 1]] for i in range(n_splits)]
-    median = (n_trials + 1) / 2.0
-    below_median = 0
-    total = 0
-    for train_idx in itertools.combinations(range(n_splits), n_train_blocks):
-        train_set = set(train_idx)
-        train_rows = np.concatenate([blocks[i] for i in train_idx], axis=0)
-        test_rows = np.concatenate(
-            [blocks[i] for i in range(n_splits) if i not in train_set], axis=0
+    mu = matrix.mean(axis=0)
+    delta = matrix - mu
+    blocks = [slice(start, end) for start, end in itertools.pairwise(bounds)]
+    lengths = np.diff(bounds)
+    s1 = np.array([delta[b].sum(axis=0) for b in blocks])
+    s2 = np.array([np.einsum("ij,ij->j", delta[b], delta[b]) for b in blocks])
+    minima = np.array([matrix[b].min(axis=0) for b in blocks])
+    maxima = np.array([matrix[b].max(axis=0) for b in blocks])
+    total_s1, total_s2 = s1.sum(axis=0), s2.sum(axis=0)
+
+    # Exactly one side of each complementary pair contains block zero.
+    total = math.comb(n_splits, n_train_blocks)
+    pairs = itertools.islice(
+        itertools.combinations(range(n_splits), n_train_blocks), total // 2
+    )
+    below_median = 0.0
+    for batch in itertools.batched(pairs, 512):
+        train = np.asarray(batch)
+        mask = np.ones((len(batch), n_splits), dtype=bool)
+        np.put_along_axis(mask, train, False, axis=1)
+        test = np.nonzero(mask)[1].reshape(train.shape)
+        n = lengths[train].sum(axis=1, keepdims=True)
+        tr_s1, tr_s2 = s1[train].sum(axis=1), s2[train].sum(axis=1)
+        left = _subset_sharpe(
+            n, tr_s1, tr_s2, mu, minima[train].min(axis=1), maxima[train].max(axis=1)
         )
-        train_perf = _column_sharpe(train_rows)
-        test_perf = _column_sharpe(test_rows)
-        champions = np.flatnonzero(train_perf == train_perf.max())
-        # Split training ties equally. Exact out-of-sample medians are neutral.
-        for champion in champions:
-            score = test_perf[champion]
-            rank = (
-                1
-                + np.count_nonzero(test_perf > score)
-                + (np.count_nonzero(test_perf == score) - 1) / 2
-            )
-            below_median += (
-                1.0 if rank > median else 0.5 if rank == median else 0.0
-            ) / len(champions)
-        total += 1
+        right = _subset_sharpe(
+            n_periods - n,
+            total_s1 - tr_s1,
+            total_s2 - tr_s2,
+            mu,
+            minima[test].min(axis=1),
+            maxima[test].max(axis=1),
+        )
+        for train_perf, test_perf in ((left, right), (right, left)):
+            champions = train_perf == train_perf.max(axis=1, keepdims=True)
+            rows, cols = np.nonzero(champions)
+            scores = test_perf[rows, cols, None]
+            rivals = test_perf[rows]
+            # Midrank is below median iff more rivals beat the champion than lose.
+            better = np.count_nonzero(rivals > scores, axis=1)
+            worse = np.count_nonzero(rivals < scores, axis=1)
+            credit = (better > worse) + 0.5 * (better == worse)
+            below_median += float((credit / champions.sum(axis=1)[rows]).sum())
     return PboResult(
         pbo=below_median / total if total else 0.0,
         n_splits=total,
         n_trials=n_trials,
         n_periods=n_periods,
         n_train_blocks=n_train_blocks,
+    )
+
+
+def _subset_sharpe(
+    n: int | np.ndarray,
+    s1: np.ndarray,
+    s2: np.ndarray,
+    mu: np.ndarray,
+    col_min: np.ndarray,
+    col_max: np.ndarray,
+) -> np.ndarray:
+    """Recover sample Sharpe from centered sums, one subset per row."""
+    if np.all(n <= 1):
+        return np.zeros_like(s1)
+    mean = mu + s1 / n
+    var = (s2 - s1 * s1 / n) / (n - 1)
+    std = np.sqrt(np.maximum(var, 0.0))
+    return np.divide(
+        mean, std, out=np.zeros_like(mean), where=(col_max != col_min) & (std > 0)
     )
 
 
