@@ -75,7 +75,7 @@ CONFIG = {
 }
 
 
-def make_bars(closes: list[float], start: date = date(2026, 1, 1)) -> list[dict]:
+def make_bars(closes: list[float], start: date = date(2026, 1, 5)) -> list[dict]:
     return [
         {
             "time_key": (start + timedelta(days=i)).isoformat(),
@@ -90,7 +90,12 @@ def make_bars(closes: list[float], start: date = date(2026, 1, 1)) -> list[dict]
 
 
 def snapshot(code: str, last_price: float = 10.0, turnover: float = 5000.0) -> dict:
-    return {"code": code, "last_price": last_price, "turnover": turnover}
+    return {
+        "code": code,
+        "last_price": last_price,
+        "turnover": turnover,
+        "as_of": "2026-01-09T21:00:00+00:00",
+    }
 
 
 def universe():
@@ -130,6 +135,15 @@ class FakeAutopilotDb:
     def __init__(self) -> None:
         self.runs: dict[str, dict] = {}
         self.orders: dict[str, dict] = {}
+        self.ledger = AsyncMock()
+        self.ledger.latest_snapshot.return_value = {
+            "snapshot_id": 1,
+            "observed_at": datetime(2026, 1, 9, 21, tzinfo=UTC),
+            "cash": 1000,
+            "currency": "USD",
+            "raw": {"frozen_cash": 0},
+        }
+        self.ledger.list_snapshot_positions.return_value = []
 
     async def create_run(self, owner_id: str, *, trigger: str) -> dict:
         run_id = str(uuid.uuid4())
@@ -669,6 +683,7 @@ async def test_enter_rounds_qty_with_allocation_budget_and_submits_once(env):
     assert result["run"]["status"] == "done"
     # total 1000, reserve 20% -> deployable 800, per_position_cap = min(250, 800/2)=250
     assert result["summary"]["allocation"]["per_position_budget"] == 250.0
+    assert result["summary"]["allocation"]["strategies"][0]["per_position_cap"] == 250.0
     # floor(250 / 10 / 10) * 10 = 20 shares (lot 10)
     orders = result["orders"]
     assert len(orders) == 1
@@ -883,11 +898,11 @@ async def test_real_is_read_only_even_with_unlock(env, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_exit_uses_holdings_capped_by_lot_and_enter_without_snapshot_is_skipped(env):
+async def test_exit_uses_holdings_capped_by_lot_after_valid_elimination(env):
     snaps, bars = universe()
     snaps[0]["bid_price"] = 9.9
-    snaps.append({**snapshot("ZZZ.US", last_price=5.0), "bid_price": 0})
-    bars["ZZZ.US"] = []
+    snaps.append({**snapshot("ZZZ.US", last_price=5.0, turnover=500), "bid_price": 0})
+    bars["ZZZ.US"] = make_bars([9, 8, 7, 6, 5])
     cfg = {
         **CONFIG,
         "symbols": ["AAA.US", "BBB.US", "CCC.US", "ZZZ.US"],
@@ -1317,8 +1332,8 @@ async def test_submitted_buy_does_not_block_exit_sell(env):
     buy = first["orders"][0]
     assert (buy["side"], buy["action"], buy["state"]) == ("BUY", "enter", "submitted")
 
-    # Now hold AAA and make it drop out of ranking (no bars) -> rotation exits.
-    bars2 = {**bars, "AAA.US": []}
+    # A complete declining series puts the held name below the exit rank.
+    bars2 = {**bars, "AAA.US": make_bars([14, 13, 12, 11, 10])}
     sell_config = {**CONFIG, "holdings": {"AAA.US": 20}}
     second = await service.sync_cycle(
         OWNER,
@@ -2513,3 +2528,270 @@ async def test_missing_fill_price_is_requeried_without_inventing_limit(env):
     await service.reconcile_open_orders(OWNER, adapter=api)
     (pos,) = env["paper_db"].positions.values()
     assert pos["entry_price"] == 48 and row["paper_recorded_at"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "market,code,currency,close",
+    [("US", "US.AAA", "USD", "21:00"), ("HK", "HK.00700", "HKD", "08:00")],
+)
+async def test_na_currency_uses_only_matching_single_market_account(
+    env, market, code, currency, close
+):
+    ledger = env["db"].ledger
+    ledger.latest_snapshot.return_value.update(
+        currency=None, raw={"currency": "N/A", "frozen_cash": 100}
+    )
+    ledger.list_accounts.return_value = [
+        {"acc_id": 90000002, "trd_env": "SIMULATE", "markets": ["CN"]},
+        {"acc_id": 90000001, "trd_env": "REAL", "markets": ["CN"]},
+        {"acc_id": 90000001, "trd_env": "SIMULATE", "markets": [market]},
+    ]
+    cfg = {
+        **CONFIG,
+        "symbols": [code],
+        "lot_size": {market: 10},
+        "rotation_config": {
+            **ROTATION_CONFIG,
+            "universe": {**ROTATION_CONFIG["universe"], "markets": [market]},
+        },
+    }
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=[{**snapshot(code), "as_of": f"2026-01-09T{close}:00Z"}],
+        bars_by_code={code: make_bars([10, 11, 12, 13, 14])},
+        as_of=AS_OF,
+        config=cfg,
+        adapter=adapter,
+    )
+    ledger.list_accounts.assert_awaited_once_with(OWNER)
+    plan = result["summary"]["allocation"]
+    assert (plan["currency"], plan["available_cash"]) == (currency, 700)
+    assert [(o["side"], o["qty"]) for o in result["orders"]] == [("BUY", 20)]
+    assert len(adapter.calls) == 1
+
+
+def test_cn_account_requires_consistent_symbols_and_positions():
+    accounts = [{"acc_id": 90000001, "trd_env": "SIMULATE", "markets": ["CN"]}]
+    cfg = {**CONFIG, "symbols": ["CN.600000"]}
+    held = [{"code": "000001.CN", "qty": 100, "currency": "CNY"}]
+    assert service._single_market_currency(accounts, cfg, held) == "CNY"
+
+
+def _two_slots():
+    return {
+        **CONFIG,
+        "rotation_config": {
+            **ROTATION_CONFIG,
+            "selection": {**ROTATION_CONFIG["selection"], "max_positions": 2},
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "markets,extra,position",
+    [
+        ([], [], None),
+        (["US", "HK"], [], None),
+        (["US"], ["HK.00700"], None),
+        (["US"], [], {"code": "CCC.US", "currency": "HKD"}),
+        (["US"], [], {"code": "HK.00700"}),
+    ],
+)
+async def test_na_currency_rejects_ambiguous_market_or_position(
+    env, markets, extra, position
+):
+    ledger = env["db"].ledger
+    ledger.latest_snapshot.return_value.update(currency=None)
+    ledger.list_accounts.return_value = [
+        {"acc_id": 90000001, "trd_env": "SIMULATE", "markets": markets}
+    ]
+    snaps, bars = universe()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config={**_two_slots(), "symbols": CONFIG["symbols"] + extra},
+        positions=[{**position, "qty": 1, "market_val": 10}] if position else [],
+        adapter=FakeAdapter(),
+    )
+    assert result["summary"]["allocation"] is None
+    assert any(s["action"] == "enter" for s in result["summary"]["skipped_intents"])
+    assert not any(o["side"] == "BUY" for o in result["orders"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "amounts,error",
+    [
+        (None, "no active allocation config"),
+        ({"retired": 10}, "unknown strategy"),
+        ({"trend": 0}, "strategy_amounts"),
+    ],
+)
+async def test_allocation_error_preserves_rotation_and_stop_loss_sells(
+    env, amounts, error
+):
+    snaps, bars = universe()
+    cfg = _two_slots()
+    if amounts is None:
+        cfg.pop("allocation_config")
+    else:
+        env["db"].orders["old"] = _order_row(
+            owner_id=OWNER, symbol="OLD.US", risk_basis={"strategy_amounts": amounts}
+        )
+    adapter = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config=cfg,
+        positions=[
+            {"code": "CCC.US", "qty": 10, "cost_price": 10},
+            {"code": "BBB.US", "qty": 10, "cost_price": 20},
+        ],
+        risk_config={"stop_loss_pct": 0.1},
+        adapter=adapter,
+    )
+    assert error in result["summary"]["allocation_error"]
+    assert result["summary"]["risk"]["exits"][0]["symbol"] == "BBB.US"
+    assert {(o["symbol"], o["side"]) for o in result["orders"]} == {
+        ("CCC.US", "SELL"),
+        ("BBB.US", "SELL"),
+    }
+    assert len(adapter.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_currency_scoped_cash_freeze_and_strategy_headroom(env, monkeypatch):
+    db = env["db"]
+    snaps, bars = universe()
+    decision = datetime.fromisoformat("2026-01-09T16:30:00-05:00")
+    db.ledger.latest_snapshot.return_value.update(cash=610, raw={"frozen_cash": 100})
+    db.ledger.list_snapshot_positions.return_value = [
+        {
+            "code": "CCC.US",
+            "qty": 39,
+            "market_val": 390,
+            "strategy": "trend",
+            "currency": "USD",
+        },
+        {"code": "HK.00700", "qty": 0, "market_val": 9900, "currency": "HKD"},
+        {"code": "BBB.US", "qty": 20, "market_val": 200, "acc_id": 9999},
+    ]
+    for key, extra in {
+        "partial": {
+            "qty": 10,
+            "dealt_qty": 5,
+            "multiplier": 2,
+            "state": "submitted",
+            "submitted_at": datetime(2026, 1, 9, 20, tzinfo=UTC),
+        },
+        "local": {"qty": 5},
+        "elsewhere": {"account_id": "90000002"},
+        "other_currency": {"market": "HK"},
+        "other_env": {"trd_env": "REAL"},
+        "sale": {"side": "SELL"},
+    }.items():
+        db.orders[key] = _order_row(
+            owner_id=OWNER,
+            id=key,
+            symbol="OTHER.US",
+            risk_basis={"strategy_amounts": {"value": 100}},
+            **extra,
+        )
+    cfg = {
+        **CONFIG,
+        "lot_size": {"US": 1},
+        "rotation_config": {
+            **ROTATION_CONFIG,
+            "selection": {
+                **ROTATION_CONFIG["selection"],
+                "max_positions": 3,
+                "enter_rank": 2,
+                "exit_rank": 3,
+            },
+        },
+        "allocation_config": {
+            **ALLOCATION_CONFIG,
+            "strategies": [
+                {"name": name, "enabled": True, "weight": 1, "max_weight": 1}
+                for name in ("trend", "value")
+            ],
+        },
+    }
+    evaluate = AsyncMock(wraps=policy_evaluator.evaluate)
+    monkeypatch.setattr(policy_evaluator, "evaluate", evaluate)
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=decision,
+        config=cfg,
+        adapter=FakeAdapter(),
+    )
+    db.ledger.latest_snapshot.assert_awaited_once_with(OWNER, 90000001, "SIMULATE")
+    db.ledger.list_snapshot_positions.assert_awaited_once_with(OWNER, 1)
+    assert (
+        result["rotation_run"]["config"]["decision_time"] == "2026-01-09T21:30:00+00:00"
+    )
+    plan = result["summary"]["allocation"]
+    assert (plan["currency"], plan["cash"], plan["frozen"], plan["available_cash"]) == (
+        "USD",
+        610,
+        150,
+        260,
+    )
+    trend, value = plan["strategies"]
+    assert (trend["invested"], trend["available_amount"]) == (390, 10)
+    assert (value["pending"], value["available_amount"]) == (150, 250)
+    assert [o["qty"] for o in result["orders"]] == [25, 1]
+    assert [
+        call.kwargs["context"]["cash"] for call in evaluate.await_args_list
+    ] == pytest.approx([460, 210])
+    assert all(call.kwargs["as_of"] == decision for call in evaluate.await_args_list)
+    assert sum(
+        o["risk_basis"]["strategy_amounts"]["trend"] for o in result["orders"]
+    ) == pytest.approx(10)
+
+
+@pytest.mark.asyncio
+async def test_future_balance_never_becomes_buying_power_and_missing_quotes_keep_slot(
+    env,
+):
+    snaps, bars = universe()
+    db = env["db"]
+    db.ledger.latest_snapshot.return_value["observed_at"] = datetime(
+        2026, 1, 10, 1, tzinfo=UTC
+    )
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config=CONFIG,
+        adapter=FakeAdapter(),
+    )
+    assert not result["orders"]
+    assert "ledger cash" in result["summary"]["skipped_intents"][0]["reason"]
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config={**CONFIG, "holdings": {"GONE.US": 10}},
+        adapter=FakeAdapter(),
+    )
+    assert not result["orders"]
+    assert (
+        next(
+            row["action"]
+            for row in result["rotation_run"]["items"]
+            if row["code"] == "GONE.US"
+        )
+        == "hold"
+    )

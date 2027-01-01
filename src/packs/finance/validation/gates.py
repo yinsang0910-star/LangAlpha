@@ -3,12 +3,8 @@
 五层验证引擎的“判官”：输入通用 candidate dict 与可覆盖 config，逐层返回
 ``{"passed": bool, "reasons": [...], "metrics": {...}, "gaps": {...}}``。
 
-Thresholds are read from the merged config. ``DEFAULT_CONFIG`` below is the
-fallback when no owner asset overrides a layer; the product path
-(``strategy_trials.run_trial`` -> ``load_gate_config``) overlays the owner's
-active private asset with scope ``{"validation": "gates"}`` on top of it (see
-``merge_config``). Tightening is automatic and loosening is meant to require
-sign-off — that governance is out of scope here.
+DEFAULT_CONFIG holds numerical settings only. Business decisions require explicit
+criteria in the owner's validation:gates asset. Unconfigured layers only measure.
 
 Candidate schema (all keys optional unless noted; unknown keys ignored):
 
@@ -23,7 +19,7 @@ Candidate schema (all keys optional unless noted; unknown keys ignored):
   ``"trades": [                    # L1 / L3 (one dict per fill/position)``
     ``{``
       ``"id", "symbol", "entry_time", "exit_time",   # ISO date or day index``
-      ``"holding_days": number,``
+      ``"holding_days": number, "benchmark_return": number, # same venue/currency and fill interval``
       ``"capital": number, "cashflow": number,       # gross cashflow (血)``
       ``"fees", "fee_source": "actual"|"estimated"|"paper",``
       ``"fee_inputs": {market, instrument, side, price, quantity, ...},``
@@ -31,7 +27,7 @@ Candidate schema (all keys optional unless noted; unknown keys ignored):
       ``"order_size", "available_depth", "fill_tiers": [{"quantity", "price"}],``
     ``}, ...``
   ``],``
-  ``"benchmark_return": number,    # L1 tail benchmark per group (required)``
+  ``"daily_returns": [number, ...], # portfolio close-to-close net returns for L1``
   ``"trials": [[period_returns, ...], ...],  # L2 whole family, failures included``
   ``"strategy_returns": [ ... ],   # L2 DSR series (defaults to last trial)``
   ``"paper": {                     # L4 simulated trial``
@@ -72,31 +68,35 @@ from src.packs.finance.validation.metrics import (
 DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
     "L0": {},
     "L1": {
-        "min_risk_groups": 30,
         "bootstrap_resamples": 10_000,
         "confidence": 0.95,
         "two_sided_ci": True,
-        "max_drawdown_limit": 0.25,
         "worst_tail_fraction": 0.05,
         "seed": 0,
     },
-    "L2": {
-        "pbo_max": 0.25,  # valid range 0..0.5
-        "dsr_min": 0.95,
-        "n_train_blocks": 4,  # 2N = 8 contiguous blocks
+    "L2": {"n_train_blocks": 4},
+    "L3": {},
+    "L4": {},
+}
+_CRITERIA = {
+    "L0": set(),
+    "L1": {
+        "min_risk_groups",
+        "max_drawdown_limit",
+        "require_positive_ci",
+        "min_tail_excess",
     },
-    "L3": {
-        "max_depth_participation": 0.10,
-    },
+    "L2": {"pbo_max", "dsr_min"},
+    "L3": {"max_depth_participation", "require_positive_net"},
     "L4": {
-        "max_positions_per_market": 2,
-        "max_parallel_positions": 3,
-        "max_new_risk_per_position": 0.005,
-        "max_total_new_risk": 0.015,
-        "one_per_symbol": True,
-        "min_closed_trades": 30,
-        "rolling_oos_window": 10,
-        "require_oos_positive": True,
+        "max_positions_per_market",
+        "max_parallel_positions",
+        "max_new_risk_per_position",
+        "max_total_new_risk",
+        "one_per_symbol",
+        "min_closed_trades",
+        "rolling_oos_window",
+        "require_oos_positive",
     },
 }
 
@@ -110,6 +110,33 @@ def merge_config(config: Mapping[str, Any] | None = None) -> dict[str, dict[str,
                 raise ValueError(f"unknown validation layer: {layer!r}")
             if not isinstance(values, Mapping):
                 raise ValueError(f"config for {layer} must be a mapping")
+            unknown = set(values) - set(merged[layer]) - _CRITERIA[layer]
+            if unknown:
+                raise ValueError(f"unknown {layer} criteria: {sorted(unknown)}")
+            for key, value in values.items():
+                if key.startswith("require_") or key in (
+                    "one_per_symbol",
+                    "two_sided_ci",
+                ):
+                    if not isinstance(value, bool):
+                        raise ValueError(f"{layer}.{key} must be boolean")
+                elif (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                ):
+                    raise ValueError(f"{layer}.{key} must be finite")
+                if key in {
+                    "min_risk_groups",
+                    "bootstrap_resamples",
+                    "seed",
+                    "n_train_blocks",
+                    "max_positions_per_market",
+                    "max_parallel_positions",
+                    "min_closed_trades",
+                    "rolling_oos_window",
+                } and (not isinstance(value, int) or value < 0):
+                    raise ValueError(f"{layer}.{key} must be a nonnegative integer")
             merged[layer].update(values)
     _validate_config(merged)
     return merged
@@ -121,25 +148,37 @@ def _validate_config(cfg: dict[str, dict[str, Any]]) -> None:
         raise ValueError("L1.confidence must be in (0, 1)")
     if int(l1["bootstrap_resamples"]) < 1:
         raise ValueError("L1.bootstrap_resamples must be >= 1")
-    if int(l1["min_risk_groups"]) < 1:
+    if "min_risk_groups" in l1 and (int(l1["min_risk_groups"]) < 1):
         raise ValueError("L1.min_risk_groups must be >= 1")
     if not 0 < float(l1["worst_tail_fraction"]) <= 1:
         raise ValueError("L1.worst_tail_fraction must be in (0, 1]")
-    if float(l1["max_drawdown_limit"]) < 0:
+    if "max_drawdown_limit" in l1 and (float(l1["max_drawdown_limit"]) < 0):
         raise ValueError("L1.max_drawdown_limit must be >= 0")
-    if not 0 <= float(l2["pbo_max"]) <= 0.5:
-        raise ValueError("L2.pbo_max must be in [0, 0.5]")
-    if not 0 <= float(l2["dsr_min"]) <= 1:
+    if "pbo_max" in l2 and (not 0 <= float(l2["pbo_max"]) <= 1):
+        raise ValueError("L2.pbo_max must be in [0, 1]")
+    if "dsr_min" in l2 and (not 0 <= float(l2["dsr_min"]) <= 1):
         raise ValueError("L2.dsr_min must be in [0, 1]")
     if int(l2["n_train_blocks"]) < 1:
         raise ValueError("L2.n_train_blocks must be >= 1")
     l3 = cfg["L3"]
-    if not 0 < float(l3["max_depth_participation"]) <= 1:
+    if "max_depth_participation" in l3 and (
+        not 0 < float(l3["max_depth_participation"]) <= 1
+    ):
         raise ValueError("L3.max_depth_participation must be in (0, 1]")
     l4 = cfg["L4"]
-    if int(l4["min_closed_trades"]) < 1:
+    if l4.get("require_oos_positive") and "rolling_oos_window" not in l4:
+        raise ValueError("L4.rolling_oos_window required for rolling OOS")
+    for key in (
+        "max_positions_per_market",
+        "max_parallel_positions",
+        "max_new_risk_per_position",
+        "max_total_new_risk",
+    ):
+        if key in l4 and l4[key] < 0:
+            raise ValueError(f"L4.{key} must be nonnegative")
+    if "min_closed_trades" in l4 and (int(l4["min_closed_trades"]) < 1):
         raise ValueError("L4.min_closed_trades must be >= 1")
-    if int(l4["rolling_oos_window"]) < 1:
+    if "rolling_oos_window" in l4 and (int(l4["rolling_oos_window"]) < 1):
         raise ValueError("L4.rolling_oos_window must be >= 1")
 
 
@@ -292,7 +331,10 @@ def _resolve_fees(
     """Return (fees, fee_source) / 解析费用，缺失时按费率表估算并标记."""
     if trade.get("fees") is not None:
         source = trade.get("fee_source") or "estimated"
-        return float(trade["fees"]), str(source)
+        amount = float(trade["fees"])
+        if not math.isfinite(amount) or amount < 0:
+            return None, None
+        return amount, str(source)
     inputs = trade.get("fee_inputs")
     if isinstance(inputs, Mapping):
         breakdown = compute_fee(schedule, mode=FeeMode.ESTIMATED, **inputs)
@@ -342,6 +384,9 @@ def _build_risk_groups(
                 "exit": exit_,
                 "pnl": _trade_pnl(trade, schedule),
                 "holding_days": trade.get("holding_days"),
+                "benchmark": trade.get("benchmark_return"),
+                "entry_index": trade.get("entry_index", entry),
+                "exit_index": trade.get("exit_index", exit_),
             }
         )
     rows.sort(
@@ -384,8 +429,22 @@ def _build_risk_groups(
         ]
         if not holding and g["entry"] is not None and g["exit"] is not None:
             holding = [max(1.0, g["exit"] - g["entry"])]
+        if len(g["rows"]) > 1:
+            holding = [
+                max(r["exit_index"] for r in g["rows"])
+                - min(r["entry_index"] for r in g["rows"])
+            ]
+        benchmark = None
+        if capital > 0 and all(
+            type(r["benchmark"]) in (int, float) and math.isfinite(r["benchmark"])
+            for r in g["rows"]
+        ):
+            benchmark = (
+                sum(r["pnl"]["capital"] * r["benchmark"] for r in g["rows"]) / capital
+            )
         out.append(
             {
+                "benchmark": benchmark,
                 "symbol": g["symbol"],
                 "entry": g["entry"],
                 "exit": g["exit"],
@@ -417,8 +476,18 @@ def _gate_l1(
             reasons,
             "trades_missing",
             0,
-            cfg["min_risk_groups"],
+            cfg.get("min_risk_groups"),
             "L1: no trades provided",
+        )
+        return _result(gaps, reasons, metrics)
+    if any(_resolve_fees(trade, schedule)[0] is None for trade in trades):
+        _fail(
+            gaps,
+            reasons,
+            "missing_fees",
+            None,
+            None,
+            "L1: missing costs, net excess unavailable",
         )
         return _result(gaps, reasons, metrics)
     groups = _build_risk_groups(trades, schedule)
@@ -442,8 +511,8 @@ def _gate_l1(
             f"L1: {invalid_capital} risk group(s) have non-positive capital",
         )
 
-    min_groups = int(cfg["min_risk_groups"])
-    if len(returns) < min_groups:
+    min_groups = cfg.get("min_risk_groups")
+    if min_groups is not None and len(returns) < min_groups:
         _fail(
             gaps,
             reasons,
@@ -467,77 +536,90 @@ def _gate_l1(
     block_length = (
         max(1, int(round(statistics.median(holding_values)))) if holding_values else 1
     )
-    metrics["block_length"] = block_length
-
-    ci = block_bootstrap_ci(
-        returns,
-        block_length=block_length,
-        confidence=float(cfg["confidence"]),
-        n_resamples=int(cfg["bootstrap_resamples"]),
-        seed=int(cfg["seed"]),
-        two_sided=bool(cfg["two_sided_ci"]),
+    daily = list(candidate.get("daily_returns") or [])
+    block = min(block_length, len(daily))
+    metrics.update(
+        block_length=block,
+        daily_periods=len(daily),
+        complete_blocks=len(daily) // block if block else 0,
+        max_drawdown=max_drawdown(daily) if daily else None,
     )
-    metrics["bootstrap_ci_lower"] = ci.lower
-    metrics["bootstrap_ci_upper"] = ci.upper
-    if not ci.lower > 0:
+    if len(daily) <= block:
         _fail(
             gaps,
             reasons,
-            "bootstrap_ci_lower",
-            ci.lower,
-            0.0,
-            f"L1: mean {float(cfg['confidence']):.0%} CI lower {ci.lower:.6f} <= 0",
+            "daily_insufficient",
+            len(daily),
+            block_length + 1,
+            "L1: insufficient daily portfolio returns for distinct blocks",
         )
-
-    dd = max_drawdown(returns)
-    metrics["max_drawdown"] = dd
-    dd_limit = float(cfg["max_drawdown_limit"])
-    if dd > dd_limit:
+    else:
+        ci = block_bootstrap_ci(
+            daily,
+            block_length=block,
+            confidence=cfg["confidence"],
+            n_resamples=cfg["bootstrap_resamples"],
+            seed=cfg["seed"],
+            two_sided=cfg["two_sided_ci"],
+        )
+        metrics.update(bootstrap_ci_lower=ci.lower, bootstrap_ci_upper=ci.upper)
+        if ci.lower == ci.upper:
+            _fail(
+                gaps,
+                reasons,
+                "daily_insufficient",
+                ci.lower,
+                None,
+                "L1: degenerate daily bootstrap distribution",
+            )
+        elif cfg.get("require_positive_ci") and ci.lower <= 0:
+            _fail(
+                gaps,
+                reasons,
+                "bootstrap_ci_lower",
+                ci.lower,
+                0,
+                "L1: nonpositive daily CI lower bound",
+            )
+    limit = cfg.get("max_drawdown_limit")
+    if daily and limit is not None and metrics["max_drawdown"] > limit:
         _fail(
             gaps,
             reasons,
             "max_drawdown",
-            dd,
-            dd_limit,
-            f"L1: max drawdown {dd:.4f} > limit {dd_limit:.4f}",
+            metrics["max_drawdown"],
+            limit,
+            "L1: daily portfolio drawdown exceeds limit",
         )
-
-    tail_fraction = float(cfg["worst_tail_fraction"])
-    tail = worst_tail_mean(returns, tail_fraction)
-    raw_benchmark = candidate.get("benchmark_return")
-    benchmark: float | None = None
-    if raw_benchmark is not None and not isinstance(raw_benchmark, bool):
-        try:
-            parsed = float(raw_benchmark)
-        except (TypeError, ValueError):
-            parsed = math.nan
-        if math.isfinite(parsed):
-            benchmark = parsed
-    metrics["worst_tail_mean"] = tail
-    metrics["benchmark_return"] = benchmark
-    if benchmark is None:
+    excess = [
+        group["net_return"] - group["benchmark"]
+        for group in groups
+        if group["benchmark"] is not None and group["capital"] > 0
+    ]
+    metrics["matched_groups"] = len(excess)
+    metrics["worst_tail_mean"] = None
+    if len(excess) != len(groups):
         _fail(
             gaps,
             reasons,
             "benchmark_missing",
-            None,
-            "finite benchmark_return",
-            "L1: benchmark_return missing (no benchmark data supplied)",
+            len(excess),
+            len(groups),
+            "L1: missing same-market, same-currency benchmark for holding interval",
         )
-        return _result(gaps, reasons, metrics)
-    if tail < benchmark:
-        _fail(
-            gaps,
-            reasons,
-            "worst_tail_mean",
-            tail,
-            benchmark,
-            f"L1: worst {tail_fraction:.0%} group mean {tail:.6f} < benchmark {benchmark:.6f}",
-        )
+    else:
+        tail = worst_tail_mean(excess, cfg["worst_tail_fraction"])
+        metrics["worst_tail_mean"] = tail
+        if "min_tail_excess" in cfg and tail < cfg["min_tail_excess"]:
+            _fail(
+                gaps,
+                reasons,
+                "worst_tail_mean",
+                tail,
+                cfg["min_tail_excess"],
+                "L1: holding-period excess tail below limit",
+            )
     return _result(gaps, reasons, metrics)
-
-
-# --------------------------------------------------------------------------- L2
 
 
 def _gate_l2(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, Any]:
@@ -556,8 +638,15 @@ def _gate_l2(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
         )
         return _result(gaps, reasons, metrics)
     trials = [list(map(float, series)) for series in trials_raw]
+    metrics["parameter_versions"] = len(trials)
+    trials = [list(x) for x in dict.fromkeys(tuple(x) for x in trials)]
     n_trials = len(trials)
+    metrics["independence_assumption"] = (
+        "distinct aligned series treated as independent"
+    )
     metrics["n_trials"] = n_trials
+    if len({len(x) for x in trials}) == 1:
+        metrics["periods"] = len(trials[0])
     if n_trials < 2:
         _fail(
             gaps,
@@ -598,8 +687,8 @@ def _gate_l2(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
     pbo = pbo_cscv(matrix, n_train_blocks=n_blocks)
     metrics["pbo"] = pbo.pbo
     metrics["pbo_splits"] = pbo.n_splits
-    pbo_max = float(cfg["pbo_max"])
-    if pbo.pbo > pbo_max:
+    pbo_max = cfg.get("pbo_max")
+    if pbo_max is not None and pbo.pbo > pbo_max:
         _fail(
             gaps,
             reasons,
@@ -632,8 +721,8 @@ def _gate_l2(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
     metrics["dsr_expected_max_sharpe"] = dsr.expected_max_sharpe
     metrics["dsr_skew"] = dsr.skew
     metrics["dsr_kurtosis"] = dsr.kurtosis
-    dsr_min = float(cfg["dsr_min"])
-    if dsr.probability < dsr_min:
+    dsr_min = cfg.get("dsr_min")
+    if dsr_min is not None and dsr.probability < dsr_min:
         _fail(
             gaps,
             reasons,
@@ -667,7 +756,7 @@ def _gate_l3(
         _fail(gaps, reasons, "trades_missing", 0, 1, "L3: no trades provided")
         return _result(gaps, reasons, metrics)
 
-    max_part = float(cfg["max_depth_participation"])
+    max_part = cfg.get("max_depth_participation")
     total_fees = total_slip = total_impact = total_net = 0.0
     total_cost = 0.0
     net_returns: list[float] = []
@@ -698,13 +787,16 @@ def _gate_l3(
 
         order_size = trade.get("order_size")
         depth = trade.get("available_depth")
-        if order_size is None or depth is None:
+        exit_depth = trade.get("exit_depth", depth)
+        if any(
+            type(v) not in (float, int) or not math.isfinite(v) or v <= 0
+            for v in (order_size, depth, exit_depth)
+        ):
             missing_depth += 1
         else:
-            order_d, depth_d = float(order_size), float(depth)
-            participation = order_d / depth_d if depth_d > 0 else math.inf
+            participation = order_size / min(depth, exit_depth)
             worst_part = max(worst_part, participation)
-            if participation > max_part:
+            if max_part is not None and participation > max_part:
                 gap_key = f"participation:{trade.get('id', idx)}"
                 _fail(
                     gaps,
@@ -735,7 +827,7 @@ def _gate_l3(
         total_cost=total_cost,
         total_net_pnl=total_net,
         mean_net_return=float(np.mean(net_returns)) if net_returns else None,
-        max_participation=worst_part if worst_part else None,
+        max_participation=None if missing_depth else worst_part,
         missing_fee_trades=missing_fees,
         missing_depth_trades=missing_depth,
         estimated_fee_trades=estimated,
@@ -744,6 +836,9 @@ def _gate_l3(
         ladder_short_trades=ladder_short,
     )
     if missing_fees:
+        metrics.update(
+            total_net_pnl=None, total_cost=None, total_fees=None, mean_net_return=None
+        )
         _fail(
             gaps,
             reasons,
@@ -761,7 +856,25 @@ def _gate_l3(
             0,
             f"L3: {missing_depth} trade(s) lack order_size/available_depth for participation check",
         )
-    if total_net <= 0:
+    currencies = {trade.get("currency") for trade in trades}
+    if len(currencies) > 1:
+        metrics.update(
+            total_net_pnl=None,
+            total_cost=None,
+            total_fees=None,
+            total_slippage=None,
+            total_impact=None,
+        )
+        if cfg.get("require_positive_net"):
+            _fail(
+                gaps,
+                reasons,
+                "fx_missing",
+                None,
+                None,
+                "L3: no FX basis for a combined after-cost PnL",
+            )
+    elif not missing_fees and cfg.get("require_positive_net") and total_net <= 0:
         _fail(
             gaps,
             reasons,
@@ -770,7 +883,12 @@ def _gate_l3(
             0.0,
             f"L3: after-cost net PnL {total_net:.2f} <= 0",
         )
-    if net_returns and float(np.mean(net_returns)) <= 0:
+    if (
+        not missing_fees
+        and cfg.get("require_positive_net")
+        and net_returns
+        and float(np.mean(net_returns)) <= 0
+    ):
         _fail(
             gaps,
             reasons,
@@ -839,9 +957,9 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
             )
             continue
         risks.append(risk)
-    max_mkt = int(cfg["max_positions_per_market"])
+    max_mkt = cfg.get("max_positions_per_market")
     for market, count in per_market.items():
-        if count > max_mkt:
+        if max_mkt is not None and count > max_mkt:
             _fail(
                 gaps,
                 reasons,
@@ -850,8 +968,8 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
                 max_mkt,
                 f"L4: {count} parallel positions in {market} > {max_mkt}",
             )
-    max_parallel = int(cfg["max_parallel_positions"])
-    if len(positions) > max_parallel:
+    max_parallel = cfg.get("max_parallel_positions")
+    if max_parallel is not None and len(positions) > max_parallel:
         _fail(
             gaps,
             reasons,
@@ -860,9 +978,9 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
             max_parallel,
             f"L4: {len(positions)} parallel positions > {max_parallel}",
         )
-    max_risk_pos = float(cfg["max_new_risk_per_position"])
+    max_risk_pos = cfg.get("max_new_risk_per_position")
     for pos_i, risk in enumerate(risks):
-        if risk > max_risk_pos:
+        if max_risk_pos is not None and risk > max_risk_pos:
             _fail(
                 gaps,
                 reasons,
@@ -872,8 +990,8 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
                 f"L4: position {pos_i} new risk {risk:.4f} > {max_risk_pos:.4f}",
             )
     total_risk = sum(risks)
-    max_total = float(cfg["max_total_new_risk"])
-    if total_risk > max_total:
+    max_total = cfg.get("max_total_new_risk")
+    if max_total is not None and total_risk > max_total:
         _fail(
             gaps,
             reasons,
@@ -882,7 +1000,7 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
             max_total,
             f"L4: total new risk {total_risk:.4f} > {max_total:.4f}",
         )
-    if cfg["one_per_symbol"] and len(symbols) != len(set(symbols)):
+    if cfg.get("one_per_symbol") and len(symbols) != len(set(symbols)):
         dupes = sorted({s for s in symbols if symbols.count(s) > 1})
         _fail(
             gaps,
@@ -901,7 +1019,7 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
                 closed_returns.append(float(val))
         elif isinstance(item, (int, float)) and not isinstance(item, bool):
             closed_returns.append(float(item))
-    min_closed = int(cfg["min_closed_trades"])
+    min_closed = cfg.get("min_closed_trades")
     metrics.update(
         open_positions=len(positions),
         positions_per_market=per_market,
@@ -909,7 +1027,7 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
         missing_new_risk=missing_risk,
         closed_trades=len(closed_returns),
     )
-    if len(closed_returns) < min_closed:
+    if min_closed is not None and len(closed_returns) < min_closed:
         _fail(
             gaps,
             reasons,
@@ -921,8 +1039,10 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
 
     oos_raw = paper.get("oos_returns")
     oos = [float(x) for x in oos_raw] if oos_raw is not None else closed_returns
-    window = int(cfg["rolling_oos_window"])
+    window = cfg.get("rolling_oos_window")
     metrics["oos_series_length"] = len(oos)
+    if window is None:
+        return _result(gaps, reasons, metrics)
     if len(oos) < window:
         _fail(
             gaps,
@@ -932,14 +1052,14 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
             window,
             f"L4: {len(oos)} returns < rolling window {window} for OOS revalidation",
         )
-    elif cfg["require_oos_positive"]:
+    else:
         means = [
             float(np.mean(oos[i : i + window])) for i in range(0, len(oos) - window + 1)
         ]
         worst = min(means)
         metrics["rolling_oos_windows"] = len(means)
         metrics["worst_rolling_oos_mean"] = worst
-        if worst <= 0:
+        if cfg.get("require_oos_positive") and worst <= 0:
             _fail(
                 gaps,
                 reasons,
@@ -982,6 +1102,13 @@ def evaluate_layers(
         "L3": _gate_l3(candidate, cfg["L3"], schedule),
         "L4": _gate_l4(candidate, cfg["L4"]),
     }
+    for name, criteria in _CRITERIA.items():
+        if name != "L0":
+            layers[name]["measurement_only"] = not bool(
+                criteria.intersection(cfg[name])
+            )
+            if layers[name]["measurement_only"]:
+                layers[name]["passed"] = False
     layers["passed"] = all(
         layers[name]["passed"] for name in ("L0", "L1", "L2", "L3", "L4")
     )

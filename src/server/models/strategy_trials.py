@@ -5,13 +5,13 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class TrialCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     template: str
-    params: dict[str, Any] = Field(default_factory=dict)
+    params: dict[str, Any]
     symbols: list[str] = Field(min_length=1)
     start_date: date
     end_date: date
@@ -21,8 +21,20 @@ class TrialCreateIn(BaseModel):
     impact_bps: float = Field(ge=0)
     benchmark: str | None = Field(default=None, max_length=64)
 
+    @model_validator(mode="after")
+    def check_trial(self):
+        from src.server.services.strategy_trials import TrialInvalid, validate_trial
+
+        try:
+            validate_trial(self.model_dump())
+        except TrialInvalid as exc:
+            raise ValueError(exc.message) from exc
+        return self
+
 
 class TrialRunOut(BaseModel):
+    """L1 tail is capital-weighted holding-interval excess. Daily net returns drive drawdown and L2."""
+
     id: str
     trial_id: str
     run_no: int

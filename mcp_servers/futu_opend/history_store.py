@@ -1,12 +1,8 @@
 """Local on-disk cache for Futu history K-line bars.
 
-One JSONL file per (code, ktype, autype) holds every bar fetched so far,
-deduplicated on (code, ktype, time_key). A sibling ``.coverage.json`` records
-the date ranges already requested, so a re-run only asks OpenD for the gaps
-and a symbol already on disk never costs another weekly quota slot.
-
-Only completed past ranges with data become coverage: today, future dates and
-empty answers are never marked covered and are requested again next time.
+One atomic JSONL generation per code, interval, adjustment and exchange-local
+retrieval date. Only returned closed sessions count as coverage. A current
+adjustment cannot be relabelled as a historical observation.
 
 Directory: ``FUTU_HISTORY_DIR`` (default ``./data/futu_history``), evicted
 oldest-first once total bytes exceed ``FUTU_HISTORY_MAX_BYTES`` (default 256 MiB).
@@ -19,7 +15,12 @@ import json
 import os
 import re
 import tempfile
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
+import math
+from zoneinfo import ZoneInfo
+from filelock import FileLock, Timeout
+from market_protocol.calendars import get_calendar
+from market_protocol.symbology import market_home
 from pathlib import Path
 from typing import Any
 
@@ -102,95 +103,47 @@ def _write_atomic(path: Path, text: str) -> None:
         raise
 
 
-def _load_cache(
-    bars_path: Path, coverage_path: Path
-) -> tuple[list[dict[str, Any]], list[list[str]]]:
-    """Read bars and coverage; a damaged file is treated as absent so it rebuilds."""
-    cached: list[dict[str, Any]] = []
-    bars_damaged = False
-    if bars_path.exists():
-        try:
-            cached = _read_jsonl(bars_path)
-        except (OSError, ValueError):
-            cached, bars_damaged = [], True
-    covered: list[list[str]] = []
-    if coverage_path.exists():
-        try:
-            loaded = json.loads(coverage_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            loaded = None
-        if isinstance(loaded, list):
-            covered = loaded
-    if bars_damaged:
-        # forget coverage so the damaged series is fetched and rewritten
-        return [], []
-    return cached, covered
-
-
-def _merge(ranges: list[list[str]]) -> list[list[str]]:
-    merged: list[list[str]] = []
-    valid = [
-        list(r)
-        for r in ranges
-        if isinstance(r, (list, tuple))
-        and len(r) == 2
-        and all(isinstance(x, str) for x in r)
-    ]
-    for start, end in sorted(valid):
-        if merged and start <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], end)
-        else:
-            merged.append([start, end])
-    return merged
-
-
-def _gaps(start: str, end: str, covered: list[list[str]]) -> list[tuple[str, str]]:
-    """Uncovered sub-ranges of [start, end], inclusive."""
-    gaps: list[tuple[str, str]] = []
-    cursor = _day(start)
-    last = _day(end)
-    for cov_start, cov_end in _merge(covered):
-        try:
-            c_start, c_end = _day(cov_start), _day(cov_end)
-        except FutuAdapterError:
-            continue
-        if c_end < cursor:
-            continue
-        if c_start > last:
-            break
-        if c_start > cursor:
-            gaps.append((cursor.isoformat(), (c_start - timedelta(days=1)).isoformat()))
-        cursor = max(cursor, c_end + timedelta(days=1))
-        if cursor > last:
-            break
-    if cursor <= last:
-        gaps.append((cursor.isoformat(), last.isoformat()))
-    return gaps
-
-
-def _evict(base: Path, keep_stem: str, max_bytes: int) -> None:
+def _evict(base: Path, keep: Path, max_bytes: int) -> None:
     if max_bytes <= 0:
         return
-    groups: dict[str, list[Path]] = {}
-    for path in base.iterdir():
-        if not path.is_file():
-            continue
-        if path.name.endswith(".jsonl"):
-            stem = path.name[: -len(".jsonl")]
-        elif path.name.endswith(".coverage.json"):
-            stem = path.name[: -len(".coverage.json")]
-        else:
-            continue
-        groups.setdefault(stem, []).append(path)
-    total = sum(p.stat().st_size for files in groups.values() for p in files)
-    for stem in sorted(groups, key=lambda s: max(p.stat().st_mtime for p in groups[s])):
-        if total <= max_bytes:
-            break
-        if stem == keep_stem:
-            continue
-        for path in groups[stem]:
-            total -= path.stat().st_size
-            path.unlink(missing_ok=True)
+    with FileLock(str(base / ".eviction.lock")):
+        entries = [(p.stat(), p) for p in base.glob("*.jsonl")]
+        total = sum(stat.st_size for stat, _ in entries)
+        for stat, path in sorted(entries, key=lambda pair: pair[0].st_mtime):
+            if total <= max_bytes:
+                break
+            if path == keep:
+                continue
+            with contextlib.suppress(Timeout):
+                with FileLock(str(path) + ".lock", timeout=0):
+                    path.unlink(missing_ok=True)
+                    total -= stat.st_size
+
+
+def _complete(row):
+    return row.get("closed") is not False and all(
+        isinstance(row.get(k), (float, int))
+        and not isinstance(row[k], bool)
+        and math.isfinite(row[k])
+        and row[k] > 0
+        for k in ("open", "close")
+    )
+
+
+def _missing_sessions(start, end, cached, calendar):
+    first = last = None
+    day = start
+    while day <= end:
+        if calendar.is_trading_day(day):
+            if day.isoformat() not in cached:
+                first = first or day
+                last = day
+            elif first:
+                yield first.isoformat(), last.isoformat()
+                first = None
+        day += timedelta(days=1)
+    if first:
+        yield first.isoformat(), last.isoformat()
 
 
 def load_bars(
@@ -202,6 +155,7 @@ def load_bars(
     *,
     client: FutuOpenD | None = None,
     root: str | Path | None = None,
+    as_of: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Bars for ``code`` in [start, end]: read disk first, fetch only the gaps."""
     if _day(start) > _day(end):
@@ -211,49 +165,89 @@ def load_bars(
     autype = str(autype).strip().lower()
     base = _root(root)
     stem = _stem(code, ktype, autype)
-    bars_path = _path_in(base, f"{stem}.jsonl")
-    coverage_path = _path_in(base, f"{stem}.coverage.json")
-
-    cached, covered = _load_cache(bars_path, coverage_path)
-    gaps = _gaps(start, end, covered)
-    if gaps:
+    now = datetime.now(UTC)
+    if as_of is not None and as_of.utcoffset() is None:
+        raise FutuAdapterError("invalid_argument", "as_of must include timezone")
+    at = min(as_of or now, now)
+    prefix, _, suffix = code.partition(".")
+    home = market_home((prefix if prefix in ("US", "HK") else suffix).lower())
+    if not home or ktype != "K_DAY":
+        # Intraday series cannot establish a complete session from a single row.
         api = client or FutuOpenD(OpenDConfig.from_env())
-        fetched: list[dict[str, Any]] = []
-        new_ranges: list[list[str]] = []
-        yesterday = date.today() - timedelta(days=1)
-        for gap_start, gap_end in gaps:
-            rows = api.history_kline(
-                code, gap_start, gap_end, ktype=ktype, autype=autype
-            )
-            fetched.extend(rows)
-            covered_end = min(_day(gap_end), yesterday)
-            if rows and covered_end >= _day(gap_start):
-                new_ranges.append([gap_start, covered_end.isoformat()])
-        by_key: dict[tuple[Any, str, Any], dict[str, Any]] = {
-            (row.get("code"), ktype, row.get("time_key")): row for row in cached
-        }
-        for row in fetched:
-            by_key[(row.get("code"), ktype, row.get("time_key"))] = {
-                **row,
-                "ktype": ktype,
-                "autype": autype,
-            }
-        cached = sorted(by_key.values(), key=lambda row: str(row.get("time_key") or ""))
+        return api.history_kline(code, start, end, ktype=ktype, autype=autype)
+    calendar = get_calendar(home[0])
+    zone = ZoneInfo(home[1])
+    day = at.astimezone(zone).date()
+    close = calendar.session_close_ms(day)
+    last = (
+        day
+        if close is not None and close <= at.timestamp() * 1000
+        else calendar.previous_session(day)
+    )
+    adjusted = autype in ("qfq", "hfq")
+    version = day.isoformat() if adjusted else "raw"
+    path = _path_in(base, f"{stem}_{version}.jsonl")
+    with FileLock(str(path) + ".lock"):
         try:
-            _write_atomic(
-                bars_path,
-                "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in cached),
-            )
-            _write_atomic(
-                coverage_path,
-                json.dumps(_merge(covered + new_ranges)),
-            )
-        except OSError as exc:
+            cached = {
+                row["time_key"][:10]: row
+                for row in _read_jsonl(path)
+                if row["code"] == code
+                and row["adjustment_version"] == version
+                and _complete(row)
+            }
+        except (FileNotFoundError, KeyError, TypeError, ValueError):
+            cached = {}
+        gaps = list(
+            _missing_sessions(_day(start), min(_day(end), last), cached, calendar)
+        )
+        if gaps and adjusted and day != now.astimezone(zone).date():
             raise FutuAdapterError(
-                "source_error", f"cannot write history cache: {exc}"
-            ) from exc
-        _evict(base, stem, _max_bytes())
-    return [row for row in cached if start <= str(row.get("time_key", ""))[:10] <= end]
+                "source_error",
+                f"no archived adjustment version for {code} at {version}",
+            )
+        if gaps:
+            api = client or FutuOpenD(OpenDConfig.from_env())
+            for first, final in gaps:
+                rows = api.history_kline(code, first, final, ktype=ktype, autype=autype)
+                for row in rows:
+                    key = str(row.get("time_key", ""))[:10]
+                    if (
+                        row.get("code") != code
+                        or not first <= key <= final
+                        or not _complete(row)
+                    ):
+                        continue
+                    if calendar.is_trading_day(_day(key)):
+                        cached[key] = {
+                            **row,
+                            "ktype": ktype,
+                            "autype": autype,
+                            "adjustment_version": version,
+                        }
+            if adjusted and datetime.now(zone).date() != day:
+                raise FutuAdapterError(
+                    "source_error", "adjustment date changed during retrieval"
+                )
+            try:
+                _write_atomic(
+                    path,
+                    "".join(
+                        json.dumps(cached[k], ensure_ascii=False, allow_nan=False)
+                        + "\n"
+                        for k in sorted(cached)
+                    ),
+                )
+            except (OSError, ValueError) as exc:
+                raise FutuAdapterError(
+                    "source_error", f"cannot write history cache: {exc}"
+                ) from exc
+            _evict(base, path, _max_bytes())
+        return [
+            cached[k]
+            for k in sorted(cached)
+            if start <= k <= min(end, last.isoformat())
+        ]
 
 
 def quota_status(

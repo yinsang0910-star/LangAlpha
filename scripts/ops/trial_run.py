@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from datetime import datetime
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -24,13 +25,8 @@ from typing import Any
 # Run as a script, sys.path[0] is scripts/ops, not the repo root.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from mcp_servers.futu_opend.adapter import (  # noqa: E402
-    FutuAdapterError,
-    FutuOpenD,
-    OpenDConfig,
-)
+from mcp_servers.futu_opend.adapter import FutuAdapterError  # noqa: E402
 from scripts.ops._db import build_db_uri, point_app_pool_at  # noqa: E402
-from scripts.ops.aodink_market import fetch_daily_bars  # noqa: E402
 from src.server.services.strategy_trials import TrialError  # noqa: E402
 
 
@@ -42,6 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--owner-id", required=True, help="owner user id (explicit for operators)"
     )
     parser.add_argument("--trial-id", required=True, help="strategy trial id (UUID)")
+    parser.add_argument(
+        "--as-of", type=datetime.fromisoformat, help="timezone-aware decision timestamp"
+    )
     parser.add_argument("--dsn", help="database URI (default: from DB_*)")
     return parser
 
@@ -84,22 +83,14 @@ def _print_run(run: dict[str, Any]) -> None:
         )
 
 
-async def run(args: argparse.Namespace, adapter: Any | None = None) -> int:
+async def run(args: argparse.Namespace) -> int:
     from src.server.database import pool as db_pool
     from src.server.services import strategy_trials as service
-
-    api = adapter or FutuOpenD(OpenDConfig.from_env())
-
-    def bars_provider(symbol: str, start: str, end: str) -> list[dict[str, Any]]:
-        bars = fetch_daily_bars([symbol], None, api, start=start, end=end)
-        return bars.get(str(symbol).strip().upper(), [])
 
     app_pool = db_pool.get_or_create_pool()
     await app_pool.open()
     try:
-        row = await service.run_trial(
-            args.owner_id, args.trial_id, bars_provider=bars_provider
-        )
+        row = await service.run_trial(args.owner_id, args.trial_id, as_of=args.as_of)
     finally:
         await app_pool.close()
     _print_run(row)

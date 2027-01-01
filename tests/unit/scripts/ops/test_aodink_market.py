@@ -15,7 +15,9 @@ from scripts.ops import aodink_market as market
 
 
 class FakeAdapter:
-    def __init__(self, rows: dict[str, list[dict]], snapshots: list[dict] | None = None):
+    def __init__(
+        self, rows: dict[str, list[dict]], snapshots: list[dict] | None = None
+    ):
         self.rows = rows
         self.snapshots = snapshots or []
         self.calls: list[tuple] = []
@@ -46,8 +48,10 @@ def _row(code: str, day: date, close: float) -> dict:
     }
 
 
-def test_fetch_daily_bars_maps_fields_sorts_and_drops_unclosed_day(tmp_path):
-    today = date.today()
+def test_fetch_daily_bars_maps_fields_sorts_and_drops_unclosed_day(
+    tmp_path, monkeypatch
+):
+    today = date(2026, 1, 9)
     days = [today - timedelta(days=n) for n in (4, 3, 2, 1, 0)]
     code = "HK.00700"
     rows = {
@@ -56,7 +60,23 @@ def test_fetch_daily_bars_maps_fields_sorts_and_drops_unclosed_day(tmp_path):
     }
     adapter = FakeAdapter(rows)
 
-    bars = market.fetch_daily_bars([code.lower()], 10, adapter, history_root=tmp_path)
+    from datetime import UTC, datetime
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime(2026, 1, 9, 7, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(market.history_store, "datetime", Clock)
+    bars = market.fetch_daily_bars(
+        [code.lower()],
+        None,
+        adapter,
+        start=days[0],
+        end=days[-1],
+        as_of=Clock.now(UTC),
+        history_root=tmp_path,
+    )
 
     assert list(bars) == [code]
     result = bars[code]
@@ -75,6 +95,7 @@ def test_fetch_daily_bars_maps_fields_sorts_and_drops_unclosed_day(tmp_path):
         "turnover": 1_000_000.0,
         "ktype": "K_DAY",
         "autype": "QFQ",
+        "adjustment_version": "2026-01-09",
     }
     call = adapter.calls[0]
     assert call[0] == "history_kline"
@@ -82,12 +103,9 @@ def test_fetch_daily_bars_maps_fields_sorts_and_drops_unclosed_day(tmp_path):
 
 
 def test_fetch_daily_bars_uses_history_cache_and_explicit_range(tmp_path):
-    today = date.today()
-    start, end = today - timedelta(days=20), today - timedelta(days=10)
+    start, end = date(2026, 1, 5), date(2026, 1, 6)
     code = "US.AAPL"
-    adapter = FakeAdapter(
-        {code: [_row(code, start, 200.0), _row(code, end, 201.0)]}
-    )
+    adapter = FakeAdapter({code: [_row(code, start, 200.0), _row(code, end, 201.0)]})
 
     first = market.fetch_daily_bars(
         [code], None, adapter, start=start, end=end, history_root=tmp_path
@@ -109,7 +127,11 @@ def test_fetch_daily_bars_rejects_bad_arguments(tmp_path):
         market.fetch_daily_bars(["HK.00700"], 0, FakeAdapter({}), history_root=tmp_path)
     with pytest.raises(ValueError, match="start and end"):
         market.fetch_daily_bars(
-            ["HK.00700"], None, FakeAdapter({}), start="2026-01-01", history_root=tmp_path
+            ["HK.00700"],
+            None,
+            FakeAdapter({}),
+            start="2026-01-01",
+            history_root=tmp_path,
         )
     with pytest.raises(ValueError, match="after"):
         market.fetch_daily_bars(
@@ -141,6 +163,11 @@ def test_fetch_snapshots_maps_code_price_turnover_and_market():
 
     snapshots = market.fetch_snapshots(["hk.00700", "US.AAPL"], adapter)
 
+    for snapshot, currency in zip(snapshots, ["HKD", "USD"], strict=True):
+        assert snapshot.pop("currency") == currency
+        assert snapshot.pop("as_of").endswith("+00:00")
+        assert not snapshot.pop("suspension")
+        assert snapshot.pop("lot_size") is None
     assert snapshots == [
         {
             "code": "HK.00700",

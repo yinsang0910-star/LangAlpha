@@ -16,10 +16,48 @@ from src.packs.finance.validation.gates import (
 pytestmark = pytest.mark.pack("finance")
 
 
+OWNER_CRITERIA = {
+    "L0": {},
+    "L1": {
+        "min_risk_groups": 30,
+        "require_positive_ci": True,
+        "min_tail_excess": 0,
+        "max_drawdown_limit": 0.25,
+    },
+    "L2": {
+        "pbo_max": 0.25,  # valid range 0..0.5
+        "dsr_min": 0.95,
+        "n_train_blocks": 4,  # 2N = 8 contiguous blocks
+    },
+    "L3": {
+        "max_depth_participation": 0.10,
+        "require_positive_net": True,
+    },
+    "L4": {
+        "max_positions_per_market": 2,
+        "max_parallel_positions": 3,
+        "max_new_risk_per_position": 0.005,
+        "max_total_new_risk": 0.015,
+        "one_per_symbol": True,
+        "min_closed_trades": 30,
+        "rolling_oos_window": 10,
+        "require_oos_positive": True,
+    },
+}
+
+
+def evaluate_configured(candidate, config=None):
+    criteria = copy.deepcopy(OWNER_CRITERIA)
+    for layer, overrides in (config or {}).items():
+        criteria[layer].update(overrides)
+    return evaluate_layers(candidate, criteria)
+
+
 def make_trades(n: int = 40, **overrides) -> list[dict]:
     trades = []
     for i in range(n):
         trade = {
+            "benchmark_return": 0.0,
             "id": f"t{i}",
             "symbol": f"SYM{i}",
             "entry_time": i * 10,  # day index
@@ -72,7 +110,7 @@ def full_candidate() -> dict:
             "future_fields": [],
         },
         "trades": make_trades(),
-        "benchmark_return": 0.0,
+        "daily_returns": trials[0],
         "trials": trials,
         "strategy_returns": trials[0],
         "paper": make_paper(),
@@ -80,7 +118,7 @@ def full_candidate() -> dict:
 
 
 def test_all_layers_pass_for_clean_candidate() -> None:
-    result = evaluate_layers(full_candidate())
+    result = evaluate_configured(full_candidate())
     assert result["passed"] is True
     for layer in ("L0", "L1", "L2", "L3", "L4"):
         assert result[layer]["passed"], (layer, result[layer]["reasons"])
@@ -131,7 +169,7 @@ def test_l0_failures_explain_reason_and_gap(mutate, gap_key) -> None:
     candidate["data"].pop("source_time", None)
     candidate["data"].pop("decision_time", None)
     mutate(candidate["data"])
-    result = evaluate_layers(candidate)
+    result = evaluate_configured(candidate)
     l0 = result["L0"]
     assert not l0["passed"]
     assert gap_key in l0["gaps"]
@@ -141,7 +179,7 @@ def test_l0_failures_explain_reason_and_gap(mutate, gap_key) -> None:
 def test_l0_missing_timestamps_fails() -> None:
     candidate = full_candidate()
     candidate["data"] = {"adjusted_prices": True, "calendar_consistent": True}
-    l0 = evaluate_layers(candidate)["L0"]
+    l0 = evaluate_configured(candidate)["L0"]
     assert not l0["passed"]
     assert "timestamps_missing" in l0["gaps"]
 
@@ -152,7 +190,7 @@ def test_l0_missing_timestamps_fails() -> None:
 def test_l1_min_risk_groups_gap() -> None:
     candidate = full_candidate()
     candidate["trades"] = make_trades(12)
-    l1 = evaluate_layers(candidate)["L1"]
+    l1 = evaluate_configured(candidate)["L1"]
     assert not l1["passed"]
     assert l1["gaps"]["min_risk_groups"] == {"actual": 12, "threshold": 30}
     assert "12 < required 30" in l1["reasons"][0]
@@ -210,8 +248,10 @@ def test_l1_overlapping_same_symbol_trades_merge() -> None:
             "available_depth": 100,
         },
     ]
+    for trade in trades:
+        trade["benchmark_return"] = 0.0
     candidate["trades"] = trades
-    l1 = evaluate_layers(candidate, {"L1": {"min_risk_groups": 1}})["L1"]
+    l1 = evaluate_configured(candidate, {"L1": {"min_risk_groups": 1}})["L1"]
     assert l1["metrics"]["risk_groups"] == 3
     assert l1["metrics"]["grouped_away"] == 1
     assert l1["passed"], l1["reasons"]
@@ -219,8 +259,9 @@ def test_l1_overlapping_same_symbol_trades_merge() -> None:
 
 def test_l1_negative_edge_fails_ci_and_tail() -> None:
     candidate = full_candidate()
+    candidate["daily_returns"] = [-0.01, -0.02] * 20
     candidate["trades"] = make_trades(40, cashflow=0, fees=5, slippage=1)
-    l1 = evaluate_layers(candidate)["L1"]
+    l1 = evaluate_configured(candidate)["L1"]
     assert not l1["passed"]
     assert "bootstrap_ci_lower" in l1["gaps"]
     assert "worst_tail_mean" in l1["gaps"]
@@ -250,14 +291,16 @@ def test_l1_drawdown_limit_and_benchmark() -> None:
             }
         )
     candidate["trades"] = trades
-    candidate["benchmark_return"] = 0.05
-    l1 = evaluate_layers(candidate)["L1"]
+    candidate["daily_returns"] = [0.5, -0.4] * 20
+    for trade in trades:
+        trade["benchmark_return"] = 0.05
+    l1 = evaluate_configured(candidate)["L1"]
     assert not l1["passed"]
     assert l1["gaps"]["max_drawdown"]["actual"] > 0.25
     assert "max_drawdown" in l1["gaps"]
-    assert l1["gaps"]["worst_tail_mean"]["threshold"] == pytest.approx(0.05)
+    assert l1["gaps"]["worst_tail_mean"]["threshold"] == pytest.approx(0.0)
     # raising limits passes this candidate
-    relaxed = evaluate_layers(
+    relaxed = evaluate_configured(
         candidate,
         {"L1": {"max_drawdown_limit": 0.99, "min_risk_groups": 10}},
     )["L1"]
@@ -267,20 +310,20 @@ def test_l1_drawdown_limit_and_benchmark() -> None:
 
 def test_l1_missing_benchmark_fails_not_zero() -> None:
     candidate = full_candidate()
-    candidate.pop("benchmark_return", None)
-    l1 = evaluate_layers(candidate)["L1"]
+    candidate["trades"][0].pop("benchmark_return")
+    l1 = evaluate_configured(candidate)["L1"]
     assert not l1["passed"]
     assert "benchmark_missing" in l1["gaps"]
-    assert l1["metrics"]["benchmark_return"] is None
+    assert l1["metrics"]["worst_tail_mean"] is None
 
     candidate["benchmark_return"] = None
-    assert "benchmark_missing" in evaluate_layers(candidate)["L1"]["gaps"]
+    assert "benchmark_missing" in evaluate_configured(candidate)["L1"]["gaps"]
 
 
 def test_l1_empty_trades_fails() -> None:
     candidate = full_candidate()
     candidate["trades"] = []
-    l1 = evaluate_layers(candidate)["L1"]
+    l1 = evaluate_configured(candidate)["L1"]
     assert not l1["passed"]
     assert "trades_missing" in l1["gaps"]
 
@@ -294,7 +337,7 @@ def test_l2_noise_family_fails_pbo_and_dsr() -> None:
     noise = rng.normal(0.0, 0.01, size=(200, 8)).T.tolist()
     candidate["trials"] = noise
     candidate["strategy_returns"] = noise[0]
-    l2 = evaluate_layers(candidate)["L2"]
+    l2 = evaluate_configured(candidate)["L2"]
     assert not l2["passed"]
     assert l2["gaps"]["pbo"]["actual"] > 0.25
     assert l2["gaps"]["pbo"]["threshold"] == 0.25
@@ -306,7 +349,7 @@ def test_l2_stable_pbo_but_weak_strategy_fails_dsr_only() -> None:
     candidate = full_candidate()
     rng = np.random.default_rng(1)
     candidate["strategy_returns"] = rng.normal(0.0, 0.01, size=160).tolist()
-    l2 = evaluate_layers(candidate)["L2"]
+    l2 = evaluate_configured(candidate)["L2"]
     assert not l2["passed"]
     assert "pbo" not in l2["gaps"]
     assert "dsr" in l2["gaps"]
@@ -316,21 +359,23 @@ def test_l2_stable_pbo_but_weak_strategy_fails_dsr_only() -> None:
 def test_l2_insufficient_trials_periods_and_bad_config() -> None:
     candidate = full_candidate()
     candidate["trials"] = [stable_trials(n_trials=3)[0]]
-    assert "trials_count" in evaluate_layers(candidate)["L2"]["gaps"]
+    assert "trials_count" in evaluate_configured(candidate)["L2"]["gaps"]
 
     candidate["trials"] = [stable_trials(periods=6, n_trials=3)[i] for i in range(3)]
-    assert "min_periods" in evaluate_layers(candidate)["L2"]["gaps"]
+    assert "min_periods" in evaluate_configured(candidate)["L2"]["gaps"]
 
     candidate["trials"] = [[0.01] * 20, [0.02] * 21]
-    assert "trials_length_mismatch" in evaluate_layers(candidate)["L2"]["gaps"]
+    assert "trials_length_mismatch" in evaluate_configured(candidate)["L2"]["gaps"]
 
     candidate["trials"] = None
-    assert "trials_missing" in evaluate_layers(candidate)["L2"]["gaps"]
+    assert "trials_missing" in evaluate_configured(candidate)["L2"]["gaps"]
 
     with pytest.raises(ValueError):
-        evaluate_layers(full_candidate(), {"L2": {"pbo_max": 0.6}})
+        evaluate_configured(full_candidate(), {"L2": {"pbo_max": 1.1}})
     # pbo_max=0.5 is the upper valid bound and passes the stable family
-    assert evaluate_layers(full_candidate(), {"L2": {"pbo_max": 0.5}})["L2"]["passed"]
+    assert evaluate_configured(full_candidate(), {"L2": {"pbo_max": 0.5}})["L2"][
+        "passed"
+    ]
 
 
 # --------------------------------------------------------------------------- L3
@@ -342,7 +387,7 @@ def test_l3_missing_fees_fails_but_fee_inputs_estimated() -> None:
         {k: v for k, v in t.items() if k not in ("fees", "fee_source")}
         for t in make_trades(5)
     ]
-    l3 = evaluate_layers(candidate)["L3"]
+    l3 = evaluate_configured(candidate)["L3"]
     assert not l3["passed"]
     assert l3["gaps"]["missing_fees"]["actual"] == 5
 
@@ -354,7 +399,7 @@ def test_l3_missing_fees_fails_but_fee_inputs_estimated() -> None:
             "price": 100,
             "quantity": 100,
         }
-    estimated = evaluate_layers(candidate)["L3"]
+    estimated = evaluate_configured(candidate)["L3"]
     assert estimated["metrics"]["estimated_fee_trades"] == 5
     assert estimated["metrics"]["actual_fee_trades"] == 0
     # 29.28 fee vs 200 cashflow -> still positive
@@ -366,31 +411,31 @@ def test_l3_participation_depth_and_fill_tiers() -> None:
     candidate = full_candidate()
     candidate["trades"] = make_trades(5)
     candidate["trades"][0]["order_size"] = 500  # 25% of depth
-    l3 = evaluate_layers(candidate)["L3"]
+    l3 = evaluate_configured(candidate)["L3"]
     assert not l3["passed"]
     assert any(key.startswith("participation:") for key in l3["gaps"])
 
     candidate["trades"] = make_trades(5)
     candidate["trades"][0].pop("available_depth")
-    l3 = evaluate_layers(candidate)["L3"]
+    l3 = evaluate_configured(candidate)["L3"]
     assert l3["gaps"]["missing_depth"]["actual"] == 1
 
     candidate["trades"] = make_trades(5)
     candidate["trades"][0]["fill_tiers"] = [{"quantity": 40, "price": 10.0}]
-    l3 = evaluate_layers(candidate)["L3"]
+    l3 = evaluate_configured(candidate)["L3"]
     assert any(key.startswith("fill_tiers:") for key in l3["gaps"])
 
 
 def test_l3_after_cost_negative_and_paper_marker() -> None:
     candidate = full_candidate()
     candidate["trades"] = make_trades(5, cashflow=1, fees=5, slippage=1)
-    l3 = evaluate_layers(candidate)["L3"]
+    l3 = evaluate_configured(candidate)["L3"]
     assert not l3["passed"]
     assert "after_cost_not_positive" in l3["gaps"]
     assert "after_cost_return_not_positive" in l3["gaps"]
 
     candidate["trades"] = make_trades(5, fee_source="paper")
-    l3 = evaluate_layers(candidate)["L3"]
+    l3 = evaluate_configured(candidate)["L3"]
     assert l3["metrics"]["paper_fee_trades"] == 5
     assert l3["metrics"]["actual_fee_trades"] == 0
     assert l3["passed"]
@@ -402,17 +447,15 @@ def test_l3_after_cost_negative_and_paper_marker() -> None:
 def test_l4_missing_paper_fails() -> None:
     candidate = full_candidate()
     candidate.pop("paper")
-    l4 = evaluate_layers(candidate)["L4"]
+    l4 = evaluate_configured(candidate)["L4"]
     assert not l4["passed"]
     assert "paper_missing" in l4["gaps"]
 
 
 def test_l4_missing_new_risk_fails_not_zero() -> None:
     candidate = full_candidate()
-    candidate["paper"] = make_paper(
-        open_positions=[{"symbol": "A", "market": "HK"}]
-    )
-    l4 = evaluate_layers(candidate)["L4"]
+    candidate["paper"] = make_paper(open_positions=[{"symbol": "A", "market": "HK"}])
+    l4 = evaluate_configured(candidate)["L4"]
     assert not l4["passed"]
     assert "new_risk_missing:0" in l4["gaps"]
     assert l4["metrics"]["missing_new_risk"] == 1
@@ -429,7 +472,7 @@ def test_l4_position_limits_and_risk_budget() -> None:
             {"symbol": "D", "market": "US", "new_risk": 0.004},
         ]
     )
-    l4 = evaluate_layers(candidate)["L4"]
+    l4 = evaluate_configured(candidate)["L4"]
     assert "market_positions:HK" in l4["gaps"]
     assert "max_parallel_positions" in l4["gaps"]
 
@@ -440,12 +483,12 @@ def test_l4_position_limits_and_risk_budget() -> None:
             {"symbol": "B", "market": "US", "new_risk": 0.0051},
         ]
     )
-    l4 = evaluate_layers(candidate)["L4"]
+    l4 = evaluate_configured(candidate)["L4"]
     assert l4["gaps"]["total_new_risk"]["actual"] == pytest.approx(0.0161)
     assert l4["gaps"]["one_per_symbol"]["actual"] == ["A"]
     assert any(k.startswith("new_risk_per_position:") for k in l4["gaps"])
     # one risk over 0.5% and total over 1.5% with per-market/parallel relaxed
-    relaxed = evaluate_layers(
+    relaxed = evaluate_configured(
         candidate,
         {
             "L4": {
@@ -465,18 +508,18 @@ def test_l4_closed_trades_and_rolling_oos() -> None:
     candidate = full_candidate()
     candidate["paper"] = make_paper(closed_trades=[0.01] * 29, oos_returns=None)
     candidate["paper"].pop("oos_returns", None)
-    l4 = evaluate_layers(candidate)["L4"]
+    l4 = evaluate_configured(candidate)["L4"]
     assert l4["gaps"]["min_closed_trades"]["actual"] == 29
 
     candidate["paper"] = make_paper(closed_trades=[0.01] * 20 + [-0.05] * 10)
     candidate["paper"].pop("oos_returns", None)
-    l4 = evaluate_layers(candidate)["L4"]
+    l4 = evaluate_configured(candidate)["L4"]
     assert not l4["passed"]
     assert "rolling_oos_not_positive" in l4["gaps"]
     assert l4["metrics"]["worst_rolling_oos_mean"] < 0
 
     candidate["paper"] = make_paper(oos_returns=[0.01] * 30)
-    l4 = evaluate_layers(candidate)["L4"]
+    l4 = evaluate_configured(candidate)["L4"]
     assert l4["passed"], l4["reasons"]
 
 
@@ -490,8 +533,8 @@ def test_config_merge_and_validation() -> None:
     assert cfg["L1"]["min_risk_groups"] == 5
     assert cfg["L1"]["confidence"] == 0.95
     assert cfg["L4"]["max_parallel_positions"] == 2
-    assert DEFAULT_CONFIG["L1"]["min_risk_groups"] == 30  # defaults untouched
-    assert DEFAULT_CONFIG["L4"]["max_parallel_positions"] == 3
+    assert "min_risk_groups" not in DEFAULT_CONFIG["L1"]
+    assert DEFAULT_CONFIG["L4"] == {}
 
     with pytest.raises(ValueError):
         merge_config({"L9": {}})
@@ -508,5 +551,23 @@ def test_config_merge_and_validation() -> None:
 def test_evaluate_layers_does_not_mutate_candidate() -> None:
     candidate = full_candidate()
     snapshot = copy.deepcopy(candidate)
-    evaluate_layers(candidate)
+    evaluate_configured(candidate)
     assert candidate == snapshot
+
+
+def test_regression_tail_uses_matched_excess_and_zero_depth_is_json_safe():
+    import json
+
+    c = full_candidate()
+    c["benchmark_return"] = 0.1525
+    c["daily_returns"] = [0.1, -0.06, 0.02] * 6
+    c["trades"] = make_trades(
+        1, cashflow=-106, benchmark_return=-0.02, available_depth=0
+    )
+    out = evaluate_layers(c)
+    assert out["L1"]["metrics"]["worst_tail_mean"] == pytest.approx(0.0088)
+    assert out["L1"]["metrics"]["max_drawdown"] == pytest.approx(0.06)
+    assert out["L3"]["metrics"]["max_participation"] is None
+    json.dumps(out, allow_nan=False)
+    assert "min_risk_groups" not in out["L1"]["gaps"]
+    assert out["L1"]["measurement_only"]

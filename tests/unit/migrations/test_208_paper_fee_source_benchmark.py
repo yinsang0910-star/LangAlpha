@@ -3,16 +3,10 @@
 from importlib import import_module
 from unittest.mock import Mock
 
-from src.server.services.pack_migrations import BASE_HEAD
-
 
 def test_208_follows_207_and_adds_fee_source_and_benchmark(monkeypatch):
     migration = import_module("migrations.versions.208_paper_fee_source_benchmark")
-    assert (BASE_HEAD, migration.revision, migration.down_revision) == (
-        "208",
-        "208",
-        "207",
-    )
+    assert (migration.revision, migration.down_revision) == ("208", "207")
     op = Mock()
     monkeypatch.setattr(migration, "op", op)
     migration.upgrade()

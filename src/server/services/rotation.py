@@ -11,52 +11,20 @@
   ``date``, ``close`` and for ``volume_ratio`` ``volume``) are passed in; this
   module never touches the network or OpenD.
 
-Config shape (all keys required, unknown keys rejected) / 配置形状:
-```json
-{
-  "universe": {
-    "markets": ["HK", "US"],     // code suffix after the last "." (or snapshot.market)
-    "min_price": 1.0,            // snapshot.last_price >= min_price
-    "min_turnover": 1000000      // snapshot.turnover >= min_turnover
-  },
-  "factors": {                   // at least one; each has window and weight
-    "momentum":     {"window": 20, "weight": 0.4},  // close/close[-1-w] - 1
-    "trend":        {"window": 20, "weight": 0.3},  // close/SMA(w) - 1
-    "volatility":   {"window": 20, "weight": 0.2},  // -stdev(log returns, w)
-    "volume_ratio": {"window": 20, "weight": 0.1}   // last volume / mean(prior w)
-  },
-  "selection": {
-    "max_positions": 5,
-    "enter_rank": 5,             // must be <= exit_rank (hysteresis)
-    "exit_rank": 10,
-    "min_score": 0.5             // score is a weighted average of factor
-  }                              // percentiles in [0, 1]
-}
-```
-
-Algorithm / 算法:
-1. Filter snapshots by market whitelist, min_price and min_turnover; codes
-   missing or failing any filter are ``skip``-ped with a reason.
-2. Use only bars that had closed by ``as_of`` (``select_closed_bars``): by
-   default bars dated strictly before ``as_of`` day (the as_of daily bar is
-   excluded; a bar with an explicit boolean ``closed`` flag overrides it, and
-   ``closed_bars_only=False`` restores ``<= as_of``). Future bars are always
-   ignored. A code lacking enough closed bars for a configured factor is
-   skipped with a reason (``insufficient bars for ...``).
-3. Each factor's raw value is turned into a cross-sectional percentile
-   ``(count_less + 0.5 * count_equal) / n``; score is the weighted average of
-   percentiles (weights normalised to sum 1). Rank 1 = highest score, ties
-   broken by code ascending.
-4. Actions: held and rank <= exit_rank -> ``hold`` (at most ``max_positions``
-   holds, the lowest-ranked over the cap exit); held and rank > exit_rank, or
-   held and dropped out of scoring -> ``exit``; not held, rank <= enter_rank,
-   score >= min_score and a free slot (``max_positions - holds``) -> ``enter``
-   in rank order; everything else -> ``watch``.
+Market limits are maps keyed by market (single-market scalar inputs remain valid).
+Snapshots require an observation time. Percentiles and ranks are market-local,
+shared slots are filled in descending normalized score order. A missing observation
+retains a held slot without creating an exit signal.
 """
 
 from __future__ import annotations
 
+import asyncio
 import math
+from bisect import bisect_left, bisect_right
+from zoneinfo import ZoneInfo
+from market_protocol.calendars import get_calendar
+from market_protocol.symbology import market_home
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, time
@@ -205,13 +173,30 @@ def validate_config(config: Any) -> dict[str, Any]:
     if exit_rank < enter_rank:
         raise RotationInvalid("selection.exit_rank must be >= selection.enter_rank")
 
+    def limits(key):
+        value = universe[key]
+        if isinstance(value, Mapping):
+            by_market = {
+                str(m).strip().upper(): _number(v, f"universe.{key}.{m}", low=0)
+                for m, v in value.items()
+            }
+            missing = set(markets) - by_market.keys()
+            if missing:
+                raise RotationInvalid(
+                    f"universe.{key} missing limits for {sorted(missing)}"
+                )
+            return by_market
+        if len(set(markets)) > 1:
+            raise RotationInvalid(
+                f"universe.{key} requires per-market limits for {sorted(set(markets))}"
+            )
+        return _number(value, f"universe.{key}", low=0)
+
     return {
         "universe": {
             "markets": sorted(set(markets)),
-            "min_price": _number(universe["min_price"], "universe.min_price", low=0.0),
-            "min_turnover": _number(
-                universe["min_turnover"], "universe.min_turnover", low=0.0
-            ),
+            "min_price": limits("min_price"),
+            "min_turnover": limits("min_turnover"),
         },
         "factors": {name: factors[name] for name in FACTOR_NAMES if name in factors},
         "selection": {
@@ -224,7 +209,7 @@ def validate_config(config: Any) -> dict[str, Any]:
 
 
 async def load_rotation_config(
-    owner_id: str, *, as_of: date | None = None
+    owner_id: str, *, as_of: date | datetime | None = None
 ) -> dict[str, Any]:
     """The owner's active rotation config from private assets.
 
@@ -234,9 +219,7 @@ async def load_rotation_config(
     """
     from src.server.services import private_assets
 
-    effective = None
-    if as_of is not None:
-        effective = datetime.combine(as_of, time(23, 59, 59), tzinfo=UTC)
+    effective = decision_time(as_of) if as_of is not None else None
     assets = await private_assets.active_policies(
         owner_id, as_of=effective, scope=POLICY_SCOPE
     )
@@ -265,6 +248,42 @@ def _parse_date(value: Any, field: str) -> date:
     raise RotationInvalid(f"{field} must be an ISO date or datetime")
 
 
+def decision_time(value: date | str | datetime) -> datetime:
+    """A date-only replay starts at 00:00 UTC. A live local date means now."""
+    if isinstance(value, str):
+        try:
+            value = (
+                date.fromisoformat(value)
+                if len(value) == 10
+                else datetime.fromisoformat(value)
+            )
+        except ValueError:
+            raise RotationInvalid("invalid as_of") from None
+    if isinstance(value, datetime):
+        if value.utcoffset() is None:
+            raise RotationInvalid("as_of requires a timezone")
+        return value.astimezone(UTC)
+    if not isinstance(value, date):
+        raise RotationInvalid("invalid as_of")
+    return (
+        datetime.now(UTC)
+        if value == date.today()
+        else datetime.combine(value, time.min, UTC)
+    )
+
+
+def latest_closed(market: str, at: datetime):
+    home = market_home(market.lower())
+    if not home:
+        raise ValueError(f"no calendar for market {market}")
+    calendar = get_calendar(home[0])
+    day = at.astimezone(ZoneInfo(home[1])).date()
+    close = calendar.session_close_ms(day)
+    if close is None or close > at.timestamp() * 1000:
+        day = calendar.previous_session(day)
+    return calendar, day
+
+
 def _as_float(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -276,7 +295,8 @@ def _code_market(code: str, snapshot: Mapping[str, Any]) -> str:
     raw = snapshot.get("market")
     if isinstance(raw, str) and raw.strip():
         return raw.strip().upper()
-    return code.rsplit(".", 1)[-1].upper() if "." in code else ""
+    prefix, _, suffix = code.upper().partition(".")
+    return prefix if prefix in ("HK", "US") else suffix.rsplit(".", 1)[-1]
 
 
 def select_closed_bars(
@@ -284,18 +304,18 @@ def select_closed_bars(
     as_of: date | str | datetime,
     *,
     closed_bars_only: bool = True,
+    market: str | None = None,
 ) -> list[Mapping[str, Any]]:
-    """The bars that had closed by ``as_of``; future bars are always dropped.
-
-    保守规则（默认 ``closed_bars_only=True``）：只取日期严格早于 ``as_of`` 当日的
-    bar，当日日线在 as_of 时尚未收盘（美股夜盘 / 港股收盘时点不同），不参与评分。
-    bar 带显式布尔 ``closed`` 标记时以标记为准（``True`` 当日可用，``False`` 永不可用）；
-    ``closed_bars_only=False`` 对未标记 bar 恢复 ``bar_date <= as_of``。
-    Raises ``ValueError`` for malformed input.
-    """
-    as_of_date = _parse_date(as_of, "as_of")
+    """Only completed sessions. Legacy unqualified lists have date precision only."""
+    at = decision_time(as_of)
+    calendar, last = latest_closed(market, at) if market else (None, at.date())
     if not isinstance(bars, Sequence) or isinstance(bars, (str, bytes)):
         raise ValueError("bars must be a list")
+    local_day = (
+        at.astimezone(ZoneInfo(market_home(market.lower())[1])).date().isoformat()
+        if market
+        else None
+    )
     selected: list[Mapping[str, Any]] = []
     for bar in bars:
         if not isinstance(bar, Mapping):
@@ -307,13 +327,23 @@ def select_closed_bars(
             bar_date = _parse_date(raw_date, "time_key")
         except RotationInvalid:
             raise ValueError(f"bad bar date {raw_date!r}") from None
-        if bar_date > as_of_date:
+        if bar_date > last or (calendar and not calendar.is_trading_day(bar_date)):
+            continue
+        if bar.get("available_at") and decision_time(bar["available_at"]) > at:
+            continue
+        version = str(bar.get("adjustment_version") or "")
+        if (
+            local_day
+            and len(version) == 10
+            and version[4] == "-"
+            and version > local_day
+        ):
             continue
         closed = bar.get("closed")
         if isinstance(closed, bool):
             if not closed:
                 continue
-        elif closed_bars_only and bar_date == as_of_date:
+        elif not calendar and closed_bars_only and bar_date == last:
             continue
         selected.append(bar)
     return selected
@@ -321,22 +351,28 @@ def select_closed_bars(
 
 def _closed_bars(
     bars: Any,
-    as_of: date,
+    as_of: datetime,
     *,
+    market: str,
     need_volume: bool,
+    periods: int,
     closed_bars_only: bool = True,
 ) -> list[tuple[date, float, float]]:
     """Closed bars as (date, close, volume); strictly ascending."""
     try:
-        selected = select_closed_bars(bars, as_of, closed_bars_only=closed_bars_only)
+        selected = select_closed_bars(
+            bars, as_of, market=market, closed_bars_only=closed_bars_only
+        )
     except ValueError as exc:
         raise _Skip(str(exc)) from None
     closed: list[tuple[date, float, float]] = []
-    for bar in selected:
+    for bar in selected[-periods:]:
         bar_date = _parse_date(bar.get("time_key", bar.get("date")), "time_key")
         close = _as_float(bar.get("close"))
         if close is None or close <= 0:
             raise _Skip(f"bad close on {bar_date}")
+        if bar.get("suspension") or bar.get("suspended") or bar.get("volume") == 0:
+            raise _Skip(f"suspended or zero volume on {bar_date}")
         volume = _as_float(bar.get("volume")) if need_volume else 0.0
         if need_volume and (volume is None or volume < 0):
             raise _Skip(f"bad volume on {bar_date}")
@@ -384,12 +420,6 @@ def _raw_factor(
     return volumes[-1] / average
 
 
-def _percentile(value: float, values: list[float]) -> float:
-    less = sum(1 for v in values if v < value)
-    equal = sum(1 for v in values if v == value)
-    return (less + 0.5 * equal) / len(values)
-
-
 def score_universe(
     config: Mapping[str, Any],
     snapshots: Sequence[Mapping[str, Any]],
@@ -405,18 +435,23 @@ def score_universe(
     Pure: no I/O, no clock, no global state.
     """
     cfg = validate_config(config)
-    as_of_date = _parse_date(as_of, "as_of")
+    at = decision_time(as_of)
     universe = cfg["universe"]
     factors_cfg = cfg["factors"]
     need_volume = "volume_ratio" in factors_cfg
+    periods = max(
+        spec["window"] + (name != "trend") for name, spec in factors_cfg.items()
+    )
     markets = set(universe["markets"])
 
     seen: set[str] = set()
     skipped: list[dict[str, Any]] = []
-    raws: list[tuple[str, dict[str, float]]] = []
+    raws = []
+    populations = {}
+    observations = {}
 
-    def skip(code: str, reason: str) -> None:
-        skipped.append({"code": code, "reason": reason})
+    def skip(code: str, reason: str, *, eliminated=False) -> None:
+        skipped.append({"code": code, "reason": reason, "eliminated": eliminated})
 
     for item in snapshots:
         if not isinstance(item, Mapping):
@@ -432,39 +467,84 @@ def score_universe(
         if market not in markets:
             skip(code, f"market {market or '(none)'} not in {sorted(markets)}")
             continue
-        price = _as_float(item.get("last_price"))
-        if price is None:
-            skip(code, "missing last_price")
+        currency = {"HK": "HKD", "US": "USD"}.get(market)
+        if not currency or (item.get("currency") and item["currency"] != currency):
+            skip(code, "unknown or inconsistent currency")
             continue
-        if price < universe["min_price"]:
-            skip(code, f"last_price {price} < min_price {universe['min_price']}")
+        if item.get("suspension") or item.get("suspended") or item.get("is_suspended"):
+            skip(code, "suspended")
             continue
-        turnover = _as_float(item.get("turnover"))
-        if turnover is None:
-            skip(code, "missing turnover")
+        price, turnover = (
+            _as_float(item.get("last_price")),
+            _as_float(item.get("turnover")),
+        )
+        if price is None or price <= 0:
+            skip(code, "missing or invalid last_price")
             continue
-        if turnover < universe["min_turnover"]:
-            skip(code, f"turnover {turnover} < min_turnover {universe['min_turnover']}")
+        if turnover is None or turnover <= 0:
+            skip(code, "missing or invalid turnover")
             continue
+        stamp = item.get("as_of") or item.get("source_time")
+        try:
+            observed = decision_time(stamp) if stamp else None
+        except RotationInvalid:
+            observed = None
+        calendar, last = latest_closed(market, at)
+        current_day = at.astimezone(ZoneInfo(market_home(market.lower())[1])).date()
+        session_open = calendar.session_open_ms(current_day)
+        earliest = (
+            session_open
+            if session_open and session_open <= at.timestamp() * 1000
+            else calendar.session_open_ms(last)
+        )
+        if observed is None or observed > at or observed.timestamp() * 1000 < earliest:
+            skip(code, "missing, stale or future snapshot at decision time")
+            continue
+        observations[code] = {
+            "market": market,
+            "currency": currency,
+            "snapshot_time": observed.isoformat(),
+            "last_session": last.isoformat(),
+            "lot_size": item.get("lot_size"),
+            "multiplier": item.get("multiplier"),
+        }
+        limits = {}
+        for key in ("min_price", "min_turnover"):
+            raw = universe[key]
+            limits[key] = raw[market] if isinstance(raw, Mapping) else raw
         try:
             bars = _closed_bars(
                 bars_by_code.get(code),
-                as_of_date,
+                at,
+                market=market,
                 need_volume=need_volume,
+                periods=periods,
                 closed_bars_only=closed_bars_only,
             )
             if not bars:
-                raise _Skip(f"no closed bars before {as_of_date}")
+                raise _Skip(f"no closed bars before {at}")
             closes = [b[1] for b in bars]
             volumes = [b[2] for b in bars]
             values = {
                 name: _raw_factor(name, spec["window"], closes, volumes)
                 for name, spec in factors_cfg.items()
             }
+            expected = last
+            for day, _, _ in reversed(bars):
+                if day != expected:
+                    raise _Skip(
+                        f"stale, halted or missing session {expected}; last bar {bars[-1][0]}"
+                    )
+                expected = calendar.previous_session(day)
         except _Skip as exc:
             skip(code, str(exc))
             continue
-        raws.append((code, values))
+        if price < limits["min_price"] or turnover < limits["min_turnover"]:
+            key = "min_price" if price < limits["min_price"] else "min_turnover"
+            skip(code, f"below {key} {limits[key]} {currency}", eliminated=True)
+            continue
+        raws.append((market, code, values))
+        populations.setdefault(market, []).append(code)
 
     for code in extra_codes:
         symbol = str(code).strip()
@@ -473,15 +553,20 @@ def score_universe(
             skip(symbol, "no snapshot")
 
     total_weight = sum(spec["weight"] for spec in factors_cfg.values())
-    columns: dict[str, list[float]] = {
-        name: [values[name] for _, values in raws] for name in factors_cfg
+    columns = {
+        (m, name): sorted(values[name] for market, _, values in raws if market == m)
+        for m in populations
+        for name in factors_cfg
     }
-    scored: list[dict[str, Any]] = []
-    for code, values in raws:
+    scored = []
+    for market, code, values in raws:
         factors: dict[str, Any] = {}
         score = 0.0
         for name, spec in factors_cfg.items():
-            pct = _percentile(values[name], columns[name])
+            col = columns[market, name]
+            pct = (bisect_left(col, values[name]) + bisect_right(col, values[name])) / (
+                2 * len(col)
+            )
             contribution = spec["weight"] * pct / total_weight
             score += contribution
             factors[name] = {
@@ -490,12 +575,28 @@ def score_universe(
                 "weight": spec["weight"],
                 "contribution": contribution,
             }
-        scored.append({"code": code, "score": score, "factors": factors})
+        scored.append(
+            {
+                "code": code,
+                "score": score,
+                "factors": factors,
+                "market": market,
+                "currency": observations[code]["currency"],
+            }
+        )
     scored.sort(key=lambda row: (-row["score"], row["code"]))
-    for index, row in enumerate(scored, start=1):
-        row["rank"] = index
+    ranks = dict.fromkeys(populations, 0)
+    for row in scored:
+        ranks[row["market"]] += 1
+        row["rank"] = ranks[row["market"]]
     skipped.sort(key=lambda row: row["code"])
-    return {"ranked": scored, "skipped": skipped, "universe_count": len(seen)}
+    return {
+        "ranked": scored,
+        "skipped": skipped,
+        "universe_count": len(seen),
+        "populations": populations,
+        "observations": observations,
+    }
 
 
 def _normalize_symbols(symbols: Any, field: str) -> list[str]:
@@ -543,7 +644,12 @@ def decide_actions(
             continue
         actions[code] = ("exit", f"held; rank {row['rank']} > exit_rank {exit_rank}")
 
-    slots = max(0, max_positions - len(kept))
+    unknown = (
+        held
+        - {row["code"] for row in ranked}
+        - {row["code"] for row in skipped if row.get("eliminated")}
+    )
+    slots = max(0, max_positions - len(kept) - len(unknown))
     for row in ranked:
         code = row["code"]
         if code in actions or code in held:
@@ -569,7 +675,9 @@ def decide_actions(
 
     for row in skipped:
         code = row["code"]
-        if code in held:
+        if code in unknown:
+            actions[code] = ("hold", f"held; data gap: {row['reason']}")
+        elif code in held:
             actions[code] = (
                 "exit",
                 f"held; dropped out of ranking: {row['reason']}",
@@ -624,7 +732,9 @@ async def run_rotation(
     Returns the stored run with its items.
     """
     db = db_module or _db()
-    as_of_date = _parse_date(as_of, "as_of")
+    at = decision_time(as_of)
+    if at > datetime.now(UTC):
+        raise RotationInvalid("future as_of decisions are not available")
     current = _normalize_symbols(current_symbols, "current_symbols")
     if not isinstance(snapshots, (list, tuple)):
         raise RotationInvalid("snapshots must be a list of objects")
@@ -633,17 +743,21 @@ async def run_rotation(
     cfg = (
         validate_config(config)
         if config is not None
-        else await load_rotation_config(owner_id, as_of=as_of_date)
+        else await load_rotation_config(owner_id, as_of=at)
     )
     try:
-        scored = score_universe(
+        scored = await asyncio.to_thread(
+            score_universe,
             cfg,
             snapshots,
             bars_by_code,
-            as_of_date,
+            at,
             extra_codes=current,
             closed_bars_only=closed_bars_only,
         )
+        cfg["decision_time"] = at.isoformat()
+        cfg["ranking_populations"] = scored["populations"]
+        cfg["observations"] = scored["observations"]
         items = decide_actions(
             scored["ranked"], scored["skipped"], current, cfg["selection"]
         )

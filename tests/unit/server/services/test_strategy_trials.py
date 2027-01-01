@@ -32,7 +32,12 @@ LOOSE_CONFIG = {
         "max_drawdown_limit": 1.0,
     },
     "L2": {"n_train_blocks": 1, "pbo_max": 0.5, "dsr_min": 0.0},
-    "L4": {"min_closed_trades": 1, "rolling_oos_window": 1, "require_oos_positive": False},
+    "L3": {"max_depth_participation": 1},
+    "L4": {
+        "min_closed_trades": 1,
+        "rolling_oos_window": 1,
+        "require_oos_positive": False,
+    },
 }
 PAPER = {
     "open_positions": [{"symbol": "TEST.HK", "market": "HK", "new_risk": 0.004}],
@@ -134,6 +139,7 @@ class FakeDb:
             "created_at": NOW,
             "finished_at": None,
         }
+        self.trials[trial_id]["state"] = "backtesting"
         self.runs[row["id"]] = row
         return dict(row)
 
@@ -141,17 +147,23 @@ class FakeDb:
         row = self.runs[run_id]
         assert row["owner_id"] == owner_id
         row.update(fields)
+        if row["verdict"].get("passed"):
+            self.trials[row["trial_id"]]["state"] = "validated"
         return dict(row)
 
-    async def list_family_series(self, family_id: str) -> list[list[float]]:
+    async def list_family_series(self, family_id: str, *, as_of):
         out = []
-        for row in sorted(self.runs.values(), key=lambda r: (r["created_at"], r["run_no"])):
+        for row in sorted(
+            self.runs.values(), key=lambda r: (r["created_at"], r["run_no"])
+        ):
             trial = self.trials[row["trial_id"]]
             if trial["family_id"] != family_id or row["status"] != "completed":
                 continue
-            series = (row.get("metrics") or {}).get("strategy_returns")
-            if isinstance(series, list) and series:
-                out.append(list(series))
+            metrics = row["metrics"]
+            if datetime.fromisoformat(metrics["decision_time"]) <= as_of:
+                out.append(
+                    {"version": metrics["version"], "daily": metrics["daily_returns"]}
+                )
         return out
 
 
@@ -181,6 +193,8 @@ def make_bars(symbol: str = "TEST.HK") -> list[dict]:
         bars.append(
             {
                 "time_key": day.isoformat(),
+                "open_depth": 1_000_000,
+                "close_depth": 1_000_000,
                 "open": prev,
                 "high": max(prev, close) * 1.001,
                 "low": min(prev, close) * 0.999,
@@ -252,8 +266,9 @@ async def test_create_get_list_and_family_grouping():
     db = FakeDb()
     a = await service.create_trial(OWNER, trial_in(), db_module=db)
     b = await service.create_trial(
-        OWNER, trial_in(name="same family", params={**TREND_PARAMS, "min_return": 0.05}),
-        db_module=db
+        OWNER,
+        trial_in(name="same family", params={**TREND_PARAMS, "min_return": 0.05}),
+        db_module=db,
     )
     c = await service.create_trial(
         OWNER,
@@ -271,9 +286,10 @@ async def test_create_get_list_and_family_grouping():
     listed = await service.list_trials(OWNER, db_module=db)
     assert {t["id"] for t in listed} == {a["id"], b["id"], c["id"]}
     assert await service.list_trials(OTHER, db_module=db) == []
-    assert [t["id"] for t in await service.list_trials(OWNER, state="rejected", db_module=db)] == [
-        b["id"]
-    ]
+    assert [
+        t["id"]
+        for t in await service.list_trials(OWNER, state="rejected", db_module=db)
+    ] == [b["id"]]
 
     detail = await service.get_trial(OWNER, a["id"], db_module=db)
     assert detail["runs"] == []
@@ -310,13 +326,21 @@ async def test_load_gate_config_reads_private_asset_and_newer_wins(monkeypatch):
         # active_policies is newest first; the newer asset overrides the older
         # and an older layer that fails validation (confidence > 1) is skipped.
         return [
-            {"structured": {"L4": {"max_parallel_positions": 7}, "L1": {"confidence": 0.9}}},
-            {"structured": {"L4": {"max_parallel_positions": 4}, "L1": {"confidence": 1.5}}},
+            {
+                "structured": {
+                    "L4": {"max_parallel_positions": 7},
+                    "L1": {"confidence": 0.9},
+                }
+            },
+            {
+                "structured": {
+                    "L4": {"max_parallel_positions": 4},
+                    "L1": {"confidence": 1.5},
+                }
+            },
         ]
 
-    monkeypatch.setattr(
-        "src.server.services.private_assets.active_policies", active
-    )
+    monkeypatch.setattr("src.server.services.private_assets.active_policies", active)
     overrides = await service.load_gate_config(OWNER)
     # newer asset wins per key; unknown layer keys are dropped; invalid layers skip
     assert overrides == {"L4": {"max_parallel_positions": 7}, "L1": {"confidence": 0.9}}
@@ -324,7 +348,7 @@ async def test_load_gate_config_reads_private_asset_and_newer_wins(monkeypatch):
 
     merged = merge_config(overrides)
     assert merged["L4"]["max_parallel_positions"] == 7
-    assert merged["L4"]["max_new_risk_per_position"] == 0.005  # untouched default
+    assert "max_new_risk_per_position" not in merged["L4"]
     assert merged["L1"]["confidence"] == 0.9
 
 
@@ -364,11 +388,14 @@ async def test_run_records_layers_verdict_and_marks_missing_l2_l4_insufficient()
     layers = run["layers"]
     assert layers["L0"]["status"] == "pass"
     assert layers["L2"]["status"] == "insufficient"
-    assert "trials_count" in layers["L2"]["gaps"] or "trials_missing" in layers["L2"]["gaps"]
+    assert (
+        "trials_count" in layers["L2"]["gaps"]
+        or "trials_missing" in layers["L2"]["gaps"]
+    )
     assert layers["L4"]["status"] == "insufficient"
     assert "paper_missing" in layers["L4"]["gaps"]
     assert layers["passed"] is False
-    assert run["verdict"]["overall"] == "fail"
+    assert run["verdict"]["overall"] == "insufficient"
     assert run["verdict"]["passed"] is False
     assert run["verdict"]["insufficient_layers"] == ["L2", "L4"]
     assert run["verdict"]["reasons"]
@@ -384,7 +411,9 @@ async def test_run_records_layers_verdict_and_marks_missing_l2_l4_insufficient()
 
 
 @pytest.mark.asyncio
-async def test_family_trials_and_policy_config_let_all_layers_pass_to_validated(monkeypatch):
+async def test_family_trials_and_policy_config_let_all_layers_pass_to_validated(
+    monkeypatch,
+):
     db = FakeDb()
     monkeypatch.setattr(
         "src.server.services.private_assets.active_policies",
@@ -404,14 +433,22 @@ async def test_family_trials_and_policy_config_let_all_layers_pass_to_validated(
     assert first["layers"]["L4"]["passed"] is True
     assert db.trials[trial["id"]]["state"] == "backtesting"
 
+    other = await service.create_trial(
+        OWNER,
+        trial_in(
+            benchmark="BENCH.HK",
+            params={**TREND_PARAMS, "lookback": 10, "ma_window": 10},
+        ),
+        db_module=db,
+    )
     second = await service.run_trial(
-        OWNER, trial["id"], bars_provider=bars_provider, paper=PAPER, db_module=db
+        OWNER, other["id"], bars_provider=bars_provider, paper=PAPER, db_module=db
     )
     assert second["layers"]["L2"]["status"] == "pass", second["layers"]["L2"]
     assert second["verdict"]["overall"] == "pass"
     assert second["verdict"]["passed"] is True
     assert second["verdict"]["insufficient_layers"] == []
-    assert db.trials[trial["id"]]["state"] == "validated"
+    assert db.trials[other["id"]]["state"] == "validated"
 
 
 @pytest.mark.asyncio
@@ -437,22 +474,22 @@ async def test_run_trial_fills_real_provenance_and_buy_and_hold_benchmark(monkey
     ]
     expected_bench = bars[-1]["close"] / bars[0]["close"] - 1.0
     data = captured["data"]
-    assert data["source_time"] == bars[-1]["time_key"]
+    assert data["source_time"] == bars[-1]["time_key"] + "T08:00:00+00:00"
     assert data["decision_time"] >= data["source_time"]
     assert data["adjusted_prices"] is True
     assert data["calendar_consistent"] is True
     assert data["future_fields"] == []
     source = data["sources"][0]
-    assert source["source_time"] == bars[-1]["time_key"]
+    assert source["source_time"] == bars[-1]["time_key"] + "T08:00:00+00:00"
     assert source["decision_time"] == data["decision_time"]
     assert "bars_provider" in source["name"]
-    assert captured["benchmark_return"] == pytest.approx(expected_bench)
+    assert "benchmark_return" not in captured
+    for trade in captured["trades"]:
+        assert trade["benchmark_return"] == pytest.approx(trade["gross_return"])
     assert run["metrics"]["benchmark_return"] == pytest.approx(expected_bench)
     assert run["metrics"]["benchmark_basis"] == {"TEST.HK": "buy_and_hold:TEST.HK"}
     assert run["layers"]["L0"]["passed"] is True
-    assert run["layers"]["L1"]["metrics"]["benchmark_return"] == pytest.approx(
-        expected_bench
-    )
+    assert run["layers"]["L1"]["metrics"]["worst_tail_mean"] < 0
 
 
 @pytest.mark.asyncio
@@ -471,7 +508,7 @@ async def test_run_trial_missing_benchmark_is_insufficient_not_zero():
     assert run["status"] == "completed", run
     l1 = run["layers"]["L1"]
     assert "benchmark_missing" in l1["gaps"]
-    assert l1["metrics"]["benchmark_return"] is None
+    assert l1["metrics"]["worst_tail_mean"] is None
     assert l1["status"] == "insufficient"
     assert "L1" in run["verdict"]["insufficient_layers"]
     assert run["metrics"]["benchmark_return"] is None
@@ -505,7 +542,7 @@ async def test_run_trial_unadjusted_off_calendar_bars_fail_l0():
         return [
             {**bar, "autype": "NONE", "time_key": "2026-01-03"}
             if i == 0
-            else bar
+            else {**bar, "autype": "NONE"}
             for i, bar in enumerate(make_bars(symbol))
         ]
 
@@ -534,9 +571,7 @@ async def test_multi_symbol_splits_capital_and_records_per_symbol():
     assert run["status"] == "completed"
     per_symbol = run["metrics"]["per_symbol"]
     assert set(per_symbol) == {"AAA.HK", "BBB.HK"}
-    assert run["metrics"]["n_trades"] == sum(
-        m["n_trades"] for m in per_symbol.values()
-    )
+    assert run["metrics"]["n_trades"] == sum(m["n_trades"] for m in per_symbol.values())
     assert run["metrics"]["total_net_pnl"] == pytest.approx(
         sum(m["total_net_pnl"] for m in per_symbol.values())
     )
@@ -625,7 +660,9 @@ async def test_api_routes_scope_to_owner_and_map_errors(api_app, monkeypatch):
     monkeypatch.setattr(service, "list_trials", AsyncMock(return_value=[trial_row]))
     monkeypatch.setattr(service, "get_trial", AsyncMock(return_value=trial_row))
     monkeypatch.setattr(service, "create_trial", AsyncMock(return_value=trial_row))
-    monkeypatch.setattr(service, "run_trial", AsyncMock(return_value=trial_row["runs"][0]))
+    monkeypatch.setattr(
+        service, "run_trial", AsyncMock(return_value=trial_row["runs"][0])
+    )
 
     async with AsyncClient(
         transport=ASGITransport(app=api_app), base_url="http://test"
@@ -669,14 +706,18 @@ async def test_api_routes_scope_to_owner_and_map_errors(api_app, monkeypatch):
     async with AsyncClient(
         transport=ASGITransport(app=api_app), base_url="http://test"
     ) as client:
-        assert (await client.get(f"/api/v1/validation/trials/{trial_row['id']}")).status_code == 403
+        assert (
+            await client.get(f"/api/v1/validation/trials/{trial_row['id']}")
+        ).status_code == 403
     monkeypatch.setattr(
         service, "get_trial", AsyncMock(side_effect=service.TrialNotFound())
     )
     async with AsyncClient(
         transport=ASGITransport(app=api_app), base_url="http://test"
     ) as client:
-        assert (await client.get(f"/api/v1/validation/trials/{trial_row['id']}")).status_code == 404
+        assert (
+            await client.get(f"/api/v1/validation/trials/{trial_row['id']}")
+        ).status_code == 404
     monkeypatch.setattr(
         service, "create_trial", AsyncMock(side_effect=service.TrialInvalid("bad"))
     )
@@ -704,7 +745,9 @@ async def test_api_routes_scope_to_owner_and_map_errors(api_app, monkeypatch):
     service.run_trial.reset_mock()
     api_app.dependency_overrides[get_principal] = lambda: _principal(OWNER, "computer")
     monkeypatch.setattr(service, "create_trial", AsyncMock(return_value=trial_row))
-    monkeypatch.setattr(service, "run_trial", AsyncMock(return_value=trial_row["runs"][0]))
+    monkeypatch.setattr(
+        service, "run_trial", AsyncMock(return_value=trial_row["runs"][0])
+    )
     async with AsyncClient(
         transport=ASGITransport(app=api_app), base_url="http://test"
     ) as client:
@@ -729,3 +772,111 @@ async def test_api_routes_scope_to_owner_and_map_errors(api_app, monkeypatch):
         assert refused_run.status_code == 403
     service.run_trial.assert_not_awaited()
     service.create_trial.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_regression_cutoff_and_duplicate_runs():
+    db = FakeDb()
+    t = await service.create_trial(OWNER, trial_in(benchmark="BENCH.HK"), db_module=db)
+    for _ in range(2):
+        row = await service.run_trial(
+            OWNER,
+            t["id"],
+            bars_provider,
+            config=LOOSE_CONFIG,
+            as_of=datetime(2026, 6, 30, 7, tzinfo=UTC),
+            db_module=db,
+        )
+    assert row["status"] == "completed", row["error"]
+    assert max(row["metrics"]["daily_returns"]) == "2026-06-29"
+    assert row["layers"]["L2"]["metrics"]["n_trials"] == 1
+    assert row["metrics"]["attempts"] == 2
+
+
+@pytest.mark.asyncio
+async def test_default_store_and_policy_use_same_aware_clock(monkeypatch):
+    db = FakeDb()
+    at = datetime.fromisoformat("2026-12-31T01:00:00+08:00")
+    trial = await service.create_trial(
+        OWNER,
+        trial_in(
+            symbols=["US.AAPL"],
+            start_date=date(2026, 12, 28),
+            end_date=date(2027, 1, 1),
+        ),
+        db_module=db,
+    )
+
+    def load(code, start, end, *, as_of):
+        assert as_of == at and end == "2026-12-29"
+        return [
+            {"time_key": f"2026-12-{day}", "open": 10.0, "close": 10.0, "autype": "qfq"}
+            for day in (28, 29, 30)
+        ]
+
+    monkeypatch.setattr("mcp_servers.futu_opend.history_store.load_bars", load)
+    policies = AsyncMock(return_value=[])
+    monkeypatch.setattr("src.server.services.private_assets.active_policies", policies)
+    result = await service.run_trial(OWNER, trial["id"], as_of=at, db_module=db)
+    assert result["status"] == "completed", result["error"]
+    assert policies.await_args.kwargs["as_of"] == at
+    assert result["metrics"]["sources"][0]["source_time"] == "2026-12-29T21:00:00+00:00"
+    assert list(result["metrics"]["daily_returns"]) == ["2026-12-28", "2026-12-29"]
+    with pytest.raises(service.TrialInvalid, match="timezone"):
+        await service.run_trial(
+            OWNER, trial["id"], as_of=at.replace(tzinfo=None), db_module=db
+        )
+
+
+@pytest.mark.asyncio
+async def test_common_sessions_and_holding_interval_gap(monkeypatch):
+    db = FakeDb()
+    t = await service.create_trial(OWNER, trial_in(benchmark="BENCH.HK"), db_module=db)
+    db.list_family_series = AsyncMock(
+        return_value=[
+            {
+                "version": "previous",
+                "daily": {"2026-01-05": 0.02, "2026-01-06": 0.04, "2025-01-01": 0.1},
+            }
+        ]
+    )
+    bench = flat_bars()
+    bench.pop(25)
+    row = await service.run_trial(
+        OWNER,
+        t["id"],
+        lambda code, *_: bench if code == "BENCH.HK" else make_bars(),
+        config=LOOSE_CONFIG,
+        db_module=db,
+    )
+    assert row["metrics"]["common_days"] == ["2026-01-05", "2026-01-06"]
+    assert row["layers"]["L2"]["metrics"]["periods"] == 2
+    assert row["layers"]["L1"]["status"] == "insufficient"
+    assert "missing benchmark" in row["metrics"]["benchmark_gaps"]["TEST.HK"][0]
+
+
+def test_create_schema_rejects_bad_windows_and_bare_market():
+    from src.server.models.strategy_trials import TrialCreateIn
+
+    for data in [
+        trial_in(symbols=["AAPL"]),
+        trial_in(params={**TREND_PARAMS, "ma_window": 0}),
+    ]:
+        with pytest.raises(ValueError):
+            TrialCreateIn.model_validate(data)
+        with pytest.raises(service.TrialInvalid):
+            service.validate_trial(data)
+    assert service._market_of("AAPL.XNAS") == "US"
+
+
+@pytest.mark.asyncio
+async def test_failure_to_settle_does_not_overwrite_results_with_empty_failure():
+    db = FakeDb()
+    t = await service.create_trial(OWNER, trial_in(), db_module=db)
+    db.finish_run = AsyncMock(side_effect=RuntimeError("storage unavailable"))
+    with pytest.raises(RuntimeError, match="storage unavailable"):
+        await service.run_trial(
+            OWNER, t["id"], bars_provider, config=LOOSE_CONFIG, db_module=db
+        )
+    db.finish_run.assert_awaited_once()
+    assert db.finish_run.await_args.kwargs["metrics"]["daily_returns"]

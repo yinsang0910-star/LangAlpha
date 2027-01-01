@@ -26,7 +26,7 @@ def test_rotation_parser_parses_codes_dates_and_defaults():
     assert args.symbols == ["HK.00700", "US.AAPL"]
     assert args.as_of == date(2026, 12, 30)
     assert args.current == ["HK.00700"]
-    assert args.days == 90
+    assert args.days is None
     assert args.config is None
     assert args.trigger == "script"
 
@@ -94,3 +94,15 @@ def test_trial_parser_requires_owner_and_trial_id(capsys):
         trial_run.build_parser().parse_args(["--owner-id", "owner-1"])
     assert exc.value.code == 2
     assert "--trial-id" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_historical_rotation_never_calls_current_snapshot(monkeypatch):
+    monkeypatch.setattr(
+        rotation_run, "fetch_snapshots", lambda *_: pytest.fail("live quote requested")
+    )
+    args = rotation_run.build_parser().parse_args(
+        ["--owner-id", "o", "--symbols", "HK.00700", "--as-of", "2020-01-03"]
+    )
+    with pytest.raises(ValueError, match="historical snapshot unavailable"):
+        await rotation_run.run(args, adapter=object())

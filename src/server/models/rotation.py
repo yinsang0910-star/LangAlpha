@@ -59,4 +59,6 @@ class RotationCompareIn(BaseModel):
     cash_start: float = 0.0
     #: Per-position cash number, or {code: weight of initial equity}; null splits equally.
     budget: float | dict[str, float] | None = None
-    cost_bps: float = 0.0
+    cost_bps: float | None = None
+    lot_sizes: dict[str, int] | None = None
+    multipliers: dict[str, float] | None = None

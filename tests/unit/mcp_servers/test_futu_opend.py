@@ -733,14 +733,29 @@ def test_market_state_and_stock_filter_calls():
 
 
 def test_mcp_history_kline_tool_uses_the_cache(monkeypatch, tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
     monkeypatch.setenv("FUTU_HISTORY_DIR", str(tmp_path))
     calls = []
+    bars = [
+        {
+            "code": "HK.00700",
+            "time_key": f"2026-12-0{day} 00:00:00",
+            "open": 101,
+            "high": 103,
+            "low": 99,
+            "close": 102,
+            "volume": 500,
+        }
+        for day in (1, 2)
+    ]
 
     def request(kwargs):
         calls.append(kwargs)
         return (
             0,
-            FakeDF([{"code": "HK.00700", "time_key": "2026-12-01 00:00:00"}]),
+            FakeDF(bars),
             None,
         )
 
@@ -754,6 +769,7 @@ def test_mcp_history_kline_tool_uses_the_cache(monkeypatch, tmp_path):
     call = ("HK.00700", "2026-12-01", "2026-12-02", "K_DAY", "QFQ")
     first = futu_history_kline(*call)
     second = futu_history_kline(*call)
+    version = datetime.now(ZoneInfo("Asia/Hong_Kong")).date().isoformat()
     assert (
         first
         == second
@@ -761,11 +777,12 @@ def test_mcp_history_kline_tool_uses_the_cache(monkeypatch, tmp_path):
             "ok": True,
             "data": [
                 {
-                    "code": "HK.00700",
-                    "time_key": "2026-12-01 00:00:00",
+                    **bar,
                     "ktype": "K_DAY",
                     "autype": "qfq",
+                    "adjustment_version": version,
                 }
+                for bar in bars
             ],
         }
     )

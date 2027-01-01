@@ -16,7 +16,9 @@ from __future__ import annotations
 import math
 import sys
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
+from market_protocol.symbology import market_home
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from mcp_servers.futu_opend import history_store  # noqa: E402
 from mcp_servers.futu_opend.adapter import FutuOpenD, OpenDConfig  # noqa: E402
-from src.server.services.rotation import select_closed_bars  # noqa: E402
+from src.server.services.rotation import _code_market, decision_time, select_closed_bars  # noqa: E402
 
 
 def _day(value: date | str | datetime | None, default: date) -> date:
@@ -72,7 +74,8 @@ def _bar(code: str, row: Mapping[str, Any]) -> dict[str, Any]:
         "volume": _num(row.get("volume")),
         "turnover": _num(row.get("turnover")),
         "ktype": "K_DAY",
-        "autype": "QFQ",
+        "autype": row["autype"].upper(),
+        "adjustment_version": row.get("adjustment_version"),
     }
 
 
@@ -90,8 +93,7 @@ def fetch_daily_bars(
 
     ``days`` is the lookback window ending today; ``start``/``end`` override it
     for a fixed range (a trial's date span). ``history_store`` caches bars on
-    disk, so a symbol already covered spends no OpenD quota. The ``as_of``
-    day's bar is dropped by ``select_closed_bars`` (not closed at ``as_of``).
+    disk. Only sessions closed by the exchange-local cutoff are eligible.
     """
     requested = _codes(codes)
     today = date.today()
@@ -106,7 +108,7 @@ def fetch_daily_bars(
         start_day = end_day - timedelta(days=int(days))
     if start_day > end_day:
         raise ValueError("start must not be after end")
-    cutoff = _day(as_of, today)
+    cutoff = decision_time(as_of) if as_of is not None else datetime.now(UTC)
     api = _adapter(adapter)
     result: dict[str, list[dict[str, Any]]] = {}
     for code in requested:
@@ -118,13 +120,15 @@ def fetch_daily_bars(
             autype="QFQ",
             client=api,
             root=history_root,
+            as_of=cutoff,
         )
         bars = [
-            bar for bar in (_bar(code, row) for row in rows if isinstance(row, Mapping))
+            bar
+            for bar in (_bar(code, row) for row in rows if isinstance(row, Mapping))
             if bar["time_key"]
         ]
         bars.sort(key=lambda bar: bar["time_key"])
-        result[code] = select_closed_bars(bars, cutoff)
+        result[code] = select_closed_bars(bars, cutoff, market=_code_market(code, {}))
     return result
 
 
@@ -141,7 +145,20 @@ def fetch_snapshots(
         code = str(row.get("code") or "").strip().upper()
         if not code:
             continue
-        prefix = code.split(".", 1)[0] if "." in code else ""
+        market = _code_market(code, row)
+        stamp = row.get("as_of") or row.get("update_time")
+        if stamp:
+            try:
+                observed = datetime.fromisoformat(str(stamp))
+                if observed.tzinfo is None:
+                    observed = observed.replace(
+                        tzinfo=ZoneInfo(market_home(market.lower())[1])
+                    )
+                stamp = observed.astimezone(UTC).isoformat()
+            except (ValueError, TypeError):
+                stamp = None
+        else:
+            stamp = datetime.now(UTC).isoformat()
         snapshots.append(
             {
                 "code": code,
@@ -149,7 +166,12 @@ def fetch_snapshots(
                 "bid_price": _num(row.get("bid_price")),
                 "ask_price": _num(row.get("ask_price")),
                 "turnover": _num(row.get("turnover")),
-                "market": prefix or None,
+                "market": market,
+                "as_of": stamp,
+                "currency": row.get("currency")
+                or {"HK": "HKD", "US": "USD"}.get(market),
+                "suspension": row.get("suspension", row.get("suspended", False)),
+                "lot_size": _num(row.get("lot_size")),
             }
         )
     return snapshots

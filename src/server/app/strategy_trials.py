@@ -14,6 +14,7 @@ tokens.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -92,10 +93,12 @@ async def get_trial(principal: CurrentPrincipal, trial_id: str) -> TrialDetailOu
 
 @router.post("/trials/{trial_id}/run", response_model=TrialRunOut)
 @handle_api_exceptions("run strategy trial", logger)
-async def run_trial(principal: SessionOwner, trial_id: str) -> TrialRunOut:
+async def run_trial(
+    principal: SessionOwner, trial_id: str, as_of: datetime | None = None
+) -> TrialRunOut:
     """Run one backtest + five-layer validation pass and store the run."""
     try:
-        row = await service.run_trial(principal.user_id, trial_id)
+        row = await service.run_trial(principal.user_id, trial_id, as_of=as_of)
     except TrialError as exc:
         raise _http_error(exc) from None
     return TrialRunOut.model_validate(row)
