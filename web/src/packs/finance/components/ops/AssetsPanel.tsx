@@ -478,7 +478,9 @@ function AssetDetail({
   const version = candidate ?? asset.version;
   const busy = decision.isPending || rollback.isPending;
   const summary = summarizeAssetTitle(asset.title);
-  const readOnlyAutopilot = isReadOnlyAutopilotConfig(asset.scope, version.structured);
+  const readOnlyVersion = (v: AssetVersion) => isReadOnlyAutopilotConfig(asset.scope, v.structured);
+  const readOnlyAutopilot = readOnlyVersion(version);
+  const rollbackBlocked = readOnlyAutopilot || readOnlyVersion(asset.version);
 
   return (
     <OpsCard
@@ -581,7 +583,8 @@ function AssetDetail({
           ) : (
             <div className="ops-list">
               {versionsQ.data.map((v: AssetVersion) => {
-                const rollbackable = !readOnlyAutopilot
+                const rollbackable = !rollbackBlocked
+                  && !readOnlyVersion(v)
                   && (v.status === 'superseded' || (v.status === 'active' && v.version_no !== asset.current_version_no));
                 return (
                   <div key={v.version_no} className="ops-item">

@@ -219,6 +219,36 @@ describe('REAL autopilot config is read-only in the rules library', () => {
     fireEvent.click(submit);
     expect(postMock).not.toHaveBeenCalled();
   });
+
+  it('hides rollback for a superseded REAL version when the current version is SIMULATE', async () => {
+    const simVersion = {
+      asset_id: 'asset-mixed', version_no: 2, title: 'Mixed autopilot config', body: '',
+      structured: { ...realStructured, trd_env: 'SIMULATE', account_id: '22222222' },
+      content_hash: 'h2', status: 'active', changed_by: 'agent', created_at: OBSERVED, evidence: [],
+    };
+    const mixedAsset = {
+      asset_id: 'asset-mixed', owner_id: 'me', kind: 'parameter', title: 'Mixed autopilot config', status: 'active',
+      current_version_no: 2, created_by: 'owner', scope: { autopilot: 'config' }, created_at: OBSERVED, updated_at: OBSERVED,
+      version: simVersion,
+    };
+    const mixedVersions = [
+      simVersion,
+      { ...simVersion, version_no: 1, status: 'superseded', structured: { ...realStructured, account_id: '11111111' } },
+    ];
+    getMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/private-assets') return ok({ assets: [mixedAsset] });
+      if (url === '/api/v1/private-assets/asset-mixed') return ok(mixedAsset);
+      if (url === '/api/v1/private-assets/asset-mixed/versions') return ok({ versions: mixedVersions });
+      if (url === '/api/v1/private-assets/asset-mixed/events') return ok({ events: [] });
+      throw new Error(`unexpected GET ${url}`);
+    });
+    renderApp(<RulesPage />);
+    fireEvent.click(await screen.findByText('Mixed autopilot config'));
+    expect(await screen.findByText('Superseded')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Roll back to this version' })).toBeNull();
+    expect(screen.queryByPlaceholderText('Rollback reason (optional)')).toBeNull();
+    expect(postMock).not.toHaveBeenCalled();
+  });
 });
 
 describe('rotation panel avoids hardcoded defaults and raw codes', () => {
