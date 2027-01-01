@@ -600,3 +600,15 @@ def test_exchange_close_even_with_explicit_closed_flag():
     assert service.select_closed_bars(
         [{"time_key": "2026-07-02"}], "2026-07-02T20:00:00Z", market="US"
     )
+
+
+@pytest.mark.parametrize("key", ["min_price", "min_turnover"])
+def test_multi_market_requires_complete_currency_limits(key):
+    universe = {
+        "markets": ["HK", "US"],
+        "min_price": {"HK": 1, "US": 2},
+        "min_turnover": {"HK": 10, "US": 20},
+    }
+    for invalid in (1, {"HK": 1}):
+        with pytest.raises(service.RotationInvalid, match=key):
+            service.validate_config({**CONFIG, "universe": {**universe, key: invalid}})

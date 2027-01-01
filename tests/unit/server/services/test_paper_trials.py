@@ -648,15 +648,20 @@ class FakeStrategyDb:
         row.update(fields)
         return dict(row)
 
-    async def list_family_series(self, family_id: str) -> list[list[float]]:
+    async def list_family_series(self, family_id: str, *, as_of=None) -> list[dict]:
         out = []
         for row in sorted(self.runs.values(), key=lambda r: r["run_no"]):
             trial = self.trials[row["trial_id"]]
             if trial["family_id"] != family_id or row["status"] != "completed":
                 continue
-            series = (row.get("metrics") or {}).get("strategy_returns")
-            if isinstance(series, list) and series:
-                out.append(list(series))
+            metrics = row["metrics"]
+            if (
+                as_of is None
+                or datetime.fromisoformat(metrics["decision_time"]) <= as_of
+            ):
+                out.append(
+                    {"version": metrics["version"], "daily": metrics["daily_returns"]}
+                )
         return out
 
 
@@ -702,12 +707,23 @@ async def test_gates_l4_real_default_thresholds_pass_and_fail(db):
         db_module=db,
     )
     detail = await service.get_trial(OWNER, tid, db_module=db)
-    candidate = {"paper": service.build_candidate(detail["positions"], detail["trades"])}
+    candidate = {
+        "paper": service.build_candidate(detail["positions"], detail["trades"])
+    }
     assert candidate["paper"]["closed_trades"] == pytest.approx([0.01] * 30)
     assert candidate["paper"]["oos_returns"] == pytest.approx([0.01] * 30)
     assert candidate["paper"]["open_positions"][0]["new_risk"] == pytest.approx(0.004)
 
-    result = evaluate_layers(candidate)  # DEFAULT_CONFIG, no overrides
+    assert evaluate_layers(candidate)["L4"]["measurement_only"]
+    config = {
+        "L4": {
+            "min_closed_trades": 30,
+            "max_new_risk_per_position": 0.005,
+            "rolling_oos_window": 10,
+            "require_oos_positive": True,
+        }
+    }
+    result = evaluate_layers(candidate, config)
     l4 = result["L4"]
     assert l4["passed"] is True, l4
     assert l4["gaps"] == {}
@@ -716,9 +732,9 @@ async def test_gates_l4_real_default_thresholds_pass_and_fail(db):
     assert l4["metrics"]["total_new_risk"] == pytest.approx(0.004)
     assert l4["metrics"]["worst_rolling_oos_mean"] == pytest.approx(0.01)
 
-    # One short of the default 30 fails the gate (not "insufficient").
+    # One short of the configured 30 fails the gate (not "insufficient").
     short = evaluate_layers(
-        {"paper": service.build_candidate([], detail["trades"][:29])}
+        {"paper": service.build_candidate([], detail["trades"][:29])}, config
     )["L4"]
     assert short["passed"] is False
     assert "min_closed_trades" in short["gaps"]
@@ -740,7 +756,7 @@ async def test_gates_l4_real_default_thresholds_pass_and_fail(db):
         detail["trades"],
     )
     assert unknown["open_positions"][0]["new_risk"] is None
-    unknown_l4 = evaluate_layers({"paper": unknown})["L4"]
+    unknown_l4 = evaluate_layers({"paper": unknown}, config)["L4"]
     assert unknown_l4["passed"] is False
     assert "new_risk_missing:0" in unknown_l4["gaps"]
     assert unknown_l4["metrics"]["missing_new_risk"] == 1
@@ -761,13 +777,14 @@ async def test_gates_l4_real_default_thresholds_pass_and_fail(db):
                 ],
                 detail["trades"],
             )
-        }
+        },
+        config,
     )["L4"]
     assert risky["passed"] is False
     assert "new_risk_per_position:0" in risky["gaps"]
 
     # No paper trial at all stays insufficient.
-    missing = evaluate_layers({})["L4"]
+    missing = evaluate_layers({}, config)["L4"]
     assert missing["passed"] is False and "paper_missing" in missing["gaps"]
 
 
@@ -847,7 +864,7 @@ async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
     assert l4["metrics"]["open_positions"] == 1
     assert "L4" not in run["verdict"]["insufficient_layers"]
 
-    # Second run adds this trial's first run to the family, so L2 also passes.
+    # An identical rerun cannot supply independent evidence for L2.
     second = await trials_service.run_trial(
         OWNER,
         strategy_trial["id"],
@@ -855,8 +872,10 @@ async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
         config=LOOSE_CONFIG,
         db_module=strategy_db,
     )
-    assert second["verdict"]["passed"] is True, second["layers"]
-    assert strategy_db.trials[strategy_trial["id"]]["state"] == "validated"
+    assert second["layers"]["L2"]["metrics"]["n_trials"] == 1
+    assert second["layers"]["L2"]["status"] == "insufficient"
+    assert second["verdict"]["passed"] is False
+    assert strategy_db.trials[strategy_trial["id"]]["state"] != "validated"
 
 
 def _principal(user_id=OWNER, auth="session"):

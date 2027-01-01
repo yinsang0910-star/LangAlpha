@@ -176,10 +176,20 @@ def validate_config(config: Any) -> dict[str, Any]:
     def limits(key):
         value = universe[key]
         if isinstance(value, Mapping):
-            return {
-                m.upper(): _number(v, f"universe.{key}.{m}", low=0)
+            by_market = {
+                str(m).strip().upper(): _number(v, f"universe.{key}.{m}", low=0)
                 for m, v in value.items()
             }
+            missing = set(markets) - by_market.keys()
+            if missing:
+                raise RotationInvalid(
+                    f"universe.{key} missing limits for {sorted(missing)}"
+                )
+            return by_market
+        if len(set(markets)) > 1:
+            raise RotationInvalid(
+                f"universe.{key} requires per-market limits for {sorted(set(markets))}"
+            )
         return _number(value, f"universe.{key}", low=0)
 
     return {
@@ -501,19 +511,7 @@ def score_universe(
         limits = {}
         for key in ("min_price", "min_turnover"):
             raw = universe[key]
-            limits[key] = (
-                raw.get(market)
-                if isinstance(raw, Mapping)
-                else raw
-                if len(markets) == 1
-                else None
-            )
-        if None in limits.values():
-            skip(
-                code,
-                f"missing market-specific price/turnover limits for {market} ({currency})",
-            )
-            continue
+            limits[key] = raw[market] if isinstance(raw, Mapping) else raw
         try:
             bars = _closed_bars(
                 bars_by_code.get(code),

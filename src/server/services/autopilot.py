@@ -46,10 +46,8 @@ Cycle / 一轮流程:
 1. ``enabled`` false -> a ``done`` run with ``summary.skipped = true``.
 2. ``rotation.run_rotation`` scores the universe; ``current_symbols`` is the
    set of account holdings (config if omitted) so held codes can receive ``exit``/``hold``.
-3. Per-position budget for ``enter`` actions: ``allocation.plan_allocation``
-   with ``total_capital``; the budget is the smallest ``per_position_cap``
-   among enabled strategies. ``qty = floor(budget / price / lot) * lot``; a
-   non-positive qty is skipped with a reason, not ordered.
+3. Size buys from the currency-matched ledger cash, strategy headroom and open
+   buy reservations. Deduct each accepted order once. Never spend expected sales.
 4. Skip ``exit`` without a holding. Otherwise qty is ``floor(holding / lot) * lot`` (SELL, never above
    the holding).
 4b. Runtime risk overlay (``autopilot_risk``): the owner's active private
@@ -99,6 +97,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
+from fractions import Fraction
 from typing import Any
 
 from market_protocol.calendars import get_calendar
@@ -514,7 +513,6 @@ def _apply_risk(
             cfg=cfg,
             rotation_items=[{"action": "exit", "code": e["symbol"]} for e in fresh],
             snapshots_by_code=snapshots_by_code,
-            per_position_budget=None,
         )
         intents.extend(risk_intents)
         skipped.extend(risk_skipped)
@@ -560,17 +558,6 @@ async def _with_filled_buy_entries(
     return merged
 
 
-def _parse_date(value: Any) -> date:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    try:
-        return date.fromisoformat(str(value).strip()[:10])
-    except ValueError:
-        raise AutopilotInvalid("as_of must be an ISO date or datetime") from None
-
-
 def _market(code: str, snapshot: Mapping[str, Any] | None) -> str:
     if snapshot is not None:
         raw = snapshot.get("market")
@@ -592,16 +579,6 @@ def _price(snapshot: Mapping[str, Any] | None, *, sell: bool) -> float | None:
         if math.isfinite(value) and value > 0:
             return float(value)
     return None
-
-
-def _lots(amount: float, price: float, lot: int, multiplier: float = 1) -> float:
-    lots = (
-        Decimal(str(amount))
-        / Decimal(str(price))
-        / Decimal(str(multiplier))
-        / Decimal(lot)
-    ).to_integral_value(rounding=ROUND_FLOOR)
-    return float(lots) * lot
 
 
 async def _load_equity_series(
@@ -629,9 +606,8 @@ def _intents(
     cfg: Mapping[str, Any],
     rotation_items: Sequence[Mapping[str, Any]],
     snapshots_by_code: Mapping[str, Mapping[str, Any]],
-    per_position_budget: float | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Turn rotation enter/exit actions into sized order intents."""
+    """Size exits here. Buys are sized after risk and duplicate checks."""
     holdings = cfg.get("holdings") or {}
     intents: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -666,17 +642,7 @@ def _intents(
             reason = "no snapshot last_price"
         elif lot is None:
             reason = f"no lot_size for market {market or '(none)'}"
-        elif action == "enter":
-            if per_position_budget is None:
-                reason = "no allocation budget"
-            else:
-                qty = _lots(per_position_budget, price, lot, multiplier)
-                if qty <= 0:
-                    reason = (
-                        f"per-position budget {per_position_budget:.2f} buys "
-                        f"0 lots at {price} (lot {lot})"
-                    )
-        else:
+        elif action == "exit":
             held = float(holdings.get(code) or 0.0)
             if held <= 0:
                 reason = "no holding"
@@ -699,6 +665,8 @@ def _intents(
                 "symbol": code,
                 "market": market,
                 "side": "BUY" if action == "enter" else "SELL",
+                "lot": lot,
+                "currency": (snap or {}).get("currency") or _currency(market),
                 "action": action,
                 "qty": qty,
                 "price": price,
@@ -1326,6 +1294,124 @@ async def _reprice_exits(owner_id, db, adapter, cfg, snapshots, summary):
     return pending
 
 
+def _currency(market):
+    return {"HK": "HKD", "US": "USD"}.get(market)
+
+
+async def _account_plan(owner_id, cfg, at, snapshot, positions, db, frozen):
+    """Use the ledger currency only. Untagged shared exposure follows the owner's weights."""
+    config = cfg["allocation_config"] or await allocation.load_allocation_config(
+        owner_id, as_of=at
+    )
+    weights = allocation._normalized_weights(
+        [s for s in config["strategies"] if s["enabled"]]
+    )
+    currency = snapshot["currency"]
+    invested, pending = {}, {}
+
+    def assign(totals, amount, row):
+        basis = row.get("risk_basis") or row.get("raw") or {}
+        strategy = row.get("strategy") or basis.get("strategy")
+        parts = basis.get("strategy_amounts") or (
+            {strategy: 1} if strategy else weights
+        )
+        total = sum(Decimal(str(v)) for v in parts.values())
+        for name, value in parts.items():
+            totals[name] = (
+                totals.get(name, Decimal(0)) + amount * Decimal(str(value)) / total
+            )
+
+    for row in positions:
+        market = ledger.order_market(row)
+        if not row.get("qty") or (row.get("currency") or _currency(market)) != currency:
+            continue
+        value = ledger._dec(row.get("market_val"))
+        if value is None:
+            price = ledger._dec(row.get("nominal_price")) or ledger._dec(
+                row.get("cost_price")
+            )
+            if price is None and row.get("qty"):
+                return None
+            value = (
+                Decimal(str(row.get("qty") or 0))
+                * (price or 0)
+                * Decimal(
+                    str(
+                        contract_multiplier(
+                            row["code"],
+                            row.get("multiplier")
+                            or row.get("option_contract_multiplier"),
+                        )
+                    )
+                )
+            )
+        assign(invested, abs(value), row)
+
+    local = Decimal(0)
+    for row in await db.orders_in_states(owner_id, BLOCKING_STATES):
+        if (
+            str(row["account_id"]) != cfg["account_id"]
+            or row["trd_env"] != cfg["trd_env"]
+            or row["side"] != "BUY"
+            or _currency(row["market"]) != currency
+        ):
+            continue
+        outstanding = Decimal(str(row["qty"])) - Decimal(str(row.get("dealt_qty") or 0))
+        if outstanding <= 0:
+            continue
+        if not row.get("price"):
+            return None
+        amount = (
+            outstanding
+            * Decimal(str(row["price"]))
+            * Decimal(str(row.get("multiplier") or 1))
+        )
+        assign(pending, amount, row)
+        # Orders not yet submitted at snapshot time cannot be in the broker freeze.
+        submitted = row.get("submitted_at")
+        if row["state"] not in _BROKER_STATES or (
+            submitted and submitted > snapshot["observed_at"]
+        ):
+            local += amount
+    pending = {k: float(v) for k, v in pending.items()}
+    reserved = max(frozen + local, sum(Decimal(str(v)) for v in pending.values()))
+    return await allocation.plan_allocation(
+        owner_id,
+        cfg["total_capital"],
+        config=config,
+        as_of=at,
+        account_id=cfg["account_id"],
+        currency=currency,
+        cash=max(0.0, float(snapshot["cash"])),
+        frozen=float(reserved),
+        invested={k: float(v) for k, v in invested.items()},
+        pending=pending,
+    )
+
+
+def _size_buy(intent, plan, remaining):
+    if not plan or intent["currency"] != plan["currency"]:
+        return "missing matching ledger cash, frozen funds or exposure"
+    # Keep pro-rata shares exact: two rounded portions can otherwise lose a whole lot.
+    caps = {
+        row["name"]: min(remaining[row["name"]], Fraction(str(row["per_position_cap"])))
+        for row in plan["strategies"]
+        if row["enabled"]
+    }
+    combined = sum(caps.values())
+    budget = min(Fraction(str(plan["per_position_max_amount"])), combined)
+    unit_price = Fraction(str(intent["price"])) * Fraction(str(intent["multiplier"]))
+    qty = (budget // (unit_price * intent["lot"])) * intent["lot"]
+    if not qty:
+        return f"per-position budget {budget:.2f} buys 0 lots at {intent['price']} (lot {intent['lot']})"
+    amount = qty * unit_price
+    intent["qty"] = qty
+    intent["strategy_amounts"] = {
+        k: amount * v / combined for k, v in caps.items() if v > 0
+    }
+    return None
+
+
 async def sync_cycle(
     owner_id: str,
     *,
@@ -1346,6 +1432,7 @@ async def sync_cycle(
 ) -> dict[str, Any]:
     """Run one rotation -> allocation -> policy -> execution cycle.
 
+    Pass an aware timestamp for a live decision. A historical date alone means midnight UTC.
     Returns ``{"run", "orders", "rotation_run", "summary"}``. ``place=False``
     is the dry-run: allowed orders land in the non-blocking ``dry_run`` state
     and no adapter is called. ``risk_config`` defaults to the owner's risk
@@ -1357,16 +1444,12 @@ async def sync_cycle(
     that symbol (see ``autopilot_risk``).
     """
     db = db_module or _db()
+    at = rotation.decision_time(as_of)
+    if isinstance(as_of, datetime):
+        at = as_of  # Preserve the exchange zone as well as the instant.
     cfg = validate_config(
-        config
-        if config is not None
-        else await load_config(
-            owner_id, as_of=as_of if isinstance(as_of, datetime) else None
-        )
+        config if config is not None else await load_config(owner_id, as_of=at)
     )
-    as_of_date = autopilot_risk._date(
-        as_of, ledger.order_market({"code": cfg["symbols"][0]})
-    ) or _parse_date(as_of)
     run = await db.create_run(owner_id, trigger=trigger)
     summary: dict[str, Any] = {
         "skipped": False,
@@ -1414,7 +1497,28 @@ async def sync_cycle(
         if broker_orders is not None:
             for check in summary["reconciliation"]:
                 check.pop("account_id", None)
+        snapshot = None
+        if place or bars_by_code or positions or cfg["holdings"]:
+            ledger_db = getattr(db, "ledger", None) or ledger._db()
+            snapshot = await ledger.latest_snapshot(
+                owner_id, int(cfg["account_id"]), cfg["trd_env"], db_module=ledger_db
+            )
+            if snapshot and snapshot["observed_at"] > at:
+                snapshot = None
+            if snapshot and positions is None:
+                recorded = await ledger_db.list_snapshot_positions(
+                    owner_id, snapshot["snapshot_id"]
+                )
+                if recorded:
+                    positions = recorded
         if positions is not None:
+            positions = [
+                row
+                for row in positions
+                if str(row.get("acc_id", row.get("account_id", cfg["account_id"])))
+                == cfg["account_id"]
+                and row.get("trd_env", cfg["trd_env"]) == cfg["trd_env"]
+            ]
             cfg["holdings"] = {}
             for row in positions:
                 code = str(row.get("code") or "").strip().upper()
@@ -1428,37 +1532,59 @@ async def sync_cycle(
             [symbol for symbol, qty in holdings.items() if qty > 0],
             snapshots,
             bars_by_code,
-            as_of if isinstance(as_of, datetime) else as_of_date,
+            at,
             config=cfg["rotation_config"],
             trigger="autopilot",
         )
         summary["rotation_run_id"] = rotation_run.get("id")
         items = list(rotation_run.get("items") or [])
 
-        per_position_budget: float | None = None
-        if any(item.get("action") == "enter" for item in items):
-            plan = await allocation.plan_allocation(
-                owner_id,
-                cfg["total_capital"],
-                config=cfg["allocation_config"],
-                as_of=as_of_date,
-            )
-            caps = [
-                float(row["per_position_cap"])
-                for row in plan["strategies"]
-                if row.get("enabled")
-            ]
-            per_position_budget = min(caps) if caps else 0.0
-            summary["allocation"] = {
-                "total_capital": plan["total_capital"],
-                "deployable_amount": plan["deployable_amount"],
-                "per_position_budget": per_position_budget,
-            }
-
-        snapshots_by_code: dict[str, Mapping[str, Any]] = {}
-        for row in snapshots:
-            if isinstance(row, Mapping) and row.get("code") is not None:
-                snapshots_by_code[str(row["code"]).strip()] = row
+        plan = None
+        remaining = {}
+        cash = None
+        snapshots_by_code = {
+            str(row["code"]).strip(): row for row in snapshots if row.get("code")
+        }
+        if snapshot and snapshot.get("cash") is not None and snapshot.get("currency"):
+            frozen = ledger._dec((snapshot.get("raw") or {}).get("frozen_cash"))
+            if frozen is not None:
+                cash = max(0.0, float(snapshot["cash"]) - float(frozen))
+            if frozen is not None and any(
+                item.get("action") == "enter" for item in items
+            ):
+                exposure = (
+                    positions
+                    if positions is not None
+                    else [
+                        {
+                            "code": code,
+                            "qty": qty,
+                            "nominal_price": _price(
+                                snapshots_by_code.get(code), sell=False
+                            ),
+                        }
+                        for code, qty in holdings.items()
+                        if qty > 0
+                    ]
+                )
+                plan = await _account_plan(
+                    owner_id, cfg, at, snapshot, exposure, db, frozen
+                )
+                if plan:
+                    summary["allocation"] = {
+                        k: v
+                        for k, v in plan.items()
+                        if k not in ("owner_id", "account_id")
+                    }
+                    remaining = {
+                        row["name"]: Fraction(str(row["available_amount"]))
+                        for row in plan["strategies"]
+                    }
+                    summary["allocation"]["per_position_budget"] = min(
+                        plan["per_position_max_amount"],
+                        sum(row["per_position_cap"] for row in plan["strategies"]),
+                    )
+                    cash = max(0.0, plan["cash"] - plan["frozen"])
         pending = {}
         if place:
             pending = await _reprice_exits(
@@ -1477,7 +1603,6 @@ async def sync_cycle(
             cfg=cfg,
             rotation_items=items,
             snapshots_by_code=snapshots_by_code,
-            per_position_budget=per_position_budget,
         )
         summary["skipped_intents"] = skipped
 
@@ -1485,17 +1610,13 @@ async def sync_cycle(
             list(positions)
             if positions is not None
             else [
-                {"code": code, "qty": qty}
-                for code, qty in holdings.items()
-                if qty > 0
+                {"code": code, "qty": qty} for code, qty in holdings.items() if qty > 0
             ]
         )
         stop = (cfg.get("risk") or {}).get("stop_pct")
         try:
             risk_cfg = (
-                await autopilot_risk.load_risk_config(
-                    owner_id, as_of=as_of if isinstance(as_of, datetime) else as_of_date
-                )
+                await autopilot_risk.load_risk_config(owner_id, as_of=at)
                 if risk_config is _UNSET
                 else risk_config
             )
@@ -1519,7 +1640,7 @@ async def sync_cycle(
                 config=risk_cfg,
                 positions=risk_positions,
                 snapshots=snapshots,
-                as_of=as_of,
+                as_of=as_of if isinstance(as_of, date) else at,
                 equity_series=equity_series,
                 position_entries=entries,
             )
@@ -1593,9 +1714,10 @@ async def sync_cycle(
                         }
                     )
                     continue
-            if intent["action"] == "enter" and float(
-                holdings.get(intent["symbol"]) or 0.0
-            ) > 0:
+            if (
+                intent["action"] == "enter"
+                and float(holdings.get(intent["symbol"]) or 0.0) > 0
+            ):
                 skipped.append(
                     {
                         "symbol": intent["symbol"],
@@ -1621,6 +1743,17 @@ async def sync_cycle(
                     }
                 )
                 continue
+            if intent["side"] == "BUY":
+                reason = _size_buy(intent, plan, remaining)
+                if reason:
+                    skipped.append(
+                        {
+                            "symbol": intent["symbol"],
+                            "action": intent["action"],
+                            "reason": reason,
+                        }
+                    )
+                    continue
             order_id = str(uuid.uuid4())
             order = await db.create_order(
                 owner_id,
@@ -1641,6 +1774,10 @@ async def sync_cycle(
                 risk_basis={
                     "risk": {"stop_pct": stop},
                     "total_capital": cfg["total_capital"],
+                    "strategy_amounts": {
+                        k: float(v)
+                        for k, v in intent.get("strategy_amounts", {}).items()
+                    },
                 },
                 idempotency_key=order_id,
                 created_at=_now(),
@@ -1655,14 +1792,14 @@ async def sync_cycle(
                 "trd_env": cfg["trd_env"],
                 "account": cfg["account_id"],
                 "tool": "place_order",
-                "cash": cfg["total_capital"],
+                "cash": cash,
             }
             try:
                 evaluation = await policy_evaluator.evaluate(
                     action="order.place",
                     context=context,
                     owner_id=owner_id,
-                    as_of=as_of if isinstance(as_of, datetime) else None,
+                    as_of=at,
                     used_assets=used_assets,
                     used_by=f"autopilot:{run['id']}",
                 )
@@ -1731,6 +1868,17 @@ async def sync_cycle(
                     from_states=("cancelled",),
                     values={"reprice_pending": False},
                 )
+            if intent["side"] == "BUY" and (
+                order["state"] in BLOCKING_STATES
+                or order["state"] == "filled"
+                or (not place and verdict == "allow")
+            ):
+                for name, amount in intent["strategy_amounts"].items():
+                    remaining[name] -= amount
+                    cash = max(0.0, cash - float(amount))
+                summary["allocation"]["remaining_by_strategy"] = {
+                    k: float(v) for k, v in remaining.items()
+                }
             orders.append(order)
             summary["orders"].append(
                 {
