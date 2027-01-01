@@ -147,7 +147,7 @@ try {
         Log "[backend] already running on 127.0.0.1:$BackendPort"
     } else {
         $futuDir = if ($DotEnv.ContainsKey('FUTU_HISTORY_DIR') -and $DotEnv['FUTU_HISTORY_DIR']) { $DotEnv['FUTU_HISTORY_DIR'] } else { Join-Path $Root 'futu_history' }
-        $cmd = "cmd.exe /c set PYTHONUTF8=1&& set FUTU_HISTORY_DIR=$futuDir&& cd /d $Repo&& .venv\Scripts\python.exe -X utf8 server.py --host 127.0.0.1 --port $BackendPort >> $Logs\backend.log 2>> $Logs\backend.err.log"
+        $cmd = "cmd.exe /c set PYTHONUTF8=1&& set `"FUTU_HISTORY_DIR=$futuDir`"&& cd /d `"$Repo`"&& .venv\Scripts\python.exe -X utf8 `"$Repo\server.py`" --host 127.0.0.1 --port $BackendPort >> `"$Logs\backend.log`" 2>> `"$Logs\backend.err.log`""
         $bgPid = Start-Detached $cmd $Repo 'backend'
         Set-Content -Path (Join-Path $Root 'backend.pid') -Value $bgPid -Encoding ASCII
         if (-not (Wait-Port $BackendPort 120)) { throw "Backend did not open $BackendPort; see $Logs\backend.err.log" }

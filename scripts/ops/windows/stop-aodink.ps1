@@ -96,10 +96,6 @@ function Test-PathMention([string]$Text, [string]$Path) {
 }
 
 function Test-AodinkProcess([int]$ProcessId, [string]$Role) {
-    # Only a process that is recognisably this Aodink checkout's is stopped:
-    # the executable path or command line must name $Repo (or $Root for the
-    # bundled Redis), and the role's own command must match too. A listener
-    # from any other project is refused, never killed.
     $proc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
     if (-not $proc) { return $false }
     $name = [string]$proc.Name
@@ -113,8 +109,14 @@ function Test-AodinkProcess([int]$ProcessId, [string]$Role) {
             return $owned -and ($cmd -match 'vite|pnpm')
         }
         'backend' {
-            $owned = (Test-PathMention $cmd $Repo) -or (Test-PathMention $exe $Repo)
-            return $owned -and ($cmd -match 'server\.py')
+            if (Test-PathMention ($cmd.Replace('/', '\')) (Join-Path $Repo 'server.py')) { return $true }
+            # Older launchers passed a bare script name after changing directory.
+            if ($cmd -notmatch '(?:^|\s)(?:"server\.py"|server\.py)(?=\s|$)') { return $false }
+            foreach ($parentId in Get-ProcessParents $ProcessId) {
+                $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction SilentlyContinue
+                if (Test-PathMention $parent.CommandLine $Repo) { return $true }
+            }
+            return $false
         }
         'redis' {
             $owned = (Test-PathMention $cmd $Root) -or (Test-PathMention $exe $Root)
