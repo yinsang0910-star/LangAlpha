@@ -573,7 +573,7 @@ def _market(code: str, snapshot: Mapping[str, Any] | None) -> str:
 def _price(snapshot: Mapping[str, Any] | None, *, sell: bool) -> float | None:
     if snapshot is None:
         return None
-    fields = ("bid_price", "last_price") if sell else ("last_price",)
+    fields = ("bid_price", "last_price") if sell else ("ask_price", "last_price")
     for field in fields:
         value = snapshot.get(field)
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -1242,6 +1242,76 @@ def _regular_session(market):
     return bool(home and get_calendar(home[0]).phase_at(_now()) == MarketPhase.REGULAR)
 
 
+async def _cancel_submitted_order(owner_id, db, adapter, order, summary):
+    values = {"state": "cancelling", "error": None}
+    if order["side"] == "SELL":
+        values["reprice_pending"] = True
+    claimed = await db.update_order(
+        owner_id,
+        order["id"],
+        from_states=("submitted",),
+        values=values,
+    )
+    if not claimed:
+        return False
+    try:
+        await _verify_write(adapter, order)
+        await asyncio.to_thread(
+            adapter.cancel_order,
+            int(order["account_id"]),
+            order["trd_env"],
+            order["market"],
+            order_id=order["futu_order_id"],
+        )
+    except Exception as exc:
+        uncertain = _unknown_write(exc)
+        message = f"cancel failed: {type(exc).__name__}: {exc}"
+        summary.setdefault("cancel_errors", []).append(
+            {"order_id": order["id"], "error": message}
+        )
+        values.update(state="cancelling" if uncertain else "submitted", error=message)
+        if order["side"] == "SELL":
+            values["reprice_pending"] = uncertain
+        await db.update_order(
+            owner_id, order["id"], from_states=("cancelling",), values=values
+        )
+        return False
+    return True
+
+
+async def _cancel_stale_buys(owner_id, db, adapter, cfg, intents, snapshots, summary):
+    held = {
+        code.strip().upper()
+        for code, qty in cfg["holdings"].items()
+        if float(qty or 0) > 0
+    }
+    active_buys = {
+        intent["symbol"].strip().upper() for intent in intents if intent["side"] == "BUY"
+    } - held
+    for order in await db.orders_in_states(owner_id, ("submitted",)):
+        if (
+            str(order["account_id"]) != cfg["account_id"]
+            or order["trd_env"] != cfg["trd_env"]
+            or order["side"] != "BUY"
+            or not order.get("futu_order_id")
+            or not _regular_session(order["market"])
+        ):
+            continue
+        code = order["symbol"]
+        symbol = code.strip().upper()
+        reason = "inactive_buy"
+        if symbol in active_buys:
+            quote = _price(snapshots.get(code) or snapshots.get(symbol), sell=False)
+            price = round_price(order["market"], quote, code=code) if quote else None
+            if not price or not 0 < float(order.get("price") or 0) < price:
+                continue
+            reason = "price_increased"
+        if await _cancel_submitted_order(owner_id, db, adapter, order, summary):
+            summary.setdefault("cancelled_buys", []).append(
+                {"order_id": order["id"], "symbol": code, "reason": reason}
+            )
+
+
 async def _reprice_exits(owner_id, db, adapter, cfg, snapshots, summary):
     pending = {}
     for order in await db.reprice_orders(owner_id, cfg["account_id"], cfg["trd_env"]):
@@ -1260,39 +1330,7 @@ async def _reprice_exits(owner_id, db, adapter, cfg, snapshots, summary):
         price = round_price(order["market"], quote, code=code)
         if not price or price >= float(order["price"]):
             continue
-        claimed = await db.update_order(
-            owner_id,
-            order["id"],
-            from_states=("submitted",),
-            values={"state": "cancelling", "reprice_pending": True, "error": None},
-        )
-        if not claimed:
-            continue
-        try:
-            await _verify_write(adapter, order)
-            await asyncio.to_thread(
-                adapter.cancel_order,
-                int(order["account_id"]),
-                order["trd_env"],
-                order["market"],
-                order_id=order["futu_order_id"],
-            )
-        except Exception as exc:
-            uncertain = _unknown_write(exc)
-            message = f"cancel failed: {type(exc).__name__}: {exc}"
-            summary.setdefault("cancel_errors", []).append(
-                {"order_id": order["id"], "error": message}
-            )
-            await db.update_order(
-                owner_id,
-                order["id"],
-                from_states=("cancelling",),
-                values={
-                    "state": "cancelling" if uncertain else "submitted",
-                    "reprice_pending": uncertain,
-                    "error": message,
-                },
-            )
+        await _cancel_submitted_order(owner_id, db, adapter, order, summary)
     return pending
 
 
@@ -1630,8 +1668,9 @@ async def sync_cycle(
                     cash = max(0.0, plan["cash"] - plan["frozen"])
         pending = {}
         if place:
+            adapter = adapter or _adapter()
             pending = await _reprice_exits(
-                owner_id, db, adapter or _adapter(), cfg, snapshots_by_code, summary
+                owner_id, db, adapter, cfg, snapshots_by_code, summary
             )
             for code, prior in pending.items():
                 if positions is not None and code not in holdings:
@@ -1714,6 +1753,11 @@ async def sync_cycle(
                 snapshots=snapshots,
             )
             summary["risk"]["deduped"] = risk["deduped"]
+
+        if place and callable(getattr(adapter, "cancel_order", None)):
+            await _cancel_stale_buys(
+                owner_id, db, adapter, cfg, intents, snapshots_by_code, summary
+            )
 
         used_assets = set()
         sellable = {
