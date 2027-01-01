@@ -111,6 +111,15 @@ describe('validation helpers', () => {
     });
     expect(equityCurvePoints({})).toEqual({ points: [], dated: false });
   });
+
+  it('falls back to the undated strategy_returns series for older runs', () => {
+    const out = equityCurvePoints({ strategy_returns: [-0.016349] });
+    expect(out.dated).toBe(false);
+    expect(out.points).toEqual([
+      { time: 0, value: 1 },
+      { time: 1, value: 1 - 0.016349 },
+    ]);
+  });
 });
 
 describe('paper trial helpers', () => {

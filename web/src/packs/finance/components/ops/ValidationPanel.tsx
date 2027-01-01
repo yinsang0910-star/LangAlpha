@@ -20,7 +20,8 @@ import {
   type ValidationTrial,
 } from '../../hooks/financeOpsApi';
 import { opsKeys, useValidationTrial, useValidationTrials } from '../../hooks/useFinanceOps';
-import { LAYER_STATUS_KEYS } from './labels';
+import { LAYER_STATUS_KEYS, TRIAL_STATE_KEYS, TRIAL_TEMPLATE_KEYS, labelOf } from './labels';
+import { describeLayerGaps, describeRunGaps } from './validationReasons';
 import { EquityCurve } from './EquityCurve';
 import {
   OpsBadge,
@@ -173,7 +174,7 @@ function TrialCreateForm({ onCreated }: { onCreated: (trial: ValidationTrial) =>
             <OpsField label={t('financeOps:validation.template')}>
               <OpsSelect value={template} onChange={(e) => setTemplate(e.target.value)}>
                 {TRIAL_TEMPLATES.map((item) => (
-                  <option key={item} value={item}>{item}</option>
+                  <option key={item} value={item}>{labelOf(TRIAL_TEMPLATE_KEYS, item, t)}</option>
                 ))}
               </OpsSelect>
             </OpsField>
@@ -224,8 +225,9 @@ function TrialCreateForm({ onCreated }: { onCreated: (trial: ValidationTrial) =>
 function LayerRow({ name, layer }: { name: (typeof LAYERS)[number]; layer: ValidationLayer | undefined }) {
   const { t } = useTranslation();
   const status: LayerStatus | 'missing' = layerStatus(layer);
-  const gaps = Object.entries(layer?.gaps ?? {});
   const reasons = layer?.reasons ?? [];
+  const gaps = layer?.gaps ?? {};
+  const plain = describeLayerGaps(name, layer, t);
   return (
     <div className={`ops-layer is-${status}`}>
       <div className="ops-row is-between">
@@ -244,20 +246,18 @@ function LayerRow({ name, layer }: { name: (typeof LAYERS)[number]; layer: Valid
       {status === 'insufficient' && (
         <div className="ops-small ops-muted" style={{ marginTop: 6 }}>{t('financeOps:validation.insufficientNote')}</div>
       )}
-      {reasons.length > 0 && (
+      {plain.length > 0 && (
         <ul className="ops-reasons">
-          {reasons.map((reason, i) => (
-            <li key={i}>{reason}</li>
+          {plain.map((line, i) => (
+            <li key={i}>{line}</li>
           ))}
         </ul>
       )}
-      {gaps.length > 0 && (
-        <div className="ops-gaps">
-          {gaps.map(([key, gap]) => (
-            <span key={key} className="ops-chip" title={`${String(gap?.actual)} / ${String(gap?.threshold)}`}>
-              {key}: {String(gap?.actual)} → {String(gap?.threshold)}
-            </span>
-          ))}
+      {reasons.length > 0 && (
+        <div style={{ marginTop: 8 }}>
+          <OpsDetails summary={t('financeOps:validation.rawReasons')}>
+            <OpsJson value={{ reasons, gaps }} maxHeight={180} />
+          </OpsDetails>
         </div>
       )}
       {layer && layer.metrics && Object.keys(layer.metrics).length > 0 && (
@@ -280,6 +280,8 @@ function RunPanel({ run }: { run: TrialRun }) {
   const verdict = (run.verdict ?? {}) as Record<string, unknown>;
   const overall = typeof verdict.overall === 'string' ? verdict.overall : 'missing';
   const verdictReasons = Array.isArray(verdict.reasons) ? verdict.reasons.map(String) : [];
+  const typedLayers = layers as Record<string, ValidationLayer | undefined>;
+  const plainReasons = describeRunGaps(typedLayers, LAYERS, t);
   const curve = useMemo(() => equityCurvePoints(metrics), [metrics]);
   const numberOf = (key: string) => (typeof metrics[key] === 'number' ? (metrics[key] as number) : undefined);
   const pctOf = (key: string) => {
@@ -294,7 +296,9 @@ function RunPanel({ run }: { run: TrialRun }) {
       ) : null}
       <div className="ops-row is-between">
         <div className="ops-row">
-          <OpsBadge tone={run.status === 'completed' ? 'success' : run.status === 'failed' ? 'danger' : 'neutral'}>{run.status}</OpsBadge>
+          <OpsBadge tone={run.status === 'completed' ? 'success' : run.status === 'failed' ? 'danger' : 'neutral'}>
+            {labelOf(TRIAL_STATE_KEYS, run.status, t)}
+          </OpsBadge>
           <OpsBadge tone={statusTone(overall)}>
             {t('financeOps:validation.overall')}：{OVERALL_KEYS[overall] ? t(OVERALL_KEYS[overall]) : overall}
           </OpsBadge>
@@ -302,15 +306,22 @@ function RunPanel({ run }: { run: TrialRun }) {
         </div>
         <span className="ops-small ops-muted">{dt(run.finished_at ?? run.created_at)}</span>
       </div>
-      {verdictReasons.length > 0 && (
+      {plainReasons.length > 0 ? (
         <OpsCallout tone="warn">
           <strong>{t('financeOps:validation.verdictReasons')}</strong>
           <ul className="ops-reasons">
-            {verdictReasons.map((reason, i) => (
+            {plainReasons.map((reason, i) => (
               <li key={i}>{reason}</li>
             ))}
           </ul>
         </OpsCallout>
+      ) : verdictReasons.length > 0 && overall !== 'pass' ? (
+        <OpsCallout tone="warn">{t('financeOps:validation.reasonsInRaw')}</OpsCallout>
+      ) : null}
+      {verdictReasons.length > 0 && (
+        <OpsDetails summary={t('financeOps:validation.rawReasons')}>
+          <OpsJson value={{ reasons: verdictReasons, raw: Object.fromEntries(LAYERS.map((n) => [n, typedLayers[n]?.reasons ?? []])) }} maxHeight={200} />
+        </OpsDetails>
       )}
 
       <div className="ops-grid">
@@ -396,7 +407,7 @@ function TrialDetail({ trialId }: { trialId: string }) {
       <OpsCard
         title={detail.name}
         subtitle={t('financeOps:validation.trialMeta', {
-          template: detail.template,
+          template: labelOf(TRIAL_TEMPLATE_KEYS, detail.template, t),
           symbols: detail.symbols.join(', '),
           start: detail.start_date,
           end: detail.end_date,
@@ -404,7 +415,7 @@ function TrialDetail({ trialId }: { trialId: string }) {
         })}
         actions={
           <div className="ops-actions">
-            <OpsBadge>{detail.state}</OpsBadge>
+            <OpsBadge>{labelOf(TRIAL_STATE_KEYS, detail.state, t)}</OpsBadge>
             <OpsField label={t('financeOps:validation.asOf')}>
               <OpsInput type="datetime-local" value={asOf} onChange={(e) => setAsOf(e.target.value)} />
             </OpsField>
@@ -416,7 +427,6 @@ function TrialDetail({ trialId }: { trialId: string }) {
       >
         <div className="ops-stack">
           <div className="ops-row">
-            <span className="ops-small ops-muted">{t('financeOps:validation.trialId')} <span className="ops-mono">{detail.id}</span></span>
             <span className="ops-small ops-muted">{t('financeOps:validation.updatedAt')} {dt(detail.updated_at)}</span>
             {detail.benchmark ? <span className="ops-chip">{t('financeOps:validation.benchmark')} {detail.benchmark}</span> : null}
             <span className="ops-chip">{t('financeOps:validation.slippageBps')} {detail.slippage_bps}</span>
@@ -424,7 +434,7 @@ function TrialDetail({ trialId }: { trialId: string }) {
           </div>
           {(formError || runMut.error) && <OpsCallout tone="danger">{formError || errorMessage(runMut.error)}</OpsCallout>}
           <OpsDetails summary={t('financeOps:validation.trialConfig')}>
-            <OpsJson value={{ params: detail.params, fee_config: detail.fee_config }} maxHeight={200} />
+            <OpsJson value={{ id: detail.id, params: detail.params, fee_config: detail.fee_config }} maxHeight={200} />
           </OpsDetails>
         </div>
       </OpsCard>
@@ -478,8 +488,10 @@ export function ValidationView() {
                 <div className="ops-row is-between">
                   <div className="ops-row">
                     <span style={{ fontWeight: 600, fontSize: '0.85rem' }}>{trial.name}</span>
-                    <OpsBadge>{trial.template}</OpsBadge>
-                    <OpsBadge tone={trial.state === 'completed' ? 'success' : 'neutral'}>{trial.state}</OpsBadge>
+                    <OpsBadge>{labelOf(TRIAL_TEMPLATE_KEYS, trial.template, t)}</OpsBadge>
+                    <OpsBadge tone={trial.state === 'completed' ? 'success' : trial.state === 'failed' ? 'danger' : 'neutral'}>
+                      {labelOf(TRIAL_STATE_KEYS, trial.state, t)}
+                    </OpsBadge>
                   </div>
                   <span className="ops-small ops-muted">{dt(trial.created_at)}</span>
                 </div>

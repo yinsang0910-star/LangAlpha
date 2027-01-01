@@ -796,7 +796,7 @@
       "andMore_other": "另外 {{count}} 个",
       "skills_other": "{{count}} 个技能",
       "connected_other": "已连接 {{count}} 个",
-      "noneConnected": "尚未连接",
+      "noneConnected": "实时连接尚未建立",
       "secrets_other": "已存储 {{count}} 个密钥",
       "noSecrets": "还没有存储密钥",
       "plugins_other": "{{count}} 个插件",

@@ -57,7 +57,7 @@ const chat: ChatPart = {
   wakeups: { price: priceWakeups, order: orderWakeups },
   userDecks: [ChartSelectionDeck],
   // A person deciding on a trade, drawn in the shape of the receipt it becomes.
-  approvals: { order: OrderApprovalCard, autopilotOrder: AutopilotApprovalCard },
+  approvals: { autopilotOrder: AutopilotApprovalCard, order: AutopilotApprovalCard },
   appActions: [{ key: 'dashboard', Offer: PinAppOffer }],
   issueCategories: [{ value: 'Wrong ticker or company', key: 'wrongTicker', place: { after: 'incorrectData' } }],
 };

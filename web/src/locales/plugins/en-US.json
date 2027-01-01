@@ -847,7 +847,7 @@
       "skills_other": "{{count}} skills",
       "connected_one": "{{count}} connected",
       "connected_other": "{{count}} connected",
-      "noneConnected": "None connected",
+      "noneConnected": "No live connection",
       "secrets_one": "{{count}} key stored",
       "secrets_other": "{{count}} keys stored",
       "noSecrets": "No keys stored yet",

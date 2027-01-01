@@ -4,6 +4,7 @@
  * state and create actions backed by `/api/v1/paper-trials/*`.
  */
 import { useState } from 'react';
+import type { TFunction } from 'i18next';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import {
@@ -20,7 +21,7 @@ import {
   type PaperTrialDetail,
 } from '../../hooks/financeOpsApi';
 import { opsKeys, usePaperTrial, usePaperTrials } from '../../hooks/useFinanceOps';
-import { FEE_SOURCE_KEYS, PAPER_STATE_KEYS, SIDE_KEYS, labelOf } from './labels';
+import { FEE_SOURCE_KEYS, PAPER_STATE_KEYS, POSITION_STATUS_KEYS, SIDE_KEYS, TRIAL_TEMPLATE_KEYS, labelOf } from './labels';
 import {
   OpsBadge,
   OpsButton,
@@ -43,6 +44,14 @@ function stateTone(state: string): BadgeTone {
   if (state === 'completed') return 'info';
   if (state === 'stopped') return 'warn';
   return 'neutral';
+}
+
+/** Internal template/name codes (trend, breakout, autopilot) read as business names. */
+function paperTrialTitle(name: string, template: string, t: TFunction): string {
+  const code = name.trim().toLowerCase();
+  if (code === template.trim().toLowerCase() && TRIAL_TEMPLATE_KEYS[code]) return t(TRIAL_TEMPLATE_KEYS[code]);
+  if (TRIAL_TEMPLATE_KEYS[code]) return t(TRIAL_TEMPLATE_KEYS[code]);
+  return name;
 }
 
 function splitList(value: string): string[] {
@@ -243,7 +252,7 @@ function ProgressCard({ detail }: { detail: PaperTrialDetail }) {
           <OpsMetric label={t('financeOps:paper.openCount')} value={String(detail.summary.open_count)} />
         </div>
         <div className="ops-row">
-          <span className="ops-chip">{t('financeOps:paper.template')} {detail.template}</span>
+          <span className="ops-chip">{t('financeOps:paper.template')} {labelOf(TRIAL_TEMPLATE_KEYS, detail.template, t)}</span>
           {detail.symbols.map((symbol) => (
             <span key={symbol} className="ops-chip ops-mono">{symbol}</span>
           ))}
@@ -360,7 +369,7 @@ function PositionsCard({ detail }: { detail: PaperTrialDetail }) {
                   <span className="ops-mono" style={{ fontWeight: 600 }}>{p.symbol}</span>
                   <OpsBadge>{p.market}</OpsBadge>
                   <OpsBadge tone={p.side === 'short' ? 'danger' : 'success'}>{labelOf(SIDE_KEYS, p.side.toUpperCase(), t)}</OpsBadge>
-                  <OpsBadge>{p.status}</OpsBadge>
+                  <OpsBadge>{labelOf(POSITION_STATUS_KEYS, p.status, t)}</OpsBadge>
                 </div>
                 {p.status !== 'closed' && detail.state === 'running' && closingId !== p.id && (
                   <OpsButton size="sm" variant="secondary" onClick={() => setClosingId(p.id)}>
@@ -521,7 +530,7 @@ function TradesCard({ trades }: { trades: PaperTrade[] }) {
         <OpsEmpty>{t('financeOps:paper.tradesEmpty')}</OpsEmpty>
       ) : (
         <div className="ops-table-wrap">
-          <table className="ops-table">
+          <table className="ops-table is-stack">
             <thead>
               <tr>
                 <th>{t('financeOps:paper.symbol')}</th>
@@ -539,16 +548,16 @@ function TradesCard({ trades }: { trades: PaperTrade[] }) {
             <tbody>
               {trades.map((trade) => (
                 <tr key={trade.id}>
-                  <td><span className="ops-mono">{trade.symbol}</span></td>
-                  <td>{labelOf(SIDE_KEYS, trade.side.toUpperCase(), t)}</td>
-                  <td className="is-num">{num(trade.qty, 4)}</td>
-                  <td className="is-num">{num(trade.entry_price, 4)}</td>
-                  <td className="is-num">{num(trade.exit_price, 4)}</td>
-                  <td className="is-num">{num(trade.fees, 2)}</td>
-                  <td>{trade.fee_source ? <OpsBadge tone={trade.fee_source === 'actual' ? 'success' : 'warn'}>{labelOf(FEE_SOURCE_KEYS, trade.fee_source, t)}</OpsBadge> : '—'}</td>
-                  <td className={`is-num ${trade.net_return > 0 ? 'ops-profit' : trade.net_return < 0 ? 'ops-loss' : ''}`}>{signed(trade.net_return * 100, 2)}%</td>
-                  <td className="is-num">{num(trade.holding_days, 2)}</td>
-                  <td className="is-muted">{dt(trade.exit_time)}</td>
+                  <td data-label={t('financeOps:paper.symbol')}><span className="ops-mono">{trade.symbol}</span></td>
+                  <td data-label={t('financeOps:paper.side')}>{labelOf(SIDE_KEYS, trade.side.toUpperCase(), t)}</td>
+                  <td className="is-num" data-label={t('financeOps:paper.qty')}>{num(trade.qty, 4)}</td>
+                  <td className="is-num" data-label={t('financeOps:paper.entryPrice')}>{num(trade.entry_price, 4)}</td>
+                  <td className="is-num" data-label={t('financeOps:paper.exitPrice')}>{num(trade.exit_price, 4)}</td>
+                  <td className="is-num" data-label={t('financeOps:paper.fees')}>{num(trade.fees, 2)}</td>
+                  <td data-label={t('financeOps:paper.feeSource')}>{trade.fee_source ? <OpsBadge tone={trade.fee_source === 'actual' ? 'success' : 'warn'}>{labelOf(FEE_SOURCE_KEYS, trade.fee_source, t)}</OpsBadge> : '—'}</td>
+                  <td className={`is-num ${trade.net_return > 0 ? 'ops-profit' : trade.net_return < 0 ? 'ops-loss' : ''}`} data-label={t('financeOps:paper.netReturn')}>{signed(trade.net_return * 100, 2)}%</td>
+                  <td className="is-num" data-label={t('financeOps:paper.holdingDays')}>{num(trade.holding_days, 2)}</td>
+                  <td className="is-muted" data-label={t('financeOps:paper.exitTime')}>{dt(trade.exit_time)}</td>
                 </tr>
               ))}
             </tbody>
@@ -608,8 +617,10 @@ export function PaperTrialView() {
               >
                 <div className="ops-row is-between">
                   <div className="ops-row">
-                    <span style={{ fontWeight: 600, fontSize: '0.85rem' }}>{trial.name}</span>
-                    <OpsBadge>{trial.template}</OpsBadge>
+                    <span style={{ fontWeight: 600, fontSize: '0.85rem' }}>{paperTrialTitle(trial.name, trial.template, t)}</span>
+                    {labelOf(TRIAL_TEMPLATE_KEYS, trial.template, t) !== paperTrialTitle(trial.name, trial.template, t) ? (
+                      <OpsBadge>{labelOf(TRIAL_TEMPLATE_KEYS, trial.template, t)}</OpsBadge>
+                    ) : null}
                     <OpsBadge tone={stateTone(trial.state)}>{labelOf(PAPER_STATE_KEYS, trial.state, t)}</OpsBadge>
                   </div>
                   <span className="ops-small ops-muted">{dt(trial.created_at)}</span>

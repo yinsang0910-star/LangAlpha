@@ -50,7 +50,7 @@
     "manageTradingPermission": "Change in Settings",
     "manageTradingPermissionLabel": "Manage trading permission",
     "orders": "Orders",
-    "portfolio": "Paper accounts"
+    "portfolio": "Accounts & reconciliation"
   },
   "detail": {
     "orderApprovalLive": "Ask before every live order",

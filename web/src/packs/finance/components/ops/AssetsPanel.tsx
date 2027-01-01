@@ -47,6 +47,18 @@ import {
   useOpsFormatters,
   type BadgeTone,
 } from './OpsParts';
+import {
+  ACTOR_KEYS,
+  ASSET_EVENT_KEYS,
+  ASSET_KIND_KEYS,
+  ENV_KEYS,
+  ORDER_TYPE_KEYS,
+  VERSION_STATUS_KEYS,
+  VERDICT_KEYS,
+  labelOf,
+  scopeLabels,
+} from './labels';
+import { summarizeAssetTitle } from './assetWords';
 
 interface QuickCard {
   key: string;
@@ -67,24 +79,50 @@ const QUICK_CARDS: readonly QuickCard[] = [
 
 const POLICY_EFFECTS = ['allow', 'require_approval', 'deny', 'notify'] as const;
 
+// The documented "授权甲" fallback shape; priority is left to the server's
+// own contract rather than hardcoded here.
 const POLICY_SKELETON = {
   v: 1,
   name: '',
   when: { all: [] },
   effect: 'require_approval',
-  priority: 0,
   reason: '',
 };
+
+const FIELD_LABEL_KEYS: Record<string, string> = {
+  stop_loss_pct: 'financeOps:rules.field.stopLossPct',
+  take_profit_pct: 'financeOps:rules.field.takeProfitPct',
+  max_holding_days: 'financeOps:rules.field.maxHoldingDays',
+  daily_drawdown_pct: 'financeOps:rules.field.dailyDrawdownPct',
+  max_drawdown_pct: 'financeOps:rules.field.maxDrawdownPct',
+  max_drawdown_halt_all: 'financeOps:rules.field.maxDrawdownHaltAll',
+  snapshot_abs_tolerance: 'financeOps:rules.field.snapshotAbsTolerance',
+  snapshot_rel_tolerance: 'financeOps:rules.field.snapshotRelTolerance',
+  cash_swing_abs: 'financeOps:rules.field.cashSwingAbs',
+  order_qty_epsilon: 'financeOps:rules.field.orderQtyEpsilon',
+  enabled: 'financeOps:rules.field.enabled',
+  trd_env: 'financeOps:rules.field.trdEnv',
+  account_id: 'financeOps:rules.field.accountId',
+  order_type: 'financeOps:rules.field.orderType',
+  total_capital: 'financeOps:rules.field.totalCapital',
+  days: 'financeOps:rules.field.days',
+  symbols: 'financeOps:rules.field.symbols',
+  name: 'financeOps:rules.field.name',
+  effect: 'financeOps:rules.field.effect',
+  priority: 'financeOps:rules.field.priority',
+  reason: 'financeOps:rules.field.reason',
+};
+
+function fieldLabel(key: string, t: (k: string) => string): string {
+  const localeKey = FIELD_LABEL_KEYS[key];
+  return localeKey ? t(localeKey) : key;
+}
 
 function statusTone(status: string): BadgeTone {
   if (status === 'active' || status === 'approved') return 'success';
   if (status === 'candidate') return 'accent';
   if (status === 'rejected' || status === 'expired') return 'danger';
   return 'neutral';
-}
-
-function scopeChips(scope: Record<string, unknown> | undefined): string[] {
-  return Object.entries(scope ?? {}).map(([k, v]) => `${k}:${typeof v === 'string' ? v : JSON.stringify(v)}`);
 }
 
 function readObject(text: string): Record<string, unknown> {
@@ -238,7 +276,7 @@ function ProposalForm({ seed, onClose, onDone }: { seed: FormSeed; onClose: () =
   return (
     <OpsCard
       tone={revision ? undefined : 'accent'}
-      title={revision ? t('financeOps:rules.reviseTitle', { title: asset?.title ?? '' }) : t('financeOps:rules.newTitle')}
+      title={revision ? t('financeOps:rules.reviseTitle', { title: summarizeAssetTitle(asset?.title ?? '').short || asset?.title || '' }) : t('financeOps:rules.newTitle')}
       subtitle={revision ? t('financeOps:rules.reviseSub') : t('financeOps:rules.newSub')}
       actions={<OpsButton size="sm" variant="ghost" onClick={onClose}>{t('financeOps:common.cancel')}</OpsButton>}
     >
@@ -248,7 +286,7 @@ function ProposalForm({ seed, onClose, onDone }: { seed: FormSeed; onClose: () =
             <OpsField label={t('financeOps:rules.kind')}>
               <OpsSelect value={kind} onChange={(e) => setKind(e.target.value)}>
                 {ASSET_KINDS.map((k) => (
-                  <option key={k} value={k}>{k}</option>
+                  <option key={k} value={k}>{labelOf(ASSET_KIND_KEYS, k, t)}</option>
                 ))}
               </OpsSelect>
             </OpsField>
@@ -268,58 +306,51 @@ function ProposalForm({ seed, onClose, onDone }: { seed: FormSeed; onClose: () =
           <OpsField label={t('financeOps:rules.body')} wide>
             <OpsTextarea value={body} onChange={(e) => setBody(e.target.value)} style={{ fontFamily: 'inherit', minHeight: 64 }} />
           </OpsField>
-          <OpsField
-            label={t('financeOps:rules.scope')}
-            wide
-            hint={revision ? t('financeOps:rules.scopeRevisionHint') : t('financeOps:rules.scopeHint')}
-          >
-            <OpsTextarea value={scopeText} readOnly={revision} onChange={(e) => setScopeText(e.target.value)} />
-          </OpsField>
         </div>
 
         {schema === 'risk' && (
           <div className="ops-form-grid">
-            {numField('stop_loss_pct', 'stop_loss_pct', t('financeOps:rules.fractionHint'))}
-            {numField('take_profit_pct', 'take_profit_pct', t('financeOps:rules.fractionHint'))}
-            {numField('max_holding_days', 'max_holding_days', t('financeOps:rules.daysHint'))}
-            {numField('daily_drawdown_pct', 'daily_drawdown_pct', t('financeOps:rules.fractionHint'))}
-            {numField('max_drawdown_pct', 'max_drawdown_pct', t('financeOps:rules.fractionHint'))}
+            {numField('stop_loss_pct', fieldLabel('stop_loss_pct', t), t('financeOps:rules.fractionHint'))}
+            {numField('take_profit_pct', fieldLabel('take_profit_pct', t), t('financeOps:rules.fractionHint'))}
+            {numField('max_holding_days', fieldLabel('max_holding_days', t), t('financeOps:rules.daysHint'))}
+            {numField('daily_drawdown_pct', fieldLabel('daily_drawdown_pct', t), t('financeOps:rules.fractionHint'))}
+            {numField('max_drawdown_pct', fieldLabel('max_drawdown_pct', t), t('financeOps:rules.fractionHint'))}
             <label className="ops-check">
               <input
                 type="checkbox"
                 checked={structuredObj.max_drawdown_halt_all === true}
                 onChange={(e) => setField('max_drawdown_halt_all', e.target.checked)}
               />
-              {'max_drawdown_halt_all'}
+              {fieldLabel('max_drawdown_halt_all', t)}
             </label>
           </div>
         )}
         {schema === 'ledger' && (
           <div className="ops-form-grid">
-            {numField('snapshot_abs_tolerance', 'snapshot_abs_tolerance')}
-            {numField('snapshot_rel_tolerance', 'snapshot_rel_tolerance')}
-            {numField('cash_swing_abs', 'cash_swing_abs')}
-            {numField('order_qty_epsilon', 'order_qty_epsilon')}
+            {numField('snapshot_abs_tolerance', fieldLabel('snapshot_abs_tolerance', t))}
+            {numField('snapshot_rel_tolerance', fieldLabel('snapshot_rel_tolerance', t))}
+            {numField('cash_swing_abs', fieldLabel('cash_swing_abs', t))}
+            {numField('order_qty_epsilon', fieldLabel('order_qty_epsilon', t))}
           </div>
         )}
         {schema === 'autopilot' && (
           <div className="ops-form-grid">
             <label className="ops-check">
               <input type="checkbox" checked={structuredObj.enabled === true} onChange={(e) => setField('enabled', e.target.checked)} />
-              {'enabled'}
+              {fieldLabel('enabled', t)}
             </label>
-            <OpsField label="trd_env">
+            <OpsField label={fieldLabel('trd_env', t)}>
               <OpsSelect value={typeof structuredObj.trd_env === 'string' ? structuredObj.trd_env : ''} onChange={(e) => setField('trd_env', e.target.value)}>
                 <option value="">—</option>
-                <option value="SIMULATE">SIMULATE</option>
-                <option value="REAL">REAL</option>
+                <option value="SIMULATE">{labelOf(ENV_KEYS, 'SIMULATE', t)}</option>
+                <option value="REAL">{labelOf(ENV_KEYS, 'REAL', t)}</option>
               </OpsSelect>
             </OpsField>
-            {textField('account_id', 'account_id')}
-            {textField('order_type', 'order_type', undefined, 'NORMAL')}
-            {numField('total_capital', 'total_capital')}
-            {numField('days', 'days', t('financeOps:rules.daysHint'))}
-            <OpsField label="symbols" hint={t('financeOps:common.commaHint')}>
+            {textField('account_id', fieldLabel('account_id', t))}
+            {textField('order_type', fieldLabel('order_type', t), undefined, labelOf(ORDER_TYPE_KEYS, 'NORMAL', t))}
+            {numField('total_capital', fieldLabel('total_capital', t))}
+            {numField('days', fieldLabel('days', t), t('financeOps:rules.daysHint'))}
+            <OpsField label={fieldLabel('symbols', t)} hint={t('financeOps:common.commaHint')}>
               <OpsInput
                 value={Array.isArray(structuredObj.symbols) ? (structuredObj.symbols as unknown[]).join(', ') : ''}
                 placeholder="HK.00700, US.AAPL"
@@ -333,23 +364,33 @@ function ProposalForm({ seed, onClose, onDone }: { seed: FormSeed; onClose: () =
         )}
         {schema === 'policy' && (
           <div className="ops-form-grid">
-            {textField('name', 'name')}
-            <OpsField label="effect">
+            {textField('name', fieldLabel('name', t))}
+            <OpsField label={fieldLabel('effect', t)}>
               <OpsSelect value={typeof structuredObj.effect === 'string' ? structuredObj.effect : ''} onChange={(e) => setField('effect', e.target.value)}>
                 <option value="">—</option>
                 {POLICY_EFFECTS.map((effect) => (
-                  <option key={effect} value={effect}>{effect}</option>
+                  <option key={effect} value={effect}>{labelOf(VERDICT_KEYS, effect, t)}</option>
                 ))}
               </OpsSelect>
             </OpsField>
-            {numField('priority', 'priority')}
-            {textField('reason', 'reason')}
+            {numField('priority', fieldLabel('priority', t))}
+            {textField('reason', fieldLabel('reason', t))}
           </div>
         )}
 
-        <OpsField label={t('financeOps:rules.structured')} wide hint={t('financeOps:rules.structuredHint')}>
-          <OpsTextarea value={structuredText} onChange={(e) => setStructuredText(e.target.value)} />
-        </OpsField>
+        <OpsDetails summary={t('financeOps:rules.advancedJson')} open={schema === 'json'}>
+          <div className="ops-stack">
+            <OpsField
+              label={t('financeOps:rules.scope')}
+              wide
+              hint={revision ? t('financeOps:rules.scopeRevisionHint') : t('financeOps:rules.scopeHint')}
+            >
+              <OpsTextarea value={scopeText} readOnly={revision} onChange={(e) => setScopeText(e.target.value)} />
+            </OpsField>
+            <span className="ops-field-hint">{t('financeOps:rules.structuredHint')}</span>
+            <OpsTextarea value={structuredText} onChange={(e) => setStructuredText(e.target.value)} />
+          </div>
+        </OpsDetails>
         <OpsDetails summary={t('financeOps:rules.evidence')}>
           <OpsTextarea value={evidenceText} onChange={(e) => setEvidenceText(e.target.value)} />
         </OpsDetails>
@@ -418,15 +459,15 @@ function AssetDetail({
   const candidate = versionsQ.data?.find((v) => v.status === 'candidate') ?? (asset.version.status === 'candidate' ? asset.version : undefined);
   const version = candidate ?? asset.version;
   const busy = decision.isPending || rollback.isPending;
+  const summary = summarizeAssetTitle(asset.title);
 
   return (
     <OpsCard
-      title={asset.title}
-      subtitle={<span className="ops-mono">{asset.asset_id}</span>}
+      title={summary.short || asset.title}
       actions={
         <div className="ops-actions">
-          <OpsBadge>{asset.kind}</OpsBadge>
-          <OpsBadge tone={statusTone(asset.status)}>{asset.status}</OpsBadge>
+          <OpsBadge>{labelOf(ASSET_KIND_KEYS, asset.kind, t)}</OpsBadge>
+          <OpsBadge tone={statusTone(version.status)}>{labelOf(VERSION_STATUS_KEYS, version.status, t)}</OpsBadge>
         </div>
       }
     >
@@ -434,11 +475,10 @@ function AssetDetail({
         {feedback && <OpsCallout tone={feedback.tone}>{feedback.text}</OpsCallout>}
         <div className="ops-row">
           <span className="ops-chip">{t('financeOps:rules.version')} v{version.version_no}</span>
-          <OpsBadge tone={statusTone(version.status)}>{version.status}</OpsBadge>
-          <span className="ops-chip">{t('financeOps:rules.createdBy')} {asset.created_by}</span>
+          <span className="ops-chip">{t('financeOps:rules.createdBy')} {labelOf(ACTOR_KEYS, asset.created_by, t)}</span>
           <span className="ops-chip">{t('financeOps:rules.updatedAt')} {dt(asset.updated_at)}</span>
-          {scopeChips(asset.scope).map((chip) => (
-            <span key={chip} className="ops-chip ops-mono">{chip}</span>
+          {scopeLabels(asset.scope, t).map((chip) => (
+            <span key={chip} className="ops-chip">{chip}</span>
           ))}
         </div>
 
@@ -474,24 +514,40 @@ function AssetDetail({
           </OpsButton>
         </div>
 
-        {version.change_reason ? (
-          <div className="ops-small"><span className="ops-muted">{t('financeOps:rules.changeReason')}：</span>{version.change_reason}</div>
-        ) : null}
-        {version.title && version.title !== asset.title ? (
-          <div className="ops-small"><span className="ops-muted">{t('financeOps:rules.versionTitle')}：</span>{version.title}</div>
-        ) : null}
+        <div className="ops-small ops-muted">{t('financeOps:rules.basis')}</div>
         {version.body ? (
-          <div className="ops-callout" style={{ whiteSpace: 'pre-wrap' }}>{version.body}</div>
-        ) : null}
-        <div>
-          <div className="ops-small ops-muted" style={{ marginBottom: 6 }}>{t('financeOps:rules.structured')}</div>
-          <OpsJson value={version.structured} maxHeight={240} />
-        </div>
+          <>
+            <div className="ops-callout" style={{ whiteSpace: 'pre-wrap' }}>
+              {version.body.length > 220 ? `${version.body.slice(0, 220)}…` : version.body}
+            </div>
+            {version.body.length > 220 ? (
+              <OpsDetails summary={t('financeOps:rules.fullBody')}>
+                <div className="ops-callout" style={{ whiteSpace: 'pre-wrap' }}>{version.body}</div>
+              </OpsDetails>
+            ) : null}
+          </>
+        ) : (
+          <div className="ops-small ops-muted">{t('financeOps:rules.noBasisText')}</div>
+        )}
         {Array.isArray(version.evidence) && version.evidence.length > 0 && (
           <OpsDetails summary={t('financeOps:rules.evidence')}>
             <OpsJson value={version.evidence} maxHeight={180} />
           </OpsDetails>
         )}
+        <OpsDetails summary={t('financeOps:rules.technicalJson')}>
+          <OpsJson
+            value={{
+              asset_id: asset.asset_id,
+              fullTitle: summary.full,
+              versionTitle: version.title,
+              changeReason: version.change_reason ?? null,
+              scope: asset.scope,
+              structured: version.structured,
+              evidence: version.evidence,
+            }}
+            maxHeight={240}
+          />
+        </OpsDetails>
 
         <hr className="ops-divider" />
         <OpsCard title={t('financeOps:rules.versionsTitle')} subtitle={t('financeOps:rules.versionsSub')}>
@@ -507,7 +563,7 @@ function AssetDetail({
                   <div key={v.version_no} className="ops-item">
                     <div className="ops-row is-between">
                       <div className="ops-row">
-                        <OpsBadge tone={statusTone(v.status)}>{v.status}</OpsBadge>
+                        <OpsBadge tone={statusTone(v.status)}>{labelOf(VERSION_STATUS_KEYS, v.status, t)}</OpsBadge>
                         <span className="ops-chip">{t('financeOps:rules.version')} v{v.version_no}</span>
                         <span className="ops-small ops-muted">{dt(v.created_at)}</span>
                       </div>
@@ -518,8 +574,7 @@ function AssetDetail({
                       )}
                     </div>
                     <div className="ops-row" style={{ marginTop: 6 }}>
-                      <span className="ops-small">{v.title}</span>
-                      {v.change_reason ? <span className="ops-small ops-muted">· {v.change_reason}</span> : null}
+                      <span className="ops-small">{summarizeAssetTitle(v.title).short || v.title}</span>
                     </div>
                     {rollbackable && (
                       <div style={{ marginTop: 6 }}>
@@ -548,14 +603,16 @@ function AssetDetail({
                 <div key={event.event_id} className="ops-item">
                   <div className="ops-row is-between">
                     <div className="ops-row">
-                      <OpsBadge>{event.event}</OpsBadge>
-                      <span className="ops-small ops-muted">{event.actor}</span>
+                      <OpsBadge>{labelOf(ASSET_EVENT_KEYS, event.event, t)}</OpsBadge>
+                      <span className="ops-small ops-muted">{labelOf(ACTOR_KEYS, event.actor, t)}</span>
                     </div>
                     <span className="ops-small ops-muted">{dt(event.at)}</span>
                   </div>
                   {event.detail && Object.keys(event.detail).length > 0 && (
-                    <div className="ops-small ops-mono ops-muted" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>
-                      {JSON.stringify(event.detail)}
+                    <div style={{ marginTop: 6 }}>
+                      <OpsDetails summary={t('financeOps:rules.eventDetail')}>
+                        <OpsJson value={event.detail} maxHeight={140} />
+                      </OpsDetails>
                     </div>
                   )}
                 </div>
@@ -672,7 +729,15 @@ export function AssetsView({ initialScope }: { initialScope?: Record<string, unk
             >
               <div className="ops-row is-between">
                 <span style={{ fontWeight: 600, fontSize: '0.8125rem' }}>{t(`financeOps:rules.quick.${card.key}.title`)}</span>
-                {quickBusy === card.key ? <span className="ops-spin" aria-hidden="true" /> : <span className="ops-chip ops-mono">{Object.keys(card.scope).length ? scopeChips(card.scope)[0] : 'policy'}</span>}
+                {quickBusy === card.key ? (
+                  <span className="ops-spin" aria-hidden="true" />
+                ) : (
+                  <span className="ops-chip">
+                    {Object.keys(card.scope).length
+                      ? scopeLabels(card.scope, t)[0] ?? labelOf(ASSET_KIND_KEYS, card.kind, t)
+                      : labelOf(ASSET_KIND_KEYS, card.kind, t)}
+                  </span>
+                )}
               </div>
               <div className="ops-small ops-muted" style={{ marginTop: 6 }}>{t(`financeOps:rules.quick.${card.key}.desc`)}</div>
             </button>
@@ -741,7 +806,7 @@ export function AssetsView({ initialScope }: { initialScope?: Record<string, unk
               <OpsSelect value={kind} onChange={(e) => setKind(e.target.value)}>
                 <option value="all">{t('financeOps:rules.allKinds')}</option>
                 {ASSET_KINDS.map((k) => (
-                  <option key={k} value={k}>{k}</option>
+                  <option key={k} value={k}>{labelOf(ASSET_KIND_KEYS, k, t)}</option>
                 ))}
               </OpsSelect>
             </OpsField>
@@ -762,34 +827,33 @@ export function AssetsView({ initialScope }: { initialScope?: Record<string, unk
                 assets.map((asset) => {
                   const isCandidate = asset.version?.status === 'candidate';
                   const isSelected = asset.asset_id === selectedId;
+                  const summary = summarizeAssetTitle(asset.title);
                   return (
                     <button
                       key={asset.asset_id}
                       type="button"
                       className={`ops-item is-clickable${isCandidate ? ' is-accent' : ''}${isSelected ? ' is-active' : ''}`}
                       aria-current={isSelected}
+                      title={summary.full}
                       onClick={() => setSelectedId(asset.asset_id)}
                     >
                       <div className="ops-row is-between">
-                        <span style={{ fontWeight: 600, fontSize: '0.85rem' }}>{asset.title}</span>
+                        <span style={{ fontWeight: 600, fontSize: '0.85rem' }}>{summary.short || asset.title}</span>
                         {isCandidate ? (
                           <OpsBadge tone="accent">{t('financeOps:rules.pendingApproval')}</OpsBadge>
                         ) : (
-                          <OpsBadge tone={statusTone(asset.version?.status ?? asset.status)}>{asset.version?.status ?? asset.status}</OpsBadge>
+                          <OpsBadge tone={statusTone(asset.version?.status ?? asset.status)}>
+                            {labelOf(VERSION_STATUS_KEYS, asset.version?.status ?? asset.status, t)}
+                          </OpsBadge>
                         )}
                       </div>
                       <div className="ops-row" style={{ marginTop: 6 }}>
-                        <OpsBadge>{asset.kind}</OpsBadge>
+                        <OpsBadge>{labelOf(ASSET_KIND_KEYS, asset.kind, t)}</OpsBadge>
                         <span className="ops-chip">v{asset.version?.version_no ?? asset.current_version_no}</span>
-                        {scopeChips(asset.scope).map((chip) => (
-                          <span key={chip} className="ops-chip ops-mono">{chip}</span>
+                        {scopeLabels(asset.scope, t).map((chip) => (
+                          <span key={chip} className="ops-chip">{chip}</span>
                         ))}
                       </div>
-                      {(asset.version?.body || '').trim() ? (
-                        <div className="ops-small ops-muted" style={{ marginTop: 6, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' }}>
-                          {asset.version.body}
-                        </div>
-                      ) : null}
                       <div className="ops-small ops-muted" style={{ marginTop: 6 }}>{dt(asset.updated_at)}</div>
                     </button>
                   );

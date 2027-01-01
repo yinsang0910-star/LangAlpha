@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 
 const { getMock, postMock } = vi.hoisted(() => ({ getMock: vi.fn(), postMock: vi.fn() }));
-vi.mock('@/api/client', () => ({ api: { get: getMock, post: postMock } }));
+vi.mock('@/api/client', () => ({ api: { defaults: { baseURL: '' }, get: getMock, post: postMock } }));
 
 const chartAddSeries = vi.hoisted(() => vi.fn(() => ({ setData: vi.fn() })));
 const createChartMock = vi.hoisted(() =>
@@ -110,13 +110,14 @@ describe('Portfolio page (ledger)', () => {
     wrap(<PortfolioPage />);
 
     expect(await screen.findByText(LONG_ID)).toBeInTheDocument();
-    expect(screen.getByText('Paper')).toBeInTheDocument();
+    expect(screen.getAllByText('Paper · schedulable').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('Live · read-only')).toBeInTheDocument();
-    expect(await screen.findByText(/100,000\.00 HKD/)).toBeInTheDocument();
+    expect(screen.getAllByText(/••2345 · Paper · schedulable/).length).toBeGreaterThanOrEqual(1);
+    await waitFor(() => expect(Array.from(document.querySelectorAll('.ops-money')).some((el) => el.textContent?.includes('100,000.00 HKD'))).toBe(true));
     expect(screen.getByText('Cash').parentElement?.textContent).toContain('50,000.00 HKD');
     expect(screen.getByText('Frozen').parentElement?.textContent).toContain('123.45 HKD');
     expect(await screen.findByText('Frozen 100')).toBeInTheDocument();
-    expect(screen.getByText('snapshot_total_assets_mismatch')).toBeInTheDocument();
+    expect(screen.getByText('Total assets differ from cash plus market value')).toBeInTheDocument();
     expect(screen.getAllByText('HK.00700').length).toBeGreaterThanOrEqual(2);
   });
 
@@ -180,7 +181,7 @@ describe('Autopilot page', () => {
     wrap(<AutopilotPage />);
     expect(await screen.findByText('Awaiting approval · Authorization A')).toBeInTheDocument();
     expect(await screen.findByText('US.AAPL')).toBeInTheDocument();
-    expect(await screen.findByText(/default confirm/)).toBeInTheDocument();
+    expect((await screen.findAllByText(/default confirm/)).length).toBeGreaterThanOrEqual(1);
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
     await waitFor(() => expect(postMock).toHaveBeenCalledWith('/api/v1/autopilot/orders/ord-1/approve'));
     expect(await screen.findByText(/Order ord-1 is now Submitted/)).toBeInTheDocument();
@@ -260,10 +261,11 @@ describe('Strategies page (five layers + paper trial)', () => {
     expect(layers[1].textContent).toContain('Measurement only');
     expect(layers[1].textContent).toContain('No business criterion is configured');
     expect(layers[2].textContent).toContain('Fail');
-    expect(layers[2].textContent).toContain('L2: pbo too high');
-    expect(layers[2].textContent).toContain('pbo: 0.8 → 0.5');
+    expect(layers[2].textContent).toContain('Probability of backtest overfitting (PBO) is above the threshold');
+    expect(layers[2].textContent).toContain('measured 0.8 vs threshold 0.5');
+    expect(layers[2].querySelector('details.ops-details')).not.toHaveAttribute('open');
     expect(layers[3].textContent).toContain('Insufficient');
-    expect(layers[3].textContent).toContain('L3: missing fees');
+    expect(layers[3].textContent).toContain('Trade fees are missing, so net excess cannot be computed');
     expect(layers[4].textContent).toContain('Measurement only');
     expect(screen.getByRole('img', { name: 'Net equity curve' })).toBeInTheDocument();
     await waitFor(() => expect(createChartMock).toHaveBeenCalled());
@@ -327,7 +329,7 @@ describe('Rules page (private assets)', () => {
       throw new Error(`unexpected POST ${url}`);
     });
     wrap(<RulesPage />);
-    expect(await screen.findByText('Risk limits')).toBeInTheDocument();
+    expect((await screen.findAllByText('Risk limits')).length).toBeGreaterThanOrEqual(1);
     expect(await screen.findByText('Pending approval')).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Pending' })).toHaveAttribute('aria-selected', 'true');
     fireEvent.click(screen.getAllByText('Risk limits').at(-1)!);
@@ -351,7 +353,7 @@ describe('Rules page (private assets)', () => {
     const areas = Array.from(document.querySelectorAll('textarea'));
     expect(areas.some((el) => el.value.includes('"risk": "limits"'))).toBe(true);
     fireEvent.change(screen.getByLabelText(/Title/), { target: { value: 'Stop loss rule' } });
-    const stopInput = screen.getByLabelText(/stop_loss_pct/);
+    const stopInput = screen.getByLabelText(/Stop loss/);
     fireEvent.change(stopInput, { target: { value: '0.05' } });
     const structuredArea = Array.from(document.querySelectorAll('textarea')).find((el) => (el as HTMLTextAreaElement).value.includes('stop_loss_pct')) as HTMLTextAreaElement;
     expect(structuredArea.value).toContain('"stop_loss_pct": 0.05');

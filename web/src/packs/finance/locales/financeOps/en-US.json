@@ -20,15 +20,15 @@
   },
   "portfolio": {
     "kicker": "Accounts & ledger",
-    "title": "Paper accounts",
-    "subtitle": "Ledger-synced account snapshots, positions, orders and reconciliation findings. A sync only reads from the broker; it never places an order.",
+    "title": "Accounts & reconciliation",
+    "subtitle": "Review ledger-synced historical account snapshots, positions, orders and reconciliation findings. A sync only reads from the broker; it never places an order.",
     "syncNow": "Sync now",
     "syncing": "Syncing…",
     "syncDone": "Sync finished: run {{run}}, status {{status}}, {{counts}}",
     "syncInProgress": "A ledger sync is already running. Check back for its result.",
     "syncFailed": "Sync failed. Please try again later.",
-    "accountsTitle": "Broker accounts",
-    "accountsSub": "Simulation and real accounts are kept apart; real accounts are read-only for reconciliation.",
+    "accountsTitle": "Saved account snapshots ({{count}})",
+    "accountsSub": "Historical account snapshots from ledger sync; paper and live accounts are kept apart, and live accounts are read-only for reconciliation.",
     "accountsEmpty": "No account records yet. Connect a broker and choose Sync now for the first pull.",
     "envSimulate": "Paper",
     "envReal": "Live · read-only",
@@ -72,7 +72,11 @@
       "positions": "{{count}} position(s)",
       "orders": "{{count}} order(s)",
       "findings": "{{count}} finding(s)"
-    }
+    },
+    "accountsSubEmbedded": "The live Futu client connection status is shown on the Connections tab of this page; the accounts below are historical snapshots saved by ledger sync, not live connectivity.",
+    "selectedBadge": "••{{tail}} · {{mode}}",
+    "selectedAccountBanner": "Selected account: ••{{tail}} · {{mode}}. Paper accounts may schedule and approve; live accounts are read-only for review and reconciliation.",
+    "accountTail": "••••{{tail}}"
   },
   "autopilot": {
     "kicker": "Autopilot",
@@ -83,7 +87,7 @@
     "tabsLabel": "Autopilot views",
     "configTitle": "Autopilot config",
     "configSub": "Account masked; read from the active autopilot private asset.",
-    "configMissing": "Autopilot is not configured yet. Create and approve a private asset with scope autopilot:config in the rules library.",
+    "configMissing": "Autopilot is not configured yet. Create and approve an autopilot config asset in the rules library.",
     "enabled": "Enabled",
     "disabled": "Disabled",
     "account": "Account",
@@ -93,7 +97,7 @@
     "symbols": "Universe",
     "lotSize": "Lot size",
     "risk": "Inline risk",
-    "riskUnset": "No inline risk (reads the risk:limits asset)",
+    "riskUnset": "No inline risk (reads the risk limits asset)",
     "holdings": "Holdings",
     "holdingsNone": "No holdings given",
     "rotationConfig": "Rotation config",
@@ -124,7 +128,21 @@
     "runsEmpty": "No runs yet.",
     "skippedRun": "Skipped",
     "riskStatus": "Risk",
-    "ordersInRun": "{{count}} order(s) in this run"
+    "ordersInRun": "{{count}} order(s) in this run",
+    "orderDetails": "Order ids and raw record",
+    "modeSchedulable": "Paper · schedulable",
+    "hasError": "Error — expand details",
+    "riskNote": {
+      "unconfigured": "Risk overlay is not configured; no extra limits this run",
+      "noSnapshotPrice": "Risk: {{symbol}} has no snapshot last price; stop loss / take profit skipped",
+      "noCostPrice": "Risk: {{symbol}} has no cost price; stop loss / take profit skipped",
+      "noOpenedAt": "Risk: {{symbol}} has no open time; max holding days skipped",
+      "noEquity": "Risk: no equity series; daily / max drawdown skipped",
+      "noDayOpenEquity": "Risk: no day-open equity for {{date}}; daily drawdown skipped",
+      "haltNoThreshold": "Risk: halt-all is on but no drawdown threshold is set",
+      "invalidConfig": "Risk: configuration invalid; skipped this run",
+      "other": "Risk note (expand details for the raw record)"
+    }
   },
   "labels": {
     "state": {
@@ -146,13 +164,15 @@
       "cli": "CLI",
       "scheduled": "Scheduled",
       "manual": "Manual",
-      "api": "API"
+      "api": "API",
+      "autopilot": "Autopilot"
     },
     "action": {
       "enter": "Enter",
       "hold": "Hold",
       "exit": "Exit",
-      "skip": "Skip"
+      "skip": "Skip",
+      "watch": "Watch"
     },
     "side": {
       "buy": "Buy",
@@ -175,7 +195,177 @@
     "feeSource": {
       "actual": "Actual",
       "estimated": "Estimated",
-      "paper": "Paper"
+      "paper": "Paper",
+      "unavailable": "Unavailable"
+    },
+    "env": {
+      "simulate": "Paper",
+      "real": "Live · read-only",
+      "simulateSchedulable": "Paper · schedulable"
+    },
+    "orderType": {
+      "normal": "Normal",
+      "limit": "Limit",
+      "market": "Market",
+      "stop": "Stop",
+      "stopLimit": "Stop limit"
+    },
+    "runStatus": {
+      "done": "Completed",
+      "failed": "Failed",
+      "running": "Running",
+      "pending": "Pending"
+    },
+    "riskStatus": {
+      "active": "Active",
+      "unconfigured": "Unconfigured",
+      "invalid": "Invalid config"
+    },
+    "template": {
+      "trend": "Trend following",
+      "breakout": "Breakout",
+      "autopilot": "Autopilot"
+    },
+    "trialState": {
+      "draft": "Draft",
+      "backtesting": "Backtesting",
+      "completed": "Completed",
+      "failed": "Failed",
+      "running": "Running"
+    },
+    "verdict": {
+      "allow": "Allow",
+      "requireApproval": "Requires approval (A)",
+      "deny": "Deny",
+      "notify": "Notify only"
+    },
+    "assetKind": {
+      "policy": "Policy",
+      "constraint": "Constraint",
+      "parameterThreshold": "Parameter threshold",
+      "parameter": "Parameter",
+      "frameworkRule": "Framework rule",
+      "framework": "Framework",
+      "principle": "Principle",
+      "strategyVersion": "Strategy version",
+      "hypothesis": "Hypothesis",
+      "review": "Review",
+      "reviewCase": "Review case",
+      "privateNote": "Private note",
+      "note": "Note"
+    },
+    "versionStatus": {
+      "candidate": "Pending approval",
+      "active": "Active",
+      "approved": "Approved",
+      "superseded": "Superseded",
+      "rejected": "Rejected",
+      "expired": "Expired"
+    },
+    "assetEvent": {
+      "proposed": "Proposed",
+      "approved": "Approved",
+      "rejected": "Rejected",
+      "rolledBack": "Rolled back"
+    },
+    "actor": {
+      "owner": "Owner",
+      "agent": "Agent",
+      "system": "System"
+    },
+    "scope": {
+      "risk": "Risk limits",
+      "ledger": "Reconciliation thresholds",
+      "rotation": "Rotation config",
+      "allocation": "Allocation config",
+      "validation": "Validation gates",
+      "autopilot": "Autopilot config"
+    },
+    "scopeValue": {
+      "action": {
+        "place": "Action: place",
+        "cancel": "Action: cancel",
+        "replace": "Action: replace"
+      },
+      "tool": {
+        "place": "Tool: place order"
+      },
+      "subject": {
+        "owner": "Subject: owner"
+      },
+      "trd_env": {
+        "simulate": "Environment: paper",
+        "real": "Environment: live"
+      },
+      "source": {
+        "aodink": "Source: Aodink"
+      },
+      "source_table": {
+        "livingSeeds": "Table: living seeds",
+        "activeSeeds": "Table: active seeds",
+        "reviewJudgmentLearning": "Table: review judgment learning",
+        "researchJudgments": "Table: research judgments"
+      }
+    },
+    "scopeField": {
+      "market": "Market: {{value}}",
+      "account": "Account: {{value}}",
+      "symbol": "Symbol: {{value}}",
+      "other": "{{field}}: {{value}}",
+      "source": "Source",
+      "sourceTable": "Table",
+      "action": "Action",
+      "tool": "Tool",
+      "subject": "Subject",
+      "trdEnv": "Environment",
+      "marketTitle": "Market",
+      "accountTitle": "Account",
+      "symbolTitle": "Symbol"
+    },
+    "compareBasis": {
+      "net": "Net of costs",
+      "gross": "Gross"
+    },
+    "positionStatus": {
+      "open": "Open",
+      "closed": "Closed"
+    },
+    "syncStatus": {
+      "succeeded": "Succeeded",
+      "partial": "Partial",
+      "failed": "Failed",
+      "running": "Running"
+    },
+    "factor": {
+      "momentum": "Momentum",
+      "trend": "Trend",
+      "volatility": "Volatility",
+      "volumeRatio": "Volume ratio"
+    },
+    "findingKind": {
+      "crossCurrencyPositions": "Cross-currency positions",
+      "snapshotMarketVal": "Position market value differs from snapshot",
+      "snapshotTotalAssets": "Total assets differ from cash plus market value",
+      "cashSwing": "Unusual cash swing",
+      "orderQtyDelta": "Filled quantity differs from position change"
+    },
+    "severity": {
+      "info": "Info",
+      "warn": "Warning",
+      "error": "Error",
+      "critical": "Critical"
+    },
+    "orderStatus": {
+      "submitted": "Submitted",
+      "filled": "Filled",
+      "filledPart": "Partially filled",
+      "cancelledAll": "Cancelled",
+      "cancelledPart": "Partially cancelled",
+      "failed": "Failed",
+      "deleted": "Deleted",
+      "disabled": "Disabled",
+      "submitting": "Submitting",
+      "waitingSubmit": "Waiting to submit"
     }
   },
   "rotation": {
@@ -188,7 +378,6 @@
     "code": "Symbol",
     "score": "Score",
     "action": "Action",
-    "reason": "Reason",
     "factors": "Factors",
     "itemsEmpty": "This run produced no items.",
     "runTitle": "Run a rotation",
@@ -207,7 +396,9 @@
     "closedOnly": "Use closed bars only (recommended)",
     "runSubmit": "Run rotation",
     "running": "Running…",
-    "openConfig": "Open rotation config"
+    "openConfig": "Open rotation config",
+    "reasonTitle": "Reason",
+    "rank": "Rank"
   },
   "compare": {
     "title": "Rebalance vs hold",
@@ -246,7 +437,8 @@
     "qty": "Qty",
     "price": "Price",
     "gross": "Gross",
-    "fee": "Fee"
+    "fee": "Fee",
+    "cashStartHint": "Left empty, the backend applies its own default rule"
   },
   "allocation": {
     "configTitle": "Allocation config",
@@ -354,7 +546,9 @@
     "measureOnlyNote": "No business criterion is configured for this layer, so it only measures and does not count as passed.",
     "insufficientNote": "Not enough input data to decide this layer.",
     "layerMetrics": "Layer metrics",
-    "rawMetrics": "Full metrics and data provenance"
+    "rawMetrics": "Full metrics and data provenance",
+    "rawReasons": "Raw gate reasons (English formulas)",
+    "reasonsInRaw": "The five-layer check did not pass; open the folded raw reasons for details."
   },
   "paper": {
     "trialsTitle": "30-trade paper trials",
@@ -446,27 +640,27 @@
     "quick": {
       "risk": {
         "title": "Risk limits",
-        "desc": "Stop loss, take profit, max holding days and drawdown limits (risk:limits)."
+        "desc": "Stop loss, take profit, max holding days and drawdown limits."
       },
       "ledger": {
         "title": "Reconciliation thresholds",
-        "desc": "Snapshot tolerances, cash swing and order quantity epsilon (ledger:recon)."
+        "desc": "Snapshot tolerances, cash swing and order quantity epsilon."
       },
       "rotation": {
         "title": "Rotation config",
-        "desc": "Universe, factor weights and entry/exit ranks (rotation:config)."
+        "desc": "Universe, factor weights and entry/exit ranks."
       },
       "allocation": {
         "title": "Allocation config",
-        "desc": "Cash reserve, per-position cap and strategy weights (allocation:config)."
+        "desc": "Cash reserve, per-position cap and strategy weights."
       },
       "validation": {
         "title": "Validation gates",
-        "desc": "Verdict criteria for validation layers L1–L4 (validation:gates)."
+        "desc": "Verdict criteria for validation layers L1–L4."
       },
       "autopilot": {
         "title": "Autopilot config",
-        "desc": "Account, universe, total capital and cycle settings (autopilot:config)."
+        "desc": "Account, universe, total capital and cycle settings."
       },
       "policy": {
         "title": "Authorization A policy",
@@ -533,7 +727,37 @@
     "eventsTitle": "Audit events",
     "eventsSub": "Every proposal, approval, rejection and rollback is recorded.",
     "eventsEmpty": "No audit events yet.",
-    "revise": "Propose revision"
+    "revise": "Propose revision",
+    "advancedJson": "Advanced: structured JSON",
+    "technicalJson": "Technical fields and raw content (JSON)",
+    "basis": "Approval basis",
+    "noBasisText": "No written basis was given; judge from the structured fields and evidence.",
+    "eventDetail": "Event details (JSON)",
+    "assetIdShort": "Asset id {{id}}",
+    "field": {
+      "stopLossPct": "Stop loss",
+      "takeProfitPct": "Take profit",
+      "maxHoldingDays": "Max holding days",
+      "dailyDrawdownPct": "Daily drawdown limit",
+      "maxDrawdownPct": "Max drawdown limit",
+      "maxDrawdownHaltAll": "Halt all on drawdown",
+      "snapshotAbsTolerance": "Snapshot absolute tolerance",
+      "snapshotRelTolerance": "Snapshot relative tolerance",
+      "cashSwingAbs": "Cash swing limit",
+      "orderQtyEpsilon": "Order quantity epsilon",
+      "enabled": "Enabled",
+      "trdEnv": "Trading environment",
+      "accountId": "Account id",
+      "orderType": "Order type",
+      "totalCapital": "Total capital",
+      "days": "Lookback days",
+      "symbols": "Universe",
+      "name": "Policy name",
+      "effect": "Action",
+      "priority": "Priority",
+      "reason": "Reason"
+    },
+    "fullBody": "Show full text"
   },
   "approval": {
     "title": "Authorization A · autopilot order",
@@ -544,7 +768,8 @@
     "done": "Done: {{state}}",
     "failed": "That action failed. Please retry.",
     "resultLost": "Approved without a tool result; reconcile it on the Risk & approvals page.",
-    "replayNote": "This is an earlier approval record and can no longer be acted on."
+    "replayNote": "This is an earlier approval record and can no longer be acted on.",
+    "realReadOnly": "Live orders are shown read-only; approve, reject and submit are disabled in chat."
   },
   "strategies": {
     "kicker": "Quant validation",
@@ -553,5 +778,71 @@
     "tabsLabel": "Validation views",
     "tabValidation": "Five layers",
     "tabPaper": "30-trade trial"
+  },
+  "gaps": {
+    "timestampsMissing": "Source or decision timestamp is missing",
+    "timestampUnparseable": "A source timestamp is missing or unreadable",
+    "lookAhead": "A source time is later than the decision time (look-ahead)",
+    "adjustedPrices": "Prices are not consistently adjusted",
+    "calendarConsistent": "Trading calendar does not match the market",
+    "futureFields": "Future-only fields are present",
+    "tradesMissing": "No trades were provided",
+    "missingFees": "Trade fees are missing, so net excess cannot be computed",
+    "invalidCapital": "Some risk groups have non-positive capital",
+    "minRiskGroups": "Not enough valid risk groups",
+    "dailyInsufficient": "Not enough daily portfolio returns for distinct blocks",
+    "bootstrapCiLower": "Daily return confidence lower bound is not above 0",
+    "maxDrawdown": "Portfolio max drawdown exceeds the limit",
+    "benchmarkMissing": "Same-market, same-currency benchmark return is missing",
+    "worstTailMean": "Worst tail excess return is below the threshold",
+    "trialsMissing": "Trial family is missing (must include successes and failures)",
+    "trialsCount": "Not enough trials in the family (at least 2)",
+    "trialsLengthMismatch": "Trial return series do not share one length",
+    "minPeriods": "Not enough periods to form blocks",
+    "pbo": "Probability of backtest overfitting (PBO) is above the threshold",
+    "dsrInvalid": "DSR could not be computed (invalid strategy series)",
+    "dsr": "DSR probability is below the threshold",
+    "missingDepth": "Trades lack order size or available depth",
+    "fxMissing": "No FX basis for combined after-cost P&L",
+    "afterCostNotPositive": "After-cost net P&L is not above 0",
+    "afterCostReturnNotPositive": "After-cost mean trade return is not above 0",
+    "paperMissing": "Paper trial record is missing",
+    "newRiskMissing": "Open position {{value}} lacks new risk",
+    "marketPositions": "Too many parallel positions in {{value}}",
+    "newRiskPerPosition": "Position {{value}} new risk exceeds the cap",
+    "participation": "Trade {{value}} order size is too large relative to available depth",
+    "fillTiers": "Trade {{value}} fill tiers cover too little of the order",
+    "maxParallelPositions": "Too many parallel positions",
+    "totalNewRisk": "Total new risk exceeds the cap",
+    "onePerSymbol": "Duplicate open position for one symbol",
+    "minClosedTrades": "Not enough closed paper trades",
+    "rollingOosLength": "Not enough out-of-sample returns for the rolling window",
+    "rollingOosNotPositive": "Worst rolling out-of-sample mean is not above 0",
+    "unknown": "Other check ({{key}})",
+    "withMeasure": "{{label}} (measured {{actual}} vs threshold {{threshold}})",
+    "seeRaw": "Did not pass; see the raw gate reasons",
+    "threshold": {
+      "true": "required",
+      "false": "must be absent",
+      "paperRecord": "paper trial record",
+      "trialSeries": "list of trial return series",
+      "equalLengths": "equal lengths",
+      "validStrategySeries": "valid strategy return series",
+      "uniqueSymbols": "unique symbols",
+      "sourceBeforeDecision": "source time no later than decision time",
+      "isoDate": "ISO date"
+    }
+  },
+  "rotationReason": {
+    "heldWithinExit": "Held: rank {{rank}} is within the exit line {{exit}}",
+    "heldPastExit": "Held: rank {{rank}} fell below the exit line {{exit}}",
+    "heldBeyondMax": "Held: rank {{rank}} is beyond max positions {{max}}",
+    "enter": "Rank {{rank}} meets the entry line {{enter}} and score {{score}} meets the threshold {{min}}",
+    "watchRank": "Not held: rank {{rank}} has not reached the entry line {{enter}}",
+    "watchScore": "Not held: score {{score}} is below the threshold {{min}}",
+    "watchSlots": "Not held: no free position slot (max {{max}})",
+    "heldGap": "Held with a data gap: {{detail}}",
+    "heldDropped": "Held but dropped out of the ranking: {{detail}}",
+    "skipped": "Skipped: {{detail}}"
   }
 }

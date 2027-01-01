@@ -116,6 +116,10 @@ export function PageTabsProvider({ children }: { children: React.ReactNode }) {
   const [pending, setPending] = useState<{ from: string; to: string; replace?: { state?: unknown } } | null>(null);
 
   const loading = enabled && (!state || loadedFor !== user);
+  // The previous account's strip is never exposed or saved under the next one:
+  // while an in-place account switch loads, every read below treats the store
+  // as empty until `loadedFor` matches `user` with the new data committed.
+  const usable = enabled && state !== null && loadedFor === user;
   // Loading the strip is an effect rather than a render-phase update: setting
   // state while this provider renders (it wraps the whole app) is what React
   // reports as "Cannot update a component while rendering a different component".
@@ -125,6 +129,8 @@ export function PageTabsProvider({ children }: { children: React.ReactNode }) {
     setState(loaded);
     setHistory(historyOf(loaded, location.key, loadHistory()));
     setLoadedFor(user);
+    // A pending switch belongs to the account whose strip it was made in.
+    setPending(null);
     // Another account signed in in place: the address is still the last
     // one's page, so go to the front tab this account left rather than
     // keeping that page in it. On a first load the address is the one asked
@@ -156,7 +162,7 @@ export function PageTabsProvider({ children }: { children: React.ReactNode }) {
     if (pending && !waiting) setPending(null);
   }, [pending, waiting]);
 
-  const active = state?.tabs.find((tab) => tab.id === state.activeId);
+  const active = usable ? state?.tabs.find((tab) => tab.id === state.activeId) : undefined;
   // While a switch is on its way the history entry and its state are still the
   // page it left, so they are not this tab's to keep.
   const herePath = livePending ? livePending.to : path;
@@ -177,11 +183,11 @@ export function PageTabsProvider({ children }: { children: React.ReactNode }) {
   // is replacing: an account switched in place in the same render as a step
   // would keep the last account's.
   useEffect(() => {
-    if (seen.key === location.key || waiting || loading) return;
+    if (seen.key === location.key || waiting || loading || !usable) return;
     setSeen(here);
-    let owner = state?.activeId;
+    let owner = usable ? state?.activeId : undefined;
     let { owners, closed } = history;
-    if (state && navigationType === NavigationType.Pop) {
+    if (usable && state && navigationType === NavigationType.Pop) {
       const tabs = placeActive(state, { ...seen, title: titleAt(seen.path, named, active) });
       const id = owners[location.key];
       const other = id === state.activeId ? undefined : state.tabs.find((tab) => tab.id === id);
@@ -204,11 +210,11 @@ export function PageTabsProvider({ children }: { children: React.ReactNode }) {
       owners = { ...rest, [location.key]: owner };
     }
     if (owners !== history.owners || closed !== history.closed) setHistory({ owners, closed });
-  }, [seen, here, location.key, waiting, loading, state, navigationType, history, named, active]);
+  }, [seen, here, location.key, waiting, loading, usable, state, navigationType, history, named, active]);
 
   // Memoized by the compiler on its inputs, so the context changes only when
   // the strip does.
-  const shown: Tabs | null = state ? { tabs: placeActive(state, here), activeId: state.activeId } : null;
+  const shown: Tabs | null = usable && state ? { tabs: placeActive(state, here), activeId: state.activeId } : null;
 
   const saved = shown && tabsRecord(shown);
   const handoff = livePending?.replace ? livePending : null;
@@ -218,11 +224,11 @@ export function PageTabsProvider({ children }: { children: React.ReactNode }) {
   // Only for the account this render read: an effect still pending when
   // another signs in in place would put one account's tabs under the next's.
   useEffect(() => {
-    if (state && storageUser() === user) saveHistory(history);
-  }, [history, state, user]);
+    if (usable && state && storageUser() === user) saveHistory(history);
+  }, [history, state, user, usable]);
   useEffect(() => {
-    if (saved && storageUser() === user) saveTabs(saved);
-  }, [saved, user]);
+    if (saved && usable && storageUser() === user) saveTabs(saved);
+  }, [saved, user, usable]);
 
   // The actions read the strip as it is when they run, so they keep one
   // identity for the provider's life and the rows offering them stay put.

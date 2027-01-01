@@ -20,17 +20,17 @@
   },
   "portfolio": {
     "kicker": "账户与账本",
-    "title": "模拟账户",
-    "subtitle": "查看账本同步的账户快照、持仓、委托与对账差异；同步只读取券商数据，不下单。",
+    "title": "账户与对账",
+    "subtitle": "查看账本同步保存的历史账户快照、持仓、委托与对账差异；同步只读取券商数据，不下单。",
     "syncNow": "立即同步",
     "syncing": "同步中…",
     "syncDone": "同步完成：第 {{run}} 次，状态 {{status}}，{{counts}}",
     "syncInProgress": "已有一个账本同步正在运行，请稍候再查看结果。",
     "syncFailed": "同步失败，请稍后重试。",
-    "accountsTitle": "券商账户",
-    "accountsSub": "模拟户与实盘户分开显示；实盘户仅作只读对账。",
+    "accountsTitle": "已保存历史账户快照（{{count}} 个）",
+    "accountsSub": "来自账本同步的历史账户快照；模拟户与实盘户分开显示，实盘户仅作只读对账。",
     "accountsEmpty": "还没有账户记录。连接券商后点击「立即同步」完成首次拉取。",
-    "envSimulate": "模拟户",
+    "envSimulate": "模拟盘",
     "envReal": "实盘 · 只读",
     "lastSeen": "最近同步",
     "totalAssets": "总权益",
@@ -72,7 +72,11 @@
       "positions": "{{count}} 条持仓",
       "orders": "{{count}} 笔委托",
       "findings": "{{count}} 条差异"
-    }
+    },
+    "accountsSubEmbedded": "富途客户端当前实时连接状态见本页「连接」标签；以下是账本同步保存的历史账户快照，不代表客户端此刻在线。",
+    "selectedBadge": "尾号 {{tail}} · {{mode}}",
+    "selectedAccountBanner": "当前选中账户：尾号 {{tail}} · {{mode}}。模拟盘可调度与审批；实盘仅只读查看与对账。",
+    "accountTail": "尾号 {{tail}}"
   },
   "autopilot": {
     "kicker": "自动调度",
@@ -82,8 +86,8 @@
     "tabRotation": "轮动与分配",
     "tabsLabel": "风控审批视图",
     "configTitle": "自动调度配置",
-    "configSub": "账户脱敏展示；配置来自生效中的 autopilot 私密资产。",
-    "configMissing": "尚未配置自动调度。请先在策略规则库中创建并批准 scope 为 autopilot:config 的配置资产。",
+    "configSub": "账户脱敏展示；配置来自生效中的自动调度私密资产。",
+    "configMissing": "尚未配置自动调度。请先在策略规则库中创建并批准一份自动调度配置资产。",
     "enabled": "已启用",
     "disabled": "已停用",
     "account": "账户",
@@ -93,7 +97,7 @@
     "symbols": "标的池",
     "lotSize": "每手股数",
     "risk": "内嵌风控",
-    "riskUnset": "未内嵌风控（读取 risk:limits 资产）",
+    "riskUnset": "未内嵌风控（读取风控限额资产）",
     "holdings": "当前持仓",
     "holdingsNone": "未提供持仓",
     "rotationConfig": "轮动配置",
@@ -124,7 +128,21 @@
     "runsEmpty": "还没有运行记录。",
     "skippedRun": "已跳过",
     "riskStatus": "风控",
-    "ordersInRun": "本轮生成 {{count}} 笔委托"
+    "ordersInRun": "本轮生成 {{count}} 笔委托",
+    "orderDetails": "委托编号与原始记录",
+    "modeSchedulable": "模拟盘 · 可调度",
+    "hasError": "异常，展开详情查看",
+    "riskNote": {
+      "unconfigured": "风控未配置，本轮不做额外限制",
+      "noSnapshotPrice": "风控：标的 {{symbol}} 缺少快照最新价，跳过止损与止盈检查",
+      "noCostPrice": "风控：标的 {{symbol}} 缺少成本价，跳过止损与止盈检查",
+      "noOpenedAt": "风控：标的 {{symbol}} 缺少开仓时间，跳过最长持有天数检查",
+      "noEquity": "风控：缺少权益序列，跳过单日与累计回撤检查",
+      "noDayOpenEquity": "风控：{{date}} 缺少当日开盘权益，跳过单日回撤检查",
+      "haltNoThreshold": "风控：已开启回撤后全部暂停，但未设置回撤阈值",
+      "invalidConfig": "风控：配置无效，已跳过本轮风控",
+      "other": "风控提示（展开详情查看原始记录）"
+    }
   },
   "labels": {
     "state": {
@@ -145,14 +163,16 @@
     "trigger": {
       "cli": "命令行",
       "scheduled": "定时任务",
-      "manual": "手动",
-      "api": "接口"
+      "manual": "手动触发",
+      "api": "接口触发",
+      "autopilot": "自动调度"
     },
     "action": {
       "enter": "开仓",
       "hold": "持有",
       "exit": "清仓",
-      "skip": "跳过"
+      "skip": "跳过",
+      "watch": "观察"
     },
     "side": {
       "buy": "买入",
@@ -175,7 +195,177 @@
     "feeSource": {
       "actual": "实收",
       "estimated": "估算",
-      "paper": "模拟"
+      "paper": "模拟",
+      "unavailable": "不可用"
+    },
+    "env": {
+      "simulate": "模拟盘",
+      "real": "实盘 · 只读",
+      "simulateSchedulable": "模拟盘 · 可调度"
+    },
+    "orderType": {
+      "normal": "正常交易",
+      "limit": "限价",
+      "market": "市价",
+      "stop": "止损单",
+      "stopLimit": "止损限价"
+    },
+    "runStatus": {
+      "done": "已完成",
+      "failed": "失败",
+      "running": "运行中",
+      "pending": "待处理"
+    },
+    "riskStatus": {
+      "active": "已生效",
+      "unconfigured": "未配置",
+      "invalid": "配置无效"
+    },
+    "template": {
+      "trend": "趋势跟踪",
+      "breakout": "突破",
+      "autopilot": "自动调度"
+    },
+    "trialState": {
+      "draft": "草稿",
+      "backtesting": "回测中",
+      "completed": "已完成",
+      "failed": "失败",
+      "running": "运行中"
+    },
+    "verdict": {
+      "allow": "允许",
+      "requireApproval": "需审批（授权甲）",
+      "deny": "拒绝",
+      "notify": "仅提醒"
+    },
+    "assetKind": {
+      "policy": "授权策略",
+      "constraint": "约束规则",
+      "parameterThreshold": "参数阈值",
+      "parameter": "参数配置",
+      "frameworkRule": "框架规则",
+      "framework": "框架",
+      "principle": "原则",
+      "strategyVersion": "策略版本",
+      "hypothesis": "假说",
+      "review": "复盘",
+      "reviewCase": "复盘案例",
+      "privateNote": "私密笔记",
+      "note": "笔记"
+    },
+    "versionStatus": {
+      "candidate": "待审批",
+      "active": "生效中",
+      "approved": "已批准",
+      "superseded": "已被替代",
+      "rejected": "已驳回",
+      "expired": "已过期"
+    },
+    "assetEvent": {
+      "proposed": "提交提案",
+      "approved": "批准上线",
+      "rejected": "驳回",
+      "rolledBack": "回滚版本"
+    },
+    "actor": {
+      "owner": "主人",
+      "agent": "Agent",
+      "system": "系统"
+    },
+    "scope": {
+      "risk": "风控限额",
+      "ledger": "对账阈值",
+      "rotation": "轮动配置",
+      "allocation": "资金分配",
+      "validation": "验证门槛",
+      "autopilot": "自动调度配置"
+    },
+    "scopeValue": {
+      "action": {
+        "place": "动作：下单",
+        "cancel": "动作：撤单",
+        "replace": "动作：改单"
+      },
+      "tool": {
+        "place": "工具：下单"
+      },
+      "subject": {
+        "owner": "主体：主人"
+      },
+      "trd_env": {
+        "simulate": "交易环境：模拟盘",
+        "real": "交易环境：实盘"
+      },
+      "source": {
+        "aodink": "来源：Aodink"
+      },
+      "source_table": {
+        "livingSeeds": "数据表：观察种子",
+        "activeSeeds": "数据表：活跃种子",
+        "reviewJudgmentLearning": "数据表：复盘判读学习",
+        "researchJudgments": "数据表：研究判读"
+      }
+    },
+    "scopeField": {
+      "market": "市场：{{value}}",
+      "account": "账户：{{value}}",
+      "symbol": "标的：{{value}}",
+      "other": "{{field}}：{{value}}",
+      "source": "来源",
+      "sourceTable": "数据表",
+      "action": "动作",
+      "tool": "工具",
+      "subject": "主体",
+      "trdEnv": "交易环境",
+      "marketTitle": "市场",
+      "accountTitle": "账户",
+      "symbolTitle": "标的"
+    },
+    "compareBasis": {
+      "net": "费后净口径",
+      "gross": "毛口径"
+    },
+    "positionStatus": {
+      "open": "持仓中",
+      "closed": "已平仓"
+    },
+    "syncStatus": {
+      "succeeded": "成功",
+      "partial": "部分成功",
+      "failed": "失败",
+      "running": "进行中"
+    },
+    "factor": {
+      "momentum": "动量",
+      "trend": "趋势",
+      "volatility": "波动率",
+      "volumeRatio": "量比"
+    },
+    "findingKind": {
+      "crossCurrencyPositions": "跨币种持仓",
+      "snapshotMarketVal": "持仓市值与快照不一致",
+      "snapshotTotalAssets": "总资产与现金加市值不一致",
+      "cashSwing": "现金异常波动",
+      "orderQtyDelta": "成交数量与持仓变化不一致"
+    },
+    "severity": {
+      "info": "提示",
+      "warn": "警告",
+      "error": "错误",
+      "critical": "严重"
+    },
+    "orderStatus": {
+      "submitted": "已提交",
+      "filled": "已成交",
+      "filledPart": "部分成交",
+      "cancelledAll": "全部撤单",
+      "cancelledPart": "部分撤单",
+      "failed": "失败",
+      "deleted": "已删除",
+      "disabled": "已失效",
+      "submitting": "提交中",
+      "waitingSubmit": "等待提交"
     }
   },
   "rotation": {
@@ -188,7 +378,6 @@
     "code": "标的",
     "score": "综合分",
     "action": "动作",
-    "reason": "原因",
     "factors": "因子",
     "itemsEmpty": "该次运行没有产出标的。",
     "runTitle": "运行一次轮动",
@@ -207,7 +396,9 @@
     "closedOnly": "只使用已收盘 K 线（推荐）",
     "runSubmit": "运行轮动",
     "running": "运行中…",
-    "openConfig": "查看轮动配置"
+    "openConfig": "查看轮动配置",
+    "reasonTitle": "原因",
+    "rank": "排名"
   },
   "compare": {
     "title": "调仓 vs 持有不动",
@@ -246,7 +437,8 @@
     "qty": "数量",
     "price": "价格",
     "gross": "毛额",
-    "fee": "费用"
+    "fee": "费用",
+    "cashStartHint": "留空时由后端按默认规则处理"
   },
   "allocation": {
     "configTitle": "资金分配配置",
@@ -354,7 +546,9 @@
     "measureOnlyNote": "该层未配置业务判据，只输出测量值，不计为通过。",
     "insufficientNote": "输入数据不足，该层无法判定。",
     "layerMetrics": "该层指标",
-    "rawMetrics": "完整指标与数据快照"
+    "rawMetrics": "完整指标与数据快照",
+    "rawReasons": "原始判定依据（英文公式）",
+    "reasonsInRaw": "未通过五层检验，英文原始判定依据已收起，展开可查看。"
   },
   "paper": {
     "trialsTitle": "30 笔试炼",
@@ -446,27 +640,27 @@
     "quick": {
       "risk": {
         "title": "风控限额",
-        "desc": "止损、止盈、最长持有天数与回撤阈值（risk:limits）。"
+        "desc": "止损、止盈、最长持有天数与回撤阈值。"
       },
       "ledger": {
         "title": "对账阈值",
-        "desc": "快照容差、现金波动与委托数量误差（ledger:recon）。"
+        "desc": "快照容差、现金波动与委托数量误差。"
       },
       "rotation": {
         "title": "轮动配置",
-        "desc": "标的池、因子权重与进出排名（rotation:config）。"
+        "desc": "标的池、因子权重与进出排名。"
       },
       "allocation": {
         "title": "资金分配",
-        "desc": "保留现金、单票上限与各策略权重（allocation:config）。"
+        "desc": "保留现金、单票上限与各策略权重。"
       },
       "validation": {
         "title": "验证门槛",
-        "desc": "五层验证 L1–L4 的判定门槛（validation:gates）。"
+        "desc": "五层验证 L1–L4 的判定门槛。"
       },
       "autopilot": {
         "title": "自动调度配置",
-        "desc": "账户、标的池、总资金与调度周期（autopilot:config）。"
+        "desc": "账户、标的池、总资金与调度周期。"
       },
       "policy": {
         "title": "授权甲策略",
@@ -533,7 +727,37 @@
     "eventsTitle": "审计事件",
     "eventsSub": "每次提案、审批、驳回与回滚都留痕。",
     "eventsEmpty": "暂无审计事件。",
-    "revise": "修订提案"
+    "revise": "修订提案",
+    "advancedJson": "高级：结构化 JSON",
+    "technicalJson": "技术字段与原始内容（JSON）",
+    "basis": "审批依据",
+    "noBasisText": "未填写文字说明，请结合结构化字段与证据判断。",
+    "eventDetail": "事件详情（JSON）",
+    "assetIdShort": "资产编号 {{id}}",
+    "field": {
+      "stopLossPct": "止损比例",
+      "takeProfitPct": "止盈比例",
+      "maxHoldingDays": "最长持有天数",
+      "dailyDrawdownPct": "单日回撤阈值",
+      "maxDrawdownPct": "累计回撤阈值",
+      "maxDrawdownHaltAll": "回撤触发时全部暂停",
+      "snapshotAbsTolerance": "快照绝对容差",
+      "snapshotRelTolerance": "快照相对容差",
+      "cashSwingAbs": "现金波动阈值",
+      "orderQtyEpsilon": "委托数量误差",
+      "enabled": "启用",
+      "trdEnv": "交易环境",
+      "accountId": "账户编号",
+      "orderType": "委托类型",
+      "totalCapital": "总资金",
+      "days": "回看天数",
+      "symbols": "标的池",
+      "name": "策略名称",
+      "effect": "处置动作",
+      "priority": "优先级",
+      "reason": "说明"
+    },
+    "fullBody": "展开完整正文"
   },
   "approval": {
     "title": "授权甲 · 自动调度委托",
@@ -544,7 +768,8 @@
     "done": "已处理：{{state}}",
     "failed": "操作失败，请重试。",
     "resultLost": "已批准但未收到工具结果，请到风控审批页对账。",
-    "replayNote": "这是一条历史审批记录，无法再操作。"
+    "replayNote": "这是一条历史审批记录，无法再操作。",
+    "realReadOnly": "实盘订单仅只读展示，禁止在聊天中审批、拒绝或提交。"
   },
   "strategies": {
     "kicker": "量化验证",
@@ -553,5 +778,71 @@
     "tabsLabel": "验证视图",
     "tabValidation": "五层检验",
     "tabPaper": "30 笔试炼"
+  },
+  "gaps": {
+    "timestampsMissing": "缺少数据来源时间或决策时间",
+    "timestampUnparseable": "数据源时间戳缺失或无法解析",
+    "lookAhead": "数据源时间晚于决策时间，存在未来数据",
+    "adjustedPrices": "价格未做一致复权",
+    "calendarConsistent": "交易日历与市场不一致",
+    "futureFields": "数据中包含未来字段",
+    "tradesMissing": "缺少交易记录",
+    "missingFees": "缺少交易费用，无法计算扣费后收益",
+    "invalidCapital": "部分风险分组资金不是正数",
+    "minRiskGroups": "有效风险分组数量不足",
+    "dailyInsufficient": "每日组合收益不足，无法组成独立区块",
+    "bootstrapCiLower": "每日收益置信区间下界未站上 0",
+    "maxDrawdown": "组合最大回撤超过上限",
+    "benchmarkMissing": "缺少同市场同币种基准的持有期收益",
+    "worstTailMean": "最差尾部超额收益低于门槛",
+    "trialsMissing": "缺少全试验族记录（须包含成功与失败试验）",
+    "trialsCount": "全试验族数量不足（至少 2 个）",
+    "trialsLengthMismatch": "各试验收益序列长度不一致",
+    "minPeriods": "样本期数不足，无法切分区块",
+    "pbo": "过拟合概率（PBO）高于门槛",
+    "dsrInvalid": "无法计算 DSR（策略收益序列异常）",
+    "dsr": "DSR 确定性不足，低于门槛",
+    "missingDepth": "交易缺少订单规模或可用深度",
+    "fxMissing": "缺少汇率基准，无法合并扣费后盈亏",
+    "afterCostNotPositive": "扣费后净盈亏未大于 0",
+    "afterCostReturnNotPositive": "扣费后平均单笔收益未大于 0",
+    "paperMissing": "缺少模拟试炼记录",
+    "newRiskMissing": "第 {{value}} 个持仓缺少新增风险",
+    "marketPositions": "{{value}} 市场同时持仓数量超限",
+    "newRiskPerPosition": "第 {{value}} 个持仓的新增风险超过上限",
+    "participation": "交易 {{value}} 下单量占可用深度比例过高",
+    "fillTiers": "交易 {{value}} 成交档位覆盖不足",
+    "maxParallelPositions": "同时持仓数量超过上限",
+    "totalNewRisk": "总新增风险超过上限",
+    "onePerSymbol": "同一标的出现重复持仓",
+    "minClosedTrades": "已平仓模拟交易笔数不足",
+    "rollingOosLength": "样本外收益条数少于滚动窗口要求",
+    "rollingOosNotPositive": "最差滚动样本外均值未大于 0",
+    "unknown": "其他校验项（{{key}}）",
+    "withMeasure": "{{label}}（实测 {{actual}} vs 门槛 {{threshold}}）",
+    "seeRaw": "未通过，详见原始判定依据",
+    "threshold": {
+      "true": "需要满足",
+      "false": "不应出现",
+      "paperRecord": "模拟试炼记录",
+      "trialSeries": "全试验族收益序列",
+      "equalLengths": "各试验等长",
+      "validStrategySeries": "有效策略收益序列",
+      "uniqueSymbols": "不重复的标的",
+      "sourceBeforeDecision": "来源时间不晚于决策时间",
+      "isoDate": "ISO 时间"
+    }
+  },
+  "rotationReason": {
+    "heldWithinExit": "持有中：排名 {{rank}} 未跌破退出线 {{exit}}",
+    "heldPastExit": "持有中：排名 {{rank}} 已低于退出线 {{exit}}",
+    "heldBeyondMax": "持有中：排名 {{rank}} 超出最大持仓数 {{max}}",
+    "enter": "排名 {{rank}} 达到买入线 {{enter}}，且得分 {{score}} 不低于门槛 {{min}}",
+    "watchRank": "未持有：排名 {{rank}} 未进入买入线 {{enter}}",
+    "watchScore": "未持有：得分 {{score}} 低于门槛 {{min}}",
+    "watchSlots": "未持有：已无可用仓位（上限 {{max}}）",
+    "heldGap": "持有中但数据缺失：{{detail}}",
+    "heldDropped": "持有但已掉出排名：{{detail}}",
+    "skipped": "跳过：{{detail}}"
   }
 }

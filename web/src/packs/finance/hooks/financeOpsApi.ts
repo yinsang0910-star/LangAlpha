@@ -275,6 +275,8 @@ export interface AutopilotApprovalProposal {
   account_id?: string;
   action?: string;
   reason?: string;
+  /** Current autopilot order state; drives which actions the card offers. */
+  state?: string;
 }
 
 export const AUTOPILOT_ORDER_STATES = [
@@ -357,7 +359,8 @@ export interface RotationCompareInput {
   actions: Array<Record<string, unknown>>;
   prices_start: Record<string, number>;
   prices_end: Record<string, number>;
-  cash_start: number;
+  /** Omitted leaves it to the backend's own contract (0 by default). */
+  cash_start?: number;
   budget?: number | Record<string, number> | null;
   cost_bps?: number | null;
   lot_sizes?: Record<string, number> | null;
@@ -603,7 +606,9 @@ function epochOf(date: string): number | null {
  * an undated list keeps its order one second apart with `dated: false`.
  */
 export function equityCurvePoints(metrics: Record<string, unknown> | undefined): { points: EquityPoint[]; dated: boolean } {
-  const raw = metrics?.daily_returns;
+  // Older runs stored the same daily series as a plain list under
+  // `strategy_returns`; use it when the dated record is absent.
+  const raw = metrics?.daily_returns ?? metrics?.strategy_returns;
   let series: Array<[string | null, number]> = [];
   if (Array.isArray(raw)) {
     series = raw.filter((v): v is number => typeof v === 'number' && Number.isFinite(v)).map((v) => [null, v]);

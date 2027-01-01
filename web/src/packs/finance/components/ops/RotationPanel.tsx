@@ -25,7 +25,8 @@ import {
   useRotationRun,
   useRotationRuns,
 } from '../../hooks/useFinanceOps';
-import { ACTION_KEYS, TRIGGER_KEYS, labelOf } from './labels';
+import { ACTION_KEYS, COMPARE_BASIS_KEYS, FACTOR_KEYS, FEE_SOURCE_KEYS, RUN_STATUS_KEYS, TRIGGER_KEYS, labelOf } from './labels';
+import { describeRotationReason } from './rotationWords';
 import {
   OpsBadge,
   OpsButton,
@@ -130,7 +131,7 @@ function RotationRunsCard({
         <OpsEmpty>{t('financeOps:rotation.runsEmpty')}</OpsEmpty>
       ) : (
         <div className="ops-stack">
-          <div className="ops-list">
+          <div className="ops-list is-scroll" style={{ maxHeight: 240 }}>
             {runs.map((run: RotationRun) => (
               <button
                 key={run.id}
@@ -142,7 +143,7 @@ function RotationRunsCard({
                 <div className="ops-row is-between">
                   <div className="ops-row">
                     <OpsBadge tone={run.status === 'completed' || run.status === 'done' ? 'success' : run.status === 'failed' ? 'danger' : 'neutral'}>
-                      {run.status}
+                      {labelOf(RUN_STATUS_KEYS, run.status, t)}
                     </OpsBadge>
                     <OpsBadge>{labelOf(TRIGGER_KEYS, run.trigger, t)}</OpsBadge>
                     <span className="ops-chip">{t('financeOps:rotation.universe')} {run.universe_count}</span>
@@ -150,7 +151,6 @@ function RotationRunsCard({
                   </div>
                   <span className="ops-small ops-muted">{dt(run.created_at)}</span>
                 </div>
-                <div className="ops-small ops-mono ops-muted" style={{ marginTop: 6 }}>{run.id}</div>
               </button>
             ))}
           </div>
@@ -164,12 +164,11 @@ function RotationRunsCard({
               <div className="ops-row is-between">
                 <div className="ops-row">
                   <span className="ops-card-title">{t('financeOps:rotation.detailTitle')}</span>
-                  <span className="ops-small ops-mono ops-muted">{detail.id}</span>
                 </div>
                 <div className="ops-row">
                   <OpsBadge>{labelOf(TRIGGER_KEYS, detail.trigger, t)}</OpsBadge>
                   <OpsBadge tone={detail.status === 'completed' || detail.status === 'done' ? 'success' : detail.status === 'failed' ? 'danger' : 'neutral'}>
-                    {detail.status}
+                    {labelOf(RUN_STATUS_KEYS, detail.status, t)}
                   </OpsBadge>
                 </div>
               </div>
@@ -178,30 +177,36 @@ function RotationRunsCard({
                 <OpsEmpty>{t('financeOps:rotation.itemsEmpty')}</OpsEmpty>
               ) : (
                 <div className="ops-table-wrap">
-                  <table className="ops-table">
+                  <table className="ops-table is-stack">
                     <thead>
                       <tr>
-                        <th className="is-num">#</th>
+                        <th className="is-num">{t('financeOps:rotation.rank')}</th>
                         <th>{t('financeOps:rotation.code')}</th>
                         <th className="is-num">{t('financeOps:rotation.score')}</th>
                         <th>{t('financeOps:rotation.action')}</th>
-                        <th>{t('financeOps:rotation.reason')}</th>
+                        <th>{t('financeOps:rotation.reasonTitle')}</th>
                         <th>{t('financeOps:rotation.factors')}</th>
                       </tr>
                     </thead>
                     <tbody>
                       {detail.items.map((item: RotationItem, index) => (
                         <tr key={`${item.code}-${item.id ?? index}`}>
-                          <td className="is-num">{item.rank ?? '—'}</td>
-                          <td><span className="ops-mono">{item.code}</span></td>
-                          <td className="is-num">{item.score === null || item.score === undefined ? '—' : item.score.toFixed(4)}</td>
-                          <td><OpsBadge tone={actionTone(item.action)}>{labelOf(ACTION_KEYS, item.action, t)}</OpsBadge></td>
-                          <td className="ops-small">{item.reason || '—'}</td>
-                          <td>
+                          <td className="is-num" data-label={t('financeOps:rotation.rank')}>{item.rank ?? '—'}</td>
+                          <td data-label={t('financeOps:rotation.code')}><span className="ops-mono">{item.code}</span></td>
+                          <td className="is-num" data-label={t('financeOps:rotation.score')}>{item.score === null || item.score === undefined ? '—' : item.score.toFixed(4)}</td>
+                          <td data-label={t('financeOps:rotation.action')}><OpsBadge tone={actionTone(item.action)}>{labelOf(ACTION_KEYS, item.action, t)}</OpsBadge></td>
+                          <td className="ops-small" data-label={t('financeOps:rotation.reasonTitle')}>{describeRotationReason(item.reason, t)}</td>
+                          <td data-label={t('financeOps:rotation.factors')}>
                             <div className="ops-chips">
-                              {Object.entries(item.factors ?? {}).map(([k, v]) => (
-                                <span key={k} className="ops-chip">{k}: {typeof v === 'number' ? v.toFixed(4) : String(v)}</span>
-                              ))}
+                              {Object.entries(item.factors ?? {}).map(([k, v]) => {
+                                const raw = typeof v === 'number' ? v : v && typeof v === 'object' ? (v as Record<string, unknown>).contribution ?? (v as Record<string, unknown>).percentile : v;
+                                const shown = typeof raw === 'number' ? raw.toFixed(4) : typeof raw === 'undefined' || raw === null ? '—' : String(raw);
+                                return (
+                                  <span key={k} className="ops-chip">
+                                    {labelOf(FACTOR_KEYS, k, t)}: {shown}
+                                  </span>
+                                );
+                              })}
                             </div>
                           </td>
                         </tr>
@@ -210,11 +215,9 @@ function RotationRunsCard({
                   </table>
                 </div>
               )}
-              {detail.config && Object.keys(detail.config).length > 0 && (
-                <OpsDetails summary={t('financeOps:common.rawConfig')}>
-                  <OpsJson value={detail.config} maxHeight={220} />
-                </OpsDetails>
-              )}
+              <OpsDetails summary={t('financeOps:common.rawConfig')}>
+                <OpsJson value={{ id: detail.id, config: detail.config ?? {} }} maxHeight={220} />
+              </OpsDetails>
             </div>
           ) : null}
         </div>
@@ -331,9 +334,9 @@ function CompareResultView({ result }: { result: RotationCompareResult }) {
     <div className="ops-stack">
       <div className="ops-row">
         <OpsBadge tone={result.return_basis === 'net' ? 'info' : 'neutral'}>
-          {t('financeOps:compare.basis')}：{result.return_basis ?? '—'}
+          {t('financeOps:compare.basis')}：{labelOf(COMPARE_BASIS_KEYS, result.return_basis, t)}
         </OpsBadge>
-        <OpsBadge>{t('financeOps:compare.feeSource')}：{result.fee_source ?? '—'}</OpsBadge>
+        <OpsBadge>{t('financeOps:compare.feeSource')}：{labelOf(FEE_SOURCE_KEYS, result.fee_source, t)}</OpsBadge>
       </div>
       {result.negative_contribution ? (
         <OpsCallout tone="danger">
@@ -368,7 +371,7 @@ function CompareResultView({ result }: { result: RotationCompareResult }) {
       )}
       {result.trades && result.trades.length > 0 && (
         <div className="ops-table-wrap">
-          <table className="ops-table">
+          <table className="ops-table is-stack">
             <thead>
               <tr>
                 <th>{t('financeOps:compare.code')}</th>
@@ -382,12 +385,12 @@ function CompareResultView({ result }: { result: RotationCompareResult }) {
             <tbody>
               {result.trades.map((trade, i) => (
                 <tr key={`${String(trade.code)}-${i}`}>
-                  <td><span className="ops-mono">{String(trade.code ?? '—')}</span></td>
-                  <td>{labelOf({ BUY: 'financeOps:labels.side.buy', SELL: 'financeOps:labels.side.sell' }, String(trade.side ?? ''), t)}</td>
-                  <td className="is-num">{num(Number(trade.qty), 2)}</td>
-                  <td className="is-num">{num(Number(trade.price), 4)}</td>
-                  <td className="is-num">{num(Number(trade.gross), 2)}</td>
-                  <td className="is-num">{num(Number(trade.fee), 2)}</td>
+                  <td data-label={t('financeOps:compare.code')}><span className="ops-mono">{String(trade.code ?? '—')}</span></td>
+                  <td data-label={t('financeOps:compare.side')}>{labelOf({ BUY: 'financeOps:labels.side.buy', SELL: 'financeOps:labels.side.sell' }, String(trade.side ?? ''), t)}</td>
+                  <td className="is-num" data-label={t('financeOps:compare.qty')}>{num(Number(trade.qty), 2)}</td>
+                  <td className="is-num" data-label={t('financeOps:compare.price')}>{num(Number(trade.price), 4)}</td>
+                  <td className="is-num" data-label={t('financeOps:compare.gross')}>{num(Number(trade.gross), 2)}</td>
+                  <td className="is-num" data-label={t('financeOps:compare.fee')}>{num(Number(trade.fee), 2)}</td>
                 </tr>
               ))}
             </tbody>
@@ -441,7 +444,7 @@ function CompareRotationCard() {
         actions,
         prices_start: start as Record<string, number>,
         prices_end: end as Record<string, number>,
-        cash_start: cash ?? 0,
+        ...(cash !== undefined ? { cash_start: cash } : {}),
         ...(budgetNum !== undefined ? { budget: budgetNum } : {}),
         ...(bps !== undefined ? { cost_bps: bps } : {}),
       });
@@ -466,8 +469,8 @@ function CompareRotationCard() {
           <OpsField label={t('financeOps:compare.actions')} hint={t('financeOps:compare.actionsHint')}>
             <OpsTextarea value={actionsText} onChange={(e) => setActionsText(e.target.value)} placeholder='[{"code":"US.AAPL","action":"hold"}]' />
           </OpsField>
-          <OpsField label={t('financeOps:compare.cashStart')}>
-            <OpsInput type="number" inputMode="decimal" value={cashStart} onChange={(e) => setCashStart(e.target.value)} placeholder="0" />
+          <OpsField label={t('financeOps:compare.cashStart')} hint={t('financeOps:compare.cashStartHint')}>
+            <OpsInput type="number" inputMode="decimal" value={cashStart} onChange={(e) => setCashStart(e.target.value)} />
           </OpsField>
           <OpsField label={t('financeOps:compare.budget')} hint={t('financeOps:compare.optional')}>
             <OpsInput type="number" inputMode="decimal" value={budget} onChange={(e) => setBudget(e.target.value)} />
@@ -632,7 +635,7 @@ function AllocationSection() {
               </OpsBadge>
             </div>
             <div className="ops-table-wrap">
-              <table className="ops-table">
+              <table className="ops-table is-stack">
                 <thead>
                   <tr>
                     <th>{t('financeOps:allocation.strategy')}</th>
@@ -648,14 +651,14 @@ function AllocationSection() {
                 <tbody>
                   {plan.strategies.map((s) => (
                     <tr key={s.name}>
-                      <td><span className="ops-mono">{s.name}</span></td>
-                      <td>{s.enabled ? t('financeOps:allocation.yes') : t('financeOps:allocation.no')}</td>
-                      <td className="is-num">{s.weight}</td>
-                      <td className="is-num">{s.max_weight}</td>
-                      <td className="is-num">{s.normalized_weight.toFixed(4)}</td>
-                      <td className="is-num">{num(s.allocated_amount, 2)}</td>
-                      <td className="is-num">{num(s.per_position_cap, 2)}</td>
-                      <td className="is-num">{s.available_amount === undefined || s.available_amount === null ? '—' : num(s.available_amount, 2)}</td>
+                      <td data-label={t('financeOps:allocation.strategy')}><span className="ops-mono">{s.name}</span></td>
+                      <td data-label={t('financeOps:allocation.enabled')}>{s.enabled ? t('financeOps:allocation.yes') : t('financeOps:allocation.no')}</td>
+                      <td className="is-num" data-label={t('financeOps:allocation.weight')}>{s.weight}</td>
+                      <td className="is-num" data-label={t('financeOps:allocation.maxWeight')}>{s.max_weight}</td>
+                      <td className="is-num" data-label={t('financeOps:allocation.normalized')}>{s.normalized_weight.toFixed(4)}</td>
+                      <td className="is-num" data-label={t('financeOps:allocation.allocated')}>{num(s.allocated_amount, 2)}</td>
+                      <td className="is-num" data-label={t('financeOps:allocation.perPositionCap')}>{num(s.per_position_cap, 2)}</td>
+                      <td className="is-num" data-label={t('financeOps:allocation.available')}>{s.available_amount === undefined || s.available_amount === null ? '—' : num(s.available_amount, 2)}</td>
                     </tr>
                   ))}
                 </tbody>

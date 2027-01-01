@@ -22,7 +22,21 @@ import {
   useAutopilotOrders,
   useAutopilotRuns,
 } from '../../hooks/useFinanceOps';
-import { ACTION_KEYS, AUTOPILOT_STATE_KEYS, SIDE_KEYS, TRIGGER_KEYS, labelOf } from './labels';
+import { describeRiskNote } from './autopilotWords';
+import {
+  ACTION_KEYS,
+  AUTOPILOT_STATE_KEYS,
+  ENV_KEYS,
+  ORDER_TYPE_KEYS,
+  RISK_STATUS_KEYS,
+  RUN_STATUS_KEYS,
+  SIDE_KEYS,
+  TRIGGER_KEYS,
+  VERDICT_KEYS,
+  envModeLabel,
+  isSimulate,
+  labelOf,
+} from './labels';
 import {
   OpsBadge,
   OpsButton,
@@ -60,6 +74,10 @@ function runTone(status: string): BadgeTone {
 
 type ActionKind = 'approve' | 'reject' | 'reconcile';
 
+function shortId(id: string): string {
+  return id.length > 10 ? `…${id.slice(-6)}` : id;
+}
+
 function useOrderAction() {
   const qc = useQueryClient();
   return useMutation({
@@ -75,15 +93,14 @@ function OrderMeta({ order }: { order: AutopilotOrder }) {
   const verdict = (order.policy_verdict ?? {}) as Record<string, unknown>;
   const reasons = Array.isArray(verdict.reasons) ? verdict.reasons.map(String) : [];
   const verdictValue = typeof verdict.verdict === 'string' ? verdict.verdict : '';
+  const simulate = isSimulate(order.trd_env);
   return (
     <>
       <div className="ops-row" style={{ marginTop: 6 }}>
         <span className="ops-chip">{t('financeOps:autopilot.account')} {order.account_id}</span>
-        <span className="ops-chip">{order.trd_env}</span>
-        <span className="ops-chip">{order.order_type}</span>
+        <OpsBadge tone={simulate ? 'success' : 'info'}>{labelOf(ENV_KEYS, order.trd_env, t)}</OpsBadge>
+        <span className="ops-chip">{labelOf(ORDER_TYPE_KEYS, order.order_type, t)}</span>
         <span className="ops-chip">{labelOf(ACTION_KEYS, order.action, t)}</span>
-        <span className="ops-chip ops-mono">{order.id}</span>
-        {order.futu_order_id ? <span className="ops-chip ops-mono">{order.futu_order_id}</span> : null}
       </div>
       <div className="ops-row" style={{ marginTop: 6 }}>
         <span className="ops-small ops-muted">{t('financeOps:autopilot.qty')} {num(order.qty, 2)}</span>
@@ -94,15 +111,18 @@ function OrderMeta({ order }: { order: AutopilotOrder }) {
       {verdictValue ? (
         <div className="ops-small" style={{ marginTop: 6 }}>
           <span className="ops-muted">{t('financeOps:autopilot.policyVerdict')}：</span>
-          <span className="ops-mono">{verdictValue}</span>
-          {reasons.length > 0 && <span className="ops-muted"> · {reasons.join('; ')}</span>}
+          <span>{labelOf(VERDICT_KEYS, verdictValue, t)}</span>
         </div>
       ) : null}
-      {order.error ? (
-        <div className="ops-small" style={{ marginTop: 6 }}>
-          <span className="ops-loss">{order.error}</span>
-        </div>
-      ) : null}
+      {order.error ? <OpsBadge tone="danger">{t('financeOps:autopilot.hasError')}</OpsBadge> : null}
+      <div style={{ marginTop: 8 }}>
+        <OpsDetails summary={t('financeOps:autopilot.orderDetails')}>
+          <OpsJson
+            value={{ id: order.id, futu_order_id: order.futu_order_id, idempotency_key: order.idempotency_key, error: order.error, reasons, policy_verdict: order.policy_verdict }}
+            maxHeight={180}
+          />
+        </OpsDetails>
+      </div>
     </>
   );
 }
@@ -117,6 +137,9 @@ function OrderActions({
   onAction: (id: string, kind: ActionKind) => void;
 }) {
   const { t } = useTranslation();
+  // Real-money orders are read-only here: no approve, reject or reconcile may
+  // ever reach the broker for a REAL account.
+  if (!isSimulate(order.trd_env)) return null;
   const awaiting = order.state === 'awaiting_approval';
   const reconcilable = BROKER_STATES.has(order.state);
   if (!awaiting && !reconcilable) return null;
@@ -176,7 +199,11 @@ function ConfigCard() {
           <OpsBadge tone={cfg.enabled ? 'success' : 'neutral'}>
             {cfg.enabled ? t('financeOps:autopilot.enabled') : t('financeOps:autopilot.disabled')}
           </OpsBadge>
-          <OpsBadge tone={cfg.trd_env === 'SIMULATE' ? 'success' : 'info'}>{cfg.trd_env}</OpsBadge>
+          <OpsBadge tone={isSimulate(cfg.trd_env) ? 'success' : 'info'}>
+            {isSimulate(cfg.trd_env) && cfg.enabled
+              ? envModeLabel(cfg.trd_env, t)
+              : labelOf(ENV_KEYS, cfg.trd_env, t)}
+          </OpsBadge>
         </>
       }
     >
@@ -185,7 +212,7 @@ function ConfigCard() {
           <OpsMetric label={t('financeOps:autopilot.account')} value={<span className="ops-mono">{cfg.account_id}</span>} />
           <OpsMetric label={t('financeOps:autopilot.totalCapital')} value={num(cfg.total_capital, 2)} />
           <OpsMetric label={t('financeOps:autopilot.days')} value={String(cfg.days)} />
-          <OpsMetric label={t('financeOps:autopilot.orderType')} value={cfg.order_type} />
+          <OpsMetric label={t('financeOps:autopilot.orderType')} value={labelOf(ORDER_TYPE_KEYS, cfg.order_type, t)} />
         </div>
         <div className="ops-row">
           <span className="ops-small ops-muted">{t('financeOps:autopilot.symbols')}</span>
@@ -230,8 +257,8 @@ function ConfigCard() {
             {t('financeOps:autopilot.allocationConfig')} {cfg.allocation_config ? t('financeOps:autopilot.embedded') : t('financeOps:autopilot.fromAsset')}
           </OpsBadge>
           {cfg.paper_trial_id && (
-            <span className="ops-chip ops-mono">
-              {t('financeOps:autopilot.paperTrial')} {cfg.paper_trial_id}
+            <span className="ops-chip">
+              {t('financeOps:autopilot.paperTrial')} {shortId(cfg.paper_trial_id)}
             </span>
           )}
         </div>
@@ -270,21 +297,17 @@ function RunsCard() {
               <div key={run.id} className="ops-item">
                 <div className="ops-row is-between">
                   <div className="ops-row">
-                    <OpsBadge tone={runTone(run.status)}>{run.status}</OpsBadge>
+                    <OpsBadge tone={runTone(run.status)}>{labelOf(RUN_STATUS_KEYS, run.status, t)}</OpsBadge>
                     <OpsBadge>{labelOf(TRIGGER_KEYS, run.trigger, t)}</OpsBadge>
                     {skipped ? <OpsBadge tone="warn">{t('financeOps:autopilot.skippedRun')}</OpsBadge> : null}
                     {typeof risk?.status === 'string' ? (
                       <OpsBadge tone={risk.status === 'active' ? 'success' : risk.status === 'invalid' ? 'danger' : 'neutral'}>
-                        {t('financeOps:autopilot.riskStatus')} {String(risk.status)}
+                        {t('financeOps:autopilot.riskStatus')} {labelOf(RISK_STATUS_KEYS, risk.status, t)}
                       </OpsBadge>
                     ) : null}
-                    <span className="ops-chip ops-mono">{run.id}</span>
                   </div>
                   <span className="ops-small ops-muted">{dt(run.started_at)}</span>
                 </div>
-                {typeof run.summary?.reason === 'string' && run.summary.reason ? (
-                  <div className="ops-small ops-muted" style={{ marginTop: 6 }}>{run.summary.reason}</div>
-                ) : null}
                 {orders !== null ? (
                   <div className="ops-small ops-muted" style={{ marginTop: 6 }}>
                     {t('financeOps:autopilot.ordersInRun', { count: orders })}
@@ -293,23 +316,16 @@ function RunsCard() {
                 {notes.length > 0 ? (
                   <ul className="ops-reasons">
                     {notes.map((note, i) => (
-                      <li key={i}>{note}</li>
+                      <li key={i}>{describeRiskNote(note, t)}</li>
                     ))}
                   </ul>
                 ) : null}
-                {run.error ? (
-                  <div style={{ marginTop: 8 }}>
-                    <OpsCallout tone="danger">{run.error}</OpsCallout>
-                  </div>
-                ) : null}
-                {run.summary && Object.keys(run.summary).length > 0 && (
-                  <details className="ops-details" style={{ marginTop: 8 }}>
-                    <summary>{t('financeOps:common.details')}</summary>
-                    <div style={{ marginTop: 8 }}>
-                      <OpsJson value={run.summary} maxHeight={220} />
-                    </div>
-                  </details>
-                )}
+                {run.error ? <OpsBadge tone="danger">{t('financeOps:autopilot.hasError')}</OpsBadge> : null}
+                <div style={{ marginTop: 8 }}>
+                  <OpsDetails summary={t('financeOps:common.details')}>
+                    <OpsJson value={{ id: run.id, reason: run.summary?.reason, error: run.error, summary: run.summary }} maxHeight={220} />
+                  </OpsDetails>
+                </div>
               </div>
             );
           })}
@@ -345,7 +361,7 @@ function ApprovalQueue({
       ) : !query.data?.length ? (
         <OpsEmpty>{t('financeOps:autopilot.approvalEmpty')}</OpsEmpty>
       ) : (
-        <div className="ops-list">
+        <div className="ops-list is-scroll">
           {query.data.map((order) => (
             <div key={order.id} className="ops-item is-accent">
               <div className="ops-row is-between">
@@ -403,7 +419,7 @@ function OrdersCard({
       ) : !orders.length ? (
         <OpsEmpty>{t('financeOps:autopilot.ordersEmpty')}</OpsEmpty>
       ) : (
-        <div className="ops-list">
+        <div className="ops-list is-scroll" style={{ maxHeight: 420 }}>
           {orders.map((order) => (
             <div key={order.id} className={`ops-item${order.state === 'awaiting_approval' ? ' is-accent' : ''}`}>
               <div className="ops-row is-between">
@@ -438,7 +454,7 @@ export function AutopilotView() {
       setFeedback({
         tone: 'accent',
         text: t('financeOps:autopilot.actionDone', {
-          id,
+          id: shortId(id),
           state: labelOf(AUTOPILOT_STATE_KEYS, row.state, t),
           time: dt(row.decided_at ?? row.updated_at),
         }),

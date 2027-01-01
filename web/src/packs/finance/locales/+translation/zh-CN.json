@@ -48,7 +48,7 @@
     }
   },
   "financeNav": {
-    "portfolio": "模拟账户",
+    "portfolio": "账户与对账",
     "autopilot": "风控审批",
     "strategies": "五层检验",
     "rules": "策略规则库"
