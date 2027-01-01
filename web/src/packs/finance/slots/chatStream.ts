@@ -17,7 +17,7 @@ const chatStream: ChatStreamPart = {
   },
   // Layers a command published after its hand-off came with no stream.
   reported: (source, queryClient) => invalidateReportedLayers(queryClient, source.chart_layers),
-  // Null for a call that places no order, so every card carries the field.
+  // The backend's real field is `order` (order_governance.py order_approval).
   approvalFields: (request) => ({ order: request.order ?? null }),
   // The order gate's interrupt, and an order request whatever it is named.
   claimsInterrupt: (kind, request) => kind === 'order_approval' || !!request?.order,

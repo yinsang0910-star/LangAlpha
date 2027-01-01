@@ -11,6 +11,13 @@ const plugins: PluginsPart = {
   serverSwitches: [{ key: 'orderApproval', Switches: OrderApprovalSwitches }],
   blocks: { brokeragesAside: TradingPermissionBlock },
   brokerageTabs: [{
+    id: 'portfolio',
+    labelKey: 'plugins:brokerages.portfolio',
+    Body: lazy(withCopy(
+      () => import('../pages/PortfolioPage').then((m) => ({ default: m.PortfolioEmbedded })),
+      ['financeOps'],
+    )),
+  }, {
     id: ORDERS_VIEW,
     labelKey: 'plugins:brokerages.orders',
     Body: lazy(withCopy(() => import('../../../pages/Orders/Orders'), ['orders', 'toolArtifact'])),

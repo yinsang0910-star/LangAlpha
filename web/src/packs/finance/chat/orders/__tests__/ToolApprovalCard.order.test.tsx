@@ -69,6 +69,20 @@ const CANCEL: OrderProposal = {
   target_ref: TARGET,
 };
 
+const paperPending: ToolApprovalState = {
+  status: 'pending',
+  toolName: 'mcp__moomoo__trading_order_place',
+  server: 'moomoo',
+  tool: 'trading_order_place',
+  args: { acc_id: '12345678', code: 'US.AAPL', side: 'BUY', qty: '1', price: '100' },
+  interruptId: 'int-1',
+  actionIndex: 0,
+  actionCount: 1,
+  toolCallId: 'call-1',
+  attemptId: 'attempt-1',
+  order: { ...ORDER, mode: 'paper' },
+};
+
 const keyedPending: ToolApprovalState = {
   status: 'pending',
   toolName: 'mcp__moomoo__trading_order_place',
@@ -112,11 +126,11 @@ describe('with finance on, an approval that carries an order', () => {
 describe('the pending order card', () => {
   it('is the receipt: the action, the mode, the vendor and a verdict pill', () => {
     renderWithProviders(
-      <ToolApprovalCard data={keyedPending} onApprove={() => {}} onReject={() => {}} />,
+      <ToolApprovalCard data={paperPending} onApprove={() => {}} onReject={() => {}} />,
     );
     const card = screen.getByTestId('order-approval');
     expect(card).toHaveTextContent('toolArtifact:directTool.orderAction.place');
-    expect(card).toHaveTextContent('plugins:detail.orderModeLive');
+    expect(card).toHaveTextContent('plugins:detail.orderModePaper');
     expect(card).toHaveTextContent('moomoo');
     expect(screen.getByTestId('order-status-proposed')).toHaveTextContent(
       'toolArtifact:directTool.orderStatus.proposed',
@@ -138,19 +152,19 @@ describe('the pending order card', () => {
     expect(screen.getByText('••••5678')).toBeInTheDocument();
   });
 
-  it('approves with a bare decision', () => {
+  it('approves with a bare decision (paper order)', () => {
     const onApprove = vi.fn();
     renderWithProviders(
-      <ToolApprovalCard data={keyedPending} onApprove={onApprove} onReject={() => {}} />,
+      <ToolApprovalCard data={paperPending} onApprove={onApprove} onReject={() => {}} />,
     );
     fireEvent.click(screen.getByText('toolArtifact:directTool.approve'));
     expect(onApprove).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects with the typed reason, or with none', () => {
+  it('rejects with the typed reason, or with none (paper order)', () => {
     const onReject = vi.fn();
     const { unmount } = renderWithProviders(
-      <ToolApprovalCard data={keyedPending} onApprove={() => {}} onReject={onReject} />,
+      <ToolApprovalCard data={paperPending} onApprove={() => {}} onReject={onReject} />,
     );
     fireEvent.change(
       screen.getByLabelText('toolArtifact:directTool.orderApproval.reasonPlaceholder'),
@@ -162,7 +176,7 @@ describe('the pending order card', () => {
 
     const bare = vi.fn();
     renderWithProviders(
-      <ToolApprovalCard data={keyedPending} onApprove={() => {}} onReject={bare} />,
+      <ToolApprovalCard data={paperPending} onApprove={() => {}} onReject={bare} />,
     );
     fireEvent.click(screen.getByText('toolArtifact:directTool.reject'));
     expect(bare).toHaveBeenCalledWith(undefined);
@@ -415,7 +429,7 @@ describe('the order card while values are hidden', () => {
   afterEach(() => localStorage.removeItem('portfolio_values_hidden'));
 
   it.each([
-    { state: 'pending', data: keyedPending, resultPending: false },
+    { state: 'pending', data: paperPending, resultPending: false },
     { state: 'sending', data: { ...keyedPending, status: 'approved' as const }, resultPending: true },
   ])('still draws the size and the price on a $state card', ({ state, data, resultPending }) => {
     localStorage.setItem('portfolio_values_hidden', 'true');

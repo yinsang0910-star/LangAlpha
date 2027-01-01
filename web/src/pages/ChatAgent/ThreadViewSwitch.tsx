@@ -5,7 +5,7 @@
  * whose kind nothing says yet draws the chat view at once; the record read
  * meanwhile (`useThreadKind`) swaps in a group chat.
  */
-import { lazy, Suspense, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { useThreadKind } from './hooks/useThreadKind';
 import type { GroupChatViewProps } from './components/groupChats/GroupChatView';
 
@@ -19,8 +19,13 @@ export function ThreadViewSwitch({ threadId, openedAsGroupChat = false, chatView
 }) {
   const { kind } = useThreadKind(threadId);
   // Once a group chat, always: a record read again never makes it a thread.
-  const [isGroupChat, setIsGroupChat] = useState(openedAsGroupChat);
-  if (!isGroupChat && (kind === 'group_chat' || openedAsGroupChat)) setIsGroupChat(true);
+  // Derived for the current render and latched in an effect, so no state
+  // update happens while rendering.
+  const [latchedGroupChat, setLatchedGroupChat] = useState(openedAsGroupChat);
+  useEffect(() => {
+    if (kind === 'group_chat' || openedAsGroupChat) setLatchedGroupChat(true);
+  }, [kind, openedAsGroupChat]);
+  const isGroupChat = openedAsGroupChat || latchedGroupChat || kind === 'group_chat';
   if (isGroupChat) {
     return (
       <Suspense fallback={null}>

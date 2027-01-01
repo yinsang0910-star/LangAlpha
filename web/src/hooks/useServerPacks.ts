@@ -23,6 +23,13 @@ function useFeaturesRead<T>(read: (client: QueryClient | undefined) => T, watche
     (onChange: () => void) =>
       client
         ? client.getQueryCache().subscribe((event) => {
+            // Observer add/remove/options events fire while a component renders
+            // (a child mounting a useQuery for the same key). They never change
+            // what this reads from the cache, and waking an ancestor mid-render
+            // is React's "Cannot update a component while rendering a different
+            // component" warning. Only data/state events wake the reader.
+            if (event.type === 'observerAdded' || event.type === 'observerRemoved'
+              || event.type === 'observerResultsUpdated' || event.type === 'observerOptionsUpdated') return;
             if (watched.has(event.query.queryHash)) onChange();
           })
         : NOTHING_TO_WATCH(),

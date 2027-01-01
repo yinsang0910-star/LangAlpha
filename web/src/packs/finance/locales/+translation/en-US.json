@@ -46,5 +46,11 @@
       "earnings": "earnings calendar",
       "portfolio": "portfolio"
     }
+  },
+  "financeNav": {
+    "portfolio": "Accounts & reconciliation",
+    "autopilot": "Risk & approvals",
+    "strategies": "Validation",
+    "rules": "Rules library"
   }
 }

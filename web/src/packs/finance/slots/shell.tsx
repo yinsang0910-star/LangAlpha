@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { ChartCandlestick, LayoutDashboard } from 'lucide-react';
+import { BookOpenCheck, ChartCandlestick, FlaskConical, LayoutDashboard, ShieldCheck, Wallet } from 'lucide-react';
 import { withCopy } from '@/i18n';
 import { useHasAnyOrder, useOrdersVisible } from '@/hooks/useOrdersVisible';
 import { useSettledServerPacks } from '@/hooks/useServerPacks';
@@ -42,7 +42,7 @@ const shell: ShellPart = {
       section: 'market',
       paths: ['/market'],
       load: withCopy(() => import('../../../pages/MarketView/MarketView'), [
-        'automation', 'bots', 'chatView', 'computers', 'customDashboard', 'dashboard', 'filePanel', 'marketView', 'mcp', 'models', 'orders', 'org', 'pageViewer', 'plugins', 'settings', 'toolArtifact', 'workspaces',
+        'automation', 'bots', 'chatView', 'computers', 'customDashboard', 'dashboard', 'filePanel', 'financeOps', 'marketView', 'mcp', 'models', 'orders', 'org', 'pageViewer', 'plugins', 'settings', 'toolArtifact', 'workspaces',
       ]),
       warm: { after: 'chat' },
     },
@@ -50,6 +50,30 @@ const shell: ShellPart = {
       section: 'orders',
       paths: ['/orders'],
       load: () => import('../../../pages/Orders/OrdersRedirect'),
+      motion: false,
+    },
+    {
+      section: 'portfolio',
+      paths: ['/portfolio'],
+      load: withCopy(() => import('../pages/PortfolioPage'), ['financeOps']),
+      motion: false,
+    },
+    {
+      section: 'autopilot',
+      paths: ['/autopilot'],
+      load: withCopy(() => import('../pages/AutopilotPage'), ['financeOps']),
+      motion: false,
+    },
+    {
+      section: 'strategies',
+      paths: ['/strategies'],
+      load: withCopy(() => import('../pages/StrategiesPage'), ['financeOps']),
+      motion: false,
+    },
+    {
+      section: 'rules',
+      paths: ['/rules'],
+      load: withCopy(() => import('../pages/RulesPage'), ['financeOps']),
       motion: false,
     },
     {
@@ -69,6 +93,22 @@ const shell: ShellPart = {
     {
       key: '/market', icon: ChartCandlestick, labelKey: 'sidebar.marketView', match: 'exact-or-sub',
       draftKey: draftKeys.market, place: { after: '/chat' },
+    },
+    {
+      key: '/portfolio', icon: Wallet, labelKey: 'financeNav.portfolio', match: 'exact-or-sub',
+      place: { after: '/market' },
+    },
+    {
+      key: '/autopilot', icon: ShieldCheck, labelKey: 'financeNav.autopilot', match: 'exact-or-sub',
+      place: { after: '/portfolio' },
+    },
+    {
+      key: '/strategies', icon: FlaskConical, labelKey: 'financeNav.strategies', match: 'exact-or-sub',
+      place: { after: '/autopilot' },
+    },
+    {
+      key: '/rules', icon: BookOpenCheck, labelKey: 'financeNav.rules', match: 'exact-or-sub',
+      place: { after: '/strategies' },
     },
   ],
   menuCommands: {
