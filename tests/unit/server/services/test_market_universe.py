@@ -23,3 +23,19 @@ def test_filter_page_sdk_shape():
     assert api._settle((0, (False, 2, [SimpleNamespace(stock_code="US.A")]))) == [
         {"code": "US.A", "last_page": False}
     ]
+
+
+def test_real_filter_wire_bounds():
+    import pytest
+
+    pytest.importorskip("futu")
+    from futu.common.pb.Qot_StockFilter_pb2 import BaseFilter
+    from src.server.services.market_universe import _filters
+
+    request = BaseFilter()
+    (field,) = _filters([dict(stock_field="CUR_PRICE", filter_min=2, filter_max=8)])
+    field.fill_request_pb(request)
+    wire = BaseFilter.FromString(request.SerializeToString())
+    assert wire.HasField("isNoFilter") and wire.isNoFilter is False
+    assert wire.HasField("filterMin") and wire.filterMin == 2
+    assert wire.HasField("filterMax") and wire.filterMax == 8

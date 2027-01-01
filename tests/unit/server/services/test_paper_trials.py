@@ -1055,3 +1055,41 @@ async def test_close_review(db, monkeypatch):
         ]
         == 5
     )
+
+
+@pytest.mark.asyncio
+async def test_legacy_closes_do_not_count_for_review_or_l4(monkeypatch, db):
+    from unittest.mock import AsyncMock
+    from src.server.services import strategy_trials
+
+    proposal = AsyncMock()
+    monkeypatch.setattr(strategy_trials, "propose_once", proposal)
+    trial = await service.create_trial(
+        OWNER, trial_in(params={"min_closed_trades": 2}), db_module=db
+    )
+    rows = [
+        dict(
+            id=str(i),
+            note=note,
+            market="HK",
+            symbol="HK.00700",
+            net_return=0.01,
+            fees=1,
+            entry_price=50,
+            qty=2,
+        )
+        for i, note in enumerate(
+            ["[legacy_backfilled] import", "legacy_close: old", "new"]
+        )
+    ]
+    monkeypatch.setattr(db, "list_trades", AsyncMock(return_value=rows))
+    await service.review_due(OWNER, trial, db)
+    proposal.assert_not_awaited()
+    assert service.build_candidate([], rows)["closed_trades"] == [0.01]
+    rows.append(dict(rows[-1], id="3"))
+    await service.review_due(OWNER, trial, db)
+    assert proposal.await_args.args[1] == dict(paper_trial=trial["id"], closed_count=2)
+    assert proposal.await_args.kwargs["evidence"] == [
+        {"paper_trade": "2"},
+        {"paper_trade": "3"},
+    ]

@@ -544,6 +544,11 @@ async def set_state(
     return row
 
 
+def _eligible_close(trade):
+    note = str(trade.get("note") or "").lower()
+    return "[legacy_backfilled]" not in note and "legacy_close" not in note
+
+
 def build_candidate(
     positions: Sequence[Mapping[str, Any]],
     trades: Sequence[Mapping[str, Any]],
@@ -569,7 +574,7 @@ def build_candidate(
                 "new_risk": float(risk) if risk is not None else None,
             }
         )
-    closed = [float(trade["net_return"]) for trade in trades]
+    closed = [float(t["net_return"]) for t in trades if _eligible_close(t)]
     return {
         "open_positions": open_positions,
         "closed_trades": closed,
@@ -611,7 +616,9 @@ async def review_due(owner_id, trial, db):
         )
     if type(count) is not int or count <= 0:
         return
-    trades = await db.list_trades(owner_id, trial["id"])
+    trades = [
+        t for t in await db.list_trades(owner_id, trial["id"]) if _eligible_close(t)
+    ]
     if len(trades) < count:
         return
     trades = trades[:count]

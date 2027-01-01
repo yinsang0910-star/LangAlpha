@@ -9,6 +9,7 @@ def _filters(specs):
     filters = []
     for spec in specs:
         field = SimpleFilter()
+        field.is_no_filter = False
         field.stock_field = getattr(StockField, spec["stock_field"])
         field.filter_min = spec.get("filter_min")
         field.filter_max = spec.get("filter_max")

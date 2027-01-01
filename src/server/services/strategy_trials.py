@@ -1000,6 +1000,7 @@ async def run_sweep(
                     account_id=str(paper_account_id),
                     strategy_trial_id=stored["id"],
                 ),
+                db_module=db_module,
             )
             row["paper_trial_id"] = paper["id"]
     return rows

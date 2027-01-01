@@ -53,6 +53,9 @@ import math
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
+
+from market_protocol.calendars import get_calendar
 
 from market_protocol.symbology import from_instrument_key, market_home, market_of
 
@@ -151,7 +154,9 @@ def _merge_params(template: str, params: Mapping[str, Any] | None) -> dict[str, 
     return merged
 
 
-def _validate_bars(bars: Sequence[Mapping[str, Any]], template: str) -> None:
+def _validate_bars(
+    bars: Sequence[Mapping[str, Any]], template: str, market: str
+) -> None:
     need_high = template in ("breakout", "orb")
     prev: Any = None
     for i, bar in enumerate(bars):
@@ -170,8 +175,20 @@ def _validate_bars(bars: Sequence[Mapping[str, Any]], template: str) -> None:
         if template == "event" and bar["event"]:
             observed = bar.get("event_available_at")
             if observed:
-                decision = datetime.fromisoformat(str(bar["time_key"]))
+                key = str(bar["time_key"])
+                venue, zone_name = market_home(market.lower())
+                zone = ZoneInfo(zone_name)
+                decision = datetime.fromisoformat(key)
+                if len(key) == 10:
+                    close = get_calendar(venue).session_close_ms(decision.date())
+                    if close is None:
+                        raise ValueError(f"bar {i} has no trading session")
+                    decision = datetime.fromtimestamp(close / 1000, zone)
+                elif decision.tzinfo is None:
+                    decision = decision.replace(tzinfo=zone)
                 available = datetime.fromisoformat(str(observed))
+                if available.tzinfo is None:
+                    available = available.replace(tzinfo=zone)
                 if available > decision:
                     raise ValueError(f"bar {i} event not yet observable")
         if bar.get("closed") is False:
@@ -418,11 +435,11 @@ def run_backtest(
     if slippage_bps < 0 or impact_bps < 0:
         raise ValueError("slippage_bps and impact_bps must be >= 0")
     p = _merge_params(template, params)
-    _validate_bars(bars, template)
+    mk = _resolve_market(code, market)
+    _validate_bars(bars, template, mk)
     signal, exit_signal = _TEMPLATES[template]
     kind = "option" if template == "options_hedge" else "stock"
     multiplier = int(p["contract_multiplier"]) if kind == "option" else 1
-    mk = _resolve_market(code, market)
     lot = int(p["lot_size"])
     target_weight = float(p["target_weight"])
     min_hold = int(p["min_holding_bars"])
