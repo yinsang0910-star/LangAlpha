@@ -373,3 +373,53 @@ def test_regression_entry_does_not_depend_on_future_length():
     )
     with pytest.raises(ValueError, match="market"):
         run(bars, "trend", args, code="AAPL")
+
+
+@pytest.mark.parametrize(
+    "template,extra",
+    [
+        ("event", {"window_days": 1}),
+        ("orb", {"opening_minutes": 1}),
+        ("options_hedge", {"contract_multiplier": 50, "lookback": 1, "min_return": 0}),
+    ],
+)
+def test_new_templates_next_open(template, extra):
+    p = dict(
+        stop_loss=0.2,
+        take_profit=0.2,
+        max_holding_days=2,
+        target_weight=0.5,
+        lot_size=1,
+        min_holding_bars=1,
+        **extra,
+    )
+    bars = make_bars([10, 12, 13, 14])
+    for i, b in enumerate(bars):
+        b.update(time_key=f"2026-01-02T09:3{i}:00", event=i == 1)
+    trade = run(bars, template, p)["trades"][0]
+    assert trade["entry_time"] == bars[2]["time_key"]
+    assert trade["capital"] == trade["qty"] * 12 * extra.get("contract_multiplier", 1)
+    if template == "orb":
+        del bars[0]["low"]
+        with pytest.raises(ValueError, match="low"):
+            run(bars, template, p)
+
+
+def test_daily_event_uses_exchange_close():
+    bars = make_bars([10, 11, 12])
+    for i, b in enumerate(bars):
+        b["event"] = i == 0
+    bars[0]["event_available_at"] = "2026-01-02T08:00:00"
+    params = dict(
+        window_days=1,
+        stop_loss=0.1,
+        take_profit=0.1,
+        max_holding_days=2,
+        target_weight=0.5,
+        lot_size=1,
+        min_holding_bars=1,
+    )
+    assert run(bars, "event", params)["trades"][0]["entry_time"] == bars[1]["time_key"]
+    bars[0]["event_available_at"] = "2026-01-02T08:00:01+00:00"
+    with pytest.raises(ValueError, match="not yet observable"):
+        run(bars, "event", params)

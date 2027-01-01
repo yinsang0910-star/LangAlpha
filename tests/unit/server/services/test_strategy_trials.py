@@ -250,6 +250,8 @@ def trial_in(**overrides) -> dict:
 
 @pytest.fixture(autouse=True)
 def no_policies(monkeypatch):
+    original = service.propose_once
+    monkeypatch.setattr("src.server.services.strategy_trials.propose_once", AsyncMock())
     monkeypatch.setattr(
         "src.server.services.private_assets.active_policies",
         AsyncMock(return_value=[]),
@@ -259,6 +261,7 @@ def no_policies(monkeypatch):
         "src.server.services.paper_trials.linked_candidate",
         AsyncMock(return_value=None),
     )
+    return original
 
 
 @pytest.mark.asyncio
@@ -446,6 +449,7 @@ async def test_family_trials_and_policy_config_let_all_layers_pass_to_validated(
     )
     assert second["layers"]["L2"]["status"] == "pass", second["layers"]["L2"]
     assert second["verdict"]["overall"] == "pass"
+    assert service.propose_once.await_args.kwargs["kind"] == "strategy_version"
     assert second["verdict"]["passed"] is True
     assert second["verdict"]["insufficient_layers"] == []
     assert db.trials[other["id"]]["state"] == "validated"
@@ -880,3 +884,107 @@ async def test_failure_to_settle_does_not_overwrite_results_with_empty_failure()
         )
     db.finish_run.assert_awaited_once()
     assert db.finish_run.await_args.kwargs["metrics"]["daily_returns"]
+
+
+@pytest.mark.asyncio
+async def test_whole_family_sweep():
+    rows = await service.run_sweep(
+        OWNER,
+        trial_in(),
+        {"min_return": [0.01, 0.02]},
+        bars_provider=bars_provider,
+        db_module=FakeDb(),
+        config={},
+    )
+    assert len(rows) == 2
+    for row in rows:
+        assert row["metrics"]["parameter_versions"] == 2
+        assert not row["verdict"]["passed"]
+
+
+@pytest.mark.asyncio
+async def test_failed_sweep_keeps_all_runs():
+    db = FakeDb()
+    rows = await service.run_sweep(
+        OWNER,
+        trial_in(),
+        {"min_return": [0.01, 0.02], "lookback": [2, 4]},
+        bars_provider=lambda *_: [],
+        db_module=db,
+        config={},
+    )
+    assert len(rows) == 4 and all(r["status"] == "failed" for r in rows)
+    assert len({db.trials[r["trial_id"]]["family_id"] for r in rows}) == 1
+
+
+@pytest.mark.asyncio
+async def test_rotation_cannot_select_its_own_past(monkeypatch):
+    source = AsyncMock(
+        return_value={
+            "created_at": NOW,
+            "status": "done",
+            "items": [{"rank": 1, "code": "US.AAPL"}],
+        }
+    )
+    monkeypatch.setattr("src.server.database.rotation.get_run", source)
+    spec = trial_in()
+    del spec["symbols"]
+    with pytest.raises(service.TrialInvalid, match="precede"):
+        await service.run_sweep(
+            OWNER, spec, {"min_return": [0.01]}, rotation_id="late", db_module=FakeDb()
+        )
+
+
+@pytest.mark.asyncio
+async def test_sweep_proposal_dedup_and_paper_db(monkeypatch, no_policies):
+    from unittest.mock import MagicMock
+
+    db = FakeDb()
+    monkeypatch.setattr(service, "propose_once", no_policies)
+    conn = MagicMock()
+    cursor = AsyncMock()
+    existing = set()
+
+    async def execute(sql, args):
+        if sql.startswith("SELECT 1"):
+            cursor.fetchone.return_value = (1,) if args in existing else None
+            existing.add(args)
+        return cursor
+
+    conn.execute = execute
+    monkeypatch.setattr(
+        "src.server.database.pool.get_db_connection",
+        lambda: MagicMock(__aenter__=AsyncMock(return_value=conn)),
+    )
+    proposal = AsyncMock()
+    paper = AsyncMock(return_value={"id": "paper"})
+    monkeypatch.setattr("src.server.services.private_assets.create_proposal", proposal)
+    monkeypatch.setattr("src.server.services.paper_trials.create_trial", paper)
+    evaluate = service.evaluate_layers
+    monkeypatch.setattr(
+        service,
+        "evaluate_layers",
+        lambda candidate, config: evaluate(dict(candidate, paper=PAPER), config),
+    )
+    first = await service.create_trial(
+        OWNER, trial_in(benchmark="BENCH.HK"), db_module=db
+    )
+    await service.run_trial(
+        OWNER, first["id"], bars_provider, config=LOOSE_CONFIG, db_module=db
+    )
+    for _ in range(2):
+        rows = await service.run_sweep(
+            OWNER,
+            trial_in(benchmark="BENCH.HK"),
+            {"ma_window": [10], "lookback": [10]},
+            bars_provider=bars_provider,
+            db_module=db,
+            config=LOOSE_CONFIG,
+            paper_account_id=123,
+        )
+        passed = [r for r in rows if r["verdict"]["passed"]]
+        assert passed and all(r["paper_trial_id"] == "paper" for r in passed)
+    assert paper.await_args.kwargs["db_module"] is db
+    assert proposal.await_count == len(passed)
+    assert proposal.await_args.kwargs["kind"] == "strategy_version"
+    assert proposal.await_args.kwargs["created_by"] == "system"

@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import itertools
 import json
 import math
 import uuid
@@ -363,7 +364,7 @@ async def get_trial(
 
 
 async def _default_bars_provider(
-    symbol: str, start: str, end: str, *, as_of: datetime
+    symbol: str, start: str, end: str, *, as_of: datetime, intraday=False
 ) -> list[dict]:
     from mcp_servers.futu_opend import history_store
 
@@ -373,13 +374,29 @@ async def _default_bars_provider(
         if symbol.upper().startswith(market + ".")
         else f"{market}.{symbol.rsplit('.', 1)[0]}"
     )
+    if intraday:
+        rows = await asyncio.to_thread(
+            history_store.load_bars,
+            code,
+            start,
+            end,
+            ktype="K_1M",
+            autype="QFQ",
+            as_of=as_of,
+        )
+        return [dict(row, autype="QFQ") for row in rows]
     return await asyncio.to_thread(
         history_store.load_bars, code, start, end, as_of=as_of
     )
 
 
 async def _fetch_bars(
-    provider: BarsProvider, symbol: str, start: str, end: str, at: datetime
+    provider: BarsProvider,
+    symbol: str,
+    start: str,
+    end: str,
+    at: datetime,
+    intraday=False,
 ) -> list[dict]:
     market = _market_of(symbol)
     _, last = latest_closed(market, at)
@@ -387,7 +404,7 @@ async def _fetch_bars(
     if end < start:
         return []
     if provider is _default_bars_provider:
-        value = await provider(symbol, start, end, as_of=at)
+        value = await provider(symbol, start, end, as_of=at, intraday=intraday)
     else:
         value = await asyncio.to_thread(provider, symbol, start, end)
         if inspect.isawaitable(value):
@@ -570,6 +587,7 @@ async def run_trial(
     benchmark_by_market: Mapping[str, str] | None = None,
     as_of: datetime | None = None,
     db_module: Any | None = None,
+    _batch=None,
 ) -> dict[str, Any]:
     """Run one trial through the backtest and five-layer gates, storing the run.
 
@@ -623,7 +641,9 @@ async def run_trial(
         for symbol in sorted(symbols):
             market = _market_of(symbol)
             calendar, last = latest_closed(market, at)
-            bars = await _fetch_bars(provider, symbol, start, end, at)
+            bars = await _fetch_bars(
+                provider, symbol, start, end, at, trial["template"] == "orb"
+            )
             if not bars:
                 raise TrialInvalid(f"{symbol}: no closed bars by {at.isoformat()}")
             last_day = date.fromisoformat(str(bars[-1]["time_key"])[:10])
@@ -632,6 +652,8 @@ async def run_trial(
                 expected = calendar.previous_session(expected)
             adjusted &= _bars_adjusted(bars)
             days = [date.fromisoformat(str(bar["time_key"])[:10]) for bar in bars]
+            if trial["template"] == "orb":
+                days = list(dict.fromkeys(days))
             consistent &= (
                 last_day == expected
                 and calendar.previous_session(days[0]) < trial["start_date"]
@@ -703,11 +725,27 @@ async def run_trial(
                 else:
                     if bench not in benchmarks:
                         benchmarks[bench] = await _fetch_bars(
-                            provider, bench, start, end, at
+                            provider, bench, start, end, at, trial["template"] == "orb"
                         )
                     series = benchmarks[bench]
                 if not series:
                     raise ValueError("no closed benchmark series")
+                if trial["template"] == "orb":
+                    if not _bars_adjusted(series):
+                        raise ValueError("unadjusted benchmark")
+                    minute_prices = {str(b["time_key"]): b for b in series}
+                    if len(minute_prices) != len(series):
+                        raise ValueError("duplicate benchmark minute")
+                    for trade in result["trades"]:
+                        field = (
+                            "close" if trade["exit_reason"] == "end_of_data" else "open"
+                        )
+                        trade["benchmark_return"] = (
+                            minute_prices[str(trade["exit_time"])][field]
+                            / minute_prices[str(trade["entry_time"])]["open"]
+                            - 1
+                        )
+                    continue
                 if not _bars_adjusted(series) or len(
                     {str(x["time_key"])[:10] for x in series}
                 ) != len(series):
@@ -757,14 +795,6 @@ async def run_trial(
             if trial.get("family_id")
             else []
         )
-        versions = {row["version"]: row["daily"] for row in history}
-        versions[key] = daily
-        common = sorted(set(daily).intersection(*versions.values()))
-        metrics.update(
-            attempts=len(history) + 1,
-            common_days=common,
-            parameter_versions=len(versions),
-        )
         candidate = dict(
             id=tid,
             trades=trades,
@@ -777,8 +807,6 @@ async def run_trial(
                 future_fields=sorted(future_fields),
                 sources=sources,
             ),
-            trials=[[column[d] for d in common] for column in versions.values()],
-            strategy_returns=[daily[d] for d in common],
         )
         if paper is None and as_of is None:
             from src.server.services import paper_trials
@@ -795,7 +823,44 @@ async def run_trial(
             "effective_date": str(schedule.effective_date),
             "mode": "estimated",
         }
-        result = await asyncio.to_thread(evaluate_layers, candidate, gate_config)
+        item = (trial, run, metrics, candidate, history)
+        if _batch is not None:
+            _batch.append(item)
+            return run
+    except Exception as exc:
+        return await db.finish_run(
+            owner_id,
+            run["id"],
+            status="failed",
+            metrics={},
+            layers={},
+            verdict={},
+            error=f"{type(exc).__name__}: {exc}",
+            finished_at=_now(),
+        )
+    return await _evaluate(owner_id, db, item, [item], 1)
+
+
+async def _evaluate(owner_id, db, item, batch, attempts):
+    trial, run, metrics, candidate, history = item
+    try:
+        versions = {row["version"]: row["daily"] for row in history}
+        versions.update((m["version"], m["daily_returns"]) for _, _, m, _, _ in batch)
+        daily = metrics["daily_returns"]
+        common = sorted(set(daily).intersection(*versions.values()))
+        metrics.update(
+            attempts=len(history) + attempts,
+            common_days=common,
+            parameter_versions=len(versions),
+            failed_series=attempts - len(batch),
+        )
+        candidate.update(
+            trials=[[column[d] for d in common] for column in versions.values()],
+            strategy_returns=[daily[d] for d in common],
+        )
+        result = await asyncio.to_thread(
+            evaluate_layers, candidate, metrics["gate_config"]
+        )
         layers = _mark_layers(result)
         verdict = _verdict(layers)
         json.dumps([metrics, layers, verdict], allow_nan=False)
@@ -810,7 +875,7 @@ async def run_trial(
             error=f"{type(exc).__name__}: {exc}",
             finished_at=_now(),
         )
-    return await db.finish_run(
+    row = await db.finish_run(
         owner_id,
         run["id"],
         status="completed",
@@ -820,3 +885,142 @@ async def run_trial(
         error=None,
         finished_at=_now(),
     )
+
+    if verdict["passed"] is True:
+        try:
+            await propose_once(
+                owner_id,
+                kind="strategy_version",
+                title=trial["name"],
+                structured={
+                    k: trial[k]
+                    for k in (
+                        "template",
+                        "params",
+                        "symbols",
+                        "fee_config",
+                        "initial_capital",
+                        "slippage_bps",
+                        "impact_bps",
+                    )
+                },
+                scope={"family": trial["family_id"], "version": metrics["version"]},
+                evidence=[
+                    {
+                        "run_id": run["id"],
+                        "family_id": trial["family_id"],
+                        "version": metrics["version"],
+                    }
+                ],
+            )
+        except Exception as exc:
+            row["proposal_error"] = str(exc)
+    return row
+
+
+async def run_sweep(
+    owner_id,
+    trial,
+    grid,
+    *,
+    bars_provider=None,
+    config=None,
+    db_module=None,
+    paper_account_id=None,
+    rotation_id=None,
+):
+    if rotation_id is not None:
+        from src.server.database import rotation
+
+        source = await rotation.get_run(owner_id, rotation_id)
+        if not source or source["status"] != "done" or "symbols" in trial:
+            raise TrialInvalid("supply a completed rotation instead of symbols")
+        symbols = [item["code"] for item in source["items"] if item["rank"] is not None]
+        start = _parse_date(trial["start_date"], "start_date")
+        for symbol in symbols:
+            calendar, _ = latest_closed(_market_of(symbol), _now())
+            session = calendar.session_open_ms(start)
+            if session is None or session <= source["created_at"].timestamp() * 1000:
+                raise TrialInvalid("rotation must precede the first trial session")
+        trial = dict(trial, symbols=symbols)
+    if not grid or any(
+        not isinstance(values, list) or not values for values in grid.values()
+    ):
+        raise TrialInvalid("grid requires nonempty value lists")
+    db = db_module or _db()
+    specs = [
+        dict(
+            trial,
+            params={**trial.get("params", {}), **dict(zip(grid, values, strict=True))},
+        )
+        for values in itertools.product(*grid.values())
+    ]
+    for spec in specs:
+        validate_trial(spec)
+    batch = []
+    rows = []
+    at = _now()
+    gates = config if config is not None else await load_gate_config(owner_id, as_of=at)
+    for spec in specs:
+        stored = await create_trial(owner_id, spec, db_module=db)
+        rows.append(
+            await run_trial(
+                owner_id,
+                stored["id"],
+                bars_provider,
+                config=gates,
+                as_of=at,
+                db_module=db,
+                _batch=batch,
+            )
+        )
+    if rotation_id is not None:
+        for item in batch:
+            item[2]["rotation_id"] = rotation_id
+    by_id = {item[1]["id"]: item for item in batch}
+    for i, run in enumerate(rows):
+        if run["id"] in by_id:
+            rows[i] = await _evaluate(owner_id, db, by_id[run["id"]], batch, len(rows))
+    if paper_account_id is not None:
+        from src.server.services import paper_trials
+
+        for row in rows:
+            if row["status"] != "completed" or not all(
+                row["layers"][k]["passed"] for k in ("L0", "L1", "L2", "L3")
+            ):
+                continue
+            stored = by_id[row["id"]][0]
+            paper = await paper_trials.create_trial(
+                owner_id,
+                dict(
+                    name=stored["name"],
+                    template=stored["template"],
+                    params=stored["params"],
+                    symbols=stored["symbols"],
+                    account_id=str(paper_account_id),
+                    strategy_trial_id=stored["id"],
+                ),
+                db_module=db_module,
+            )
+            row["paper_trial_id"] = paper["id"]
+    return rows
+
+
+async def propose_once(owner_id, scope, **proposal):
+    """Serialize concurrent proposals for the same immutable evidence."""
+    from src.server.database.pool import get_db_connection
+    from src.server.services import private_assets
+
+    key = json.dumps([owner_id, scope], sort_keys=True)
+    async with get_db_connection() as conn, conn.transaction():
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (key,)
+        )
+        cur = await conn.execute(
+            "SELECT 1 FROM private_asset WHERE owner_id=%s AND scope=%s::jsonb AND created_by='system'",
+            (owner_id, json.dumps(scope)),
+        )
+        if not await cur.fetchone():
+            return await private_assets.create_proposal(
+                owner_id, created_by="system", scope=scope, **proposal
+            )

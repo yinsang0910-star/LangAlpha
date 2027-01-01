@@ -506,6 +506,12 @@ async def record_close(
     )
     if result is None:
         raise PaperTrialInvalid("position is not open")
+    # Autopilot owns the outer transaction. The daily job collects committed closes.
+    if conn is None:
+        try:
+            await review_due(owner_id, trial, db)
+        except Exception as exc:
+            result["trade"]["review_error"] = str(exc)
     return result["trade"]
 
 
@@ -538,6 +544,11 @@ async def set_state(
     return row
 
 
+def _eligible_close(trade):
+    note = str(trade.get("note") or "").lower()
+    return "[legacy_backfilled]" not in note and "legacy_close" not in note
+
+
 def build_candidate(
     positions: Sequence[Mapping[str, Any]],
     trades: Sequence[Mapping[str, Any]],
@@ -563,7 +574,7 @@ def build_candidate(
                 "new_risk": float(risk) if risk is not None else None,
             }
         )
-    closed = [float(trade["net_return"]) for trade in trades]
+    closed = [float(t["net_return"]) for t in trades if _eligible_close(t)]
     return {
         "open_positions": open_positions,
         "closed_trades": closed,
@@ -591,3 +602,41 @@ async def linked_candidate(
     )
     trades = await db.list_trades(owner_id, trial["id"])
     return build_candidate(positions, trades)
+
+
+async def review_due(owner_id, trial, db):
+    from src.server.services import strategy_trials
+
+    count = trial["params"].get("min_closed_trades")
+    if count is None:
+        count = (
+            (await strategy_trials.load_gate_config(owner_id))
+            .get("L4", {})
+            .get("min_closed_trades")
+        )
+    if type(count) is not int or count <= 0:
+        return
+    trades = [
+        t for t in await db.list_trades(owner_id, trial["id"]) if _eligible_close(t)
+    ]
+    if len(trades) < count:
+        return
+    trades = trades[:count]
+    summaries = {}
+    for market in sorted({t["market"] for t in trades}):
+        group = [t for t in trades if t["market"] == market]
+        summaries[market] = {
+            **compute_summary(group),
+            "total_fees": sum(float(t["fees"]) for t in group),
+        }
+    created = await strategy_trials.propose_once(
+        owner_id,
+        {"paper_trial": trial["id"], "closed_count": count},
+        kind="review_case",
+        title=f"{trial['name']} · {count} 笔模拟平仓",
+        body="按市场复核手续费与净期望，再决定是否继续试验。",
+        structured={"markets": summaries},
+        evidence=[{"paper_trade": t["id"]} for t in trades],
+    )
+    if created and trial.get("strategy_trial_id"):
+        await strategy_trials.run_trial(owner_id, trial["strategy_trial_id"])
