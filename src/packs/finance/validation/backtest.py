@@ -39,6 +39,10 @@ is refused, never filled with a developer-chosen threshold.
   ``take_profit`` (close return >= ``take_profit``), ``time_exit`` (held bars >=
   ``max_holding_days``).
 
+``orb`` uses completed one-minute bars from the HK/US regular open.
+``event`` consumes an observed boolean event flag on each bar.
+``options_hedge`` uses long put premium bars and contract quantities.
+
 The caller supplies provenance, matched per-trade benchmark returns, family and
 paper records. Depth is observed at the fill, never inferred from daily volume.
 """
@@ -92,6 +96,18 @@ TEMPLATE_PARAMS: dict[str, frozenset[str]] = {
 }
 
 
+_RISK = TEMPLATE_PARAMS["breakout"] - {
+    "breakout_window",
+    "volume_window",
+    "volume_ratio",
+}
+TEMPLATE_PARAMS.update(
+    orb=_RISK | {"opening_minutes"},
+    event=_RISK | {"window_days"},
+    options_hedge=_RISK | {"contract_multiplier", "lookback", "min_return"},
+)
+
+
 def _merge_params(template: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
     if template not in TEMPLATE_PARAMS:
         raise ValueError(
@@ -118,6 +134,9 @@ def _merge_params(template: str, params: Mapping[str, Any] | None) -> dict[str, 
         ):
             raise ValueError(f"param {key!r} must be finite")
     for key in (
+        "opening_minutes",
+        "window_days",
+        "contract_multiplier",
         "ma_window",
         "lookback",
         "stale_days",
@@ -132,17 +151,34 @@ def _merge_params(template: str, params: Mapping[str, Any] | None) -> dict[str, 
     return merged
 
 
-def _validate_bars(bars: Sequence[Mapping[str, Any]], need_high: bool) -> None:
+def _validate_bars(bars: Sequence[Mapping[str, Any]], template: str) -> None:
+    need_high = template in ("breakout", "orb")
     prev: Any = None
     for i, bar in enumerate(bars):
         for key in ("time_key", "open", "close"):
             if key not in bar:
                 raise ValueError(f"bar {i} missing {key!r}")
         if need_high and ("high" not in bar or "volume" not in bar):
-            raise ValueError(f"bar {i} missing 'high'/'volume' required by breakout")
-        for key in (
-            ("open", "close", "high", "volume") if need_high else ("open", "close")
-        ):
+            raise ValueError(f"bar {i} missing 'high'/'volume' required by {template}")
+        keys = ["open", "close"]
+        if need_high:
+            keys.extend(["high", "volume"])
+        if template == "orb":
+            keys.append("low")
+        if template == "event" and not isinstance(bar.get("event"), bool):
+            raise ValueError(f"bar {i} requires observed event flag")
+        if template == "event" and bar["event"]:
+            observed = bar.get("event_available_at")
+            if observed:
+                decision = datetime.fromisoformat(str(bar["time_key"]))
+                available = datetime.fromisoformat(str(observed))
+                if available > decision:
+                    raise ValueError(f"bar {i} event not yet observable")
+        if bar.get("closed") is False:
+            raise ValueError(f"bar {i} incomplete")
+        for key in keys:
+            if key not in bar:
+                raise ValueError(f"bar {i} missing {key}")
             value = bar[key]
             if (
                 isinstance(value, bool)
@@ -152,6 +188,13 @@ def _validate_bars(bars: Sequence[Mapping[str, Any]], need_high: bool) -> None:
                 or (key != "volume" and value == 0)
             ):
                 raise ValueError(f"bar {i} invalid {key}")
+        if template == "orb" and not (
+            bar["low"]
+            <= min(bar["open"], bar["close"])
+            <= max(bar["open"], bar["close"])
+            <= bar["high"]
+        ):
+            raise ValueError(f"bar {i} invalid high/low")
         if i and not bar["time_key"] > prev:
             raise ValueError(
                 f"time_key must be strictly increasing at bar {i}: "
@@ -192,20 +235,23 @@ def _side_costs(
     qty: int,
     slippage_bps: float,
     impact_bps: float,
+    kind: str,
+    multiplier: int,
 ) -> tuple[float, float, float]:
     """Return (fee, slippage, impact) in currency for one side / 单边成本."""
     fee = float(
         compute_fee(
             schedule,
             market=market,
-            instrument="stock",
+            instrument=kind,
+            multiplier=multiplier,
             side=side,
             price=price,
             quantity=qty,
             mode=FeeMode.ESTIMATED,
         ).total
     )
-    notional = price * qty
+    notional = price * qty * multiplier
     return (
         fee,
         notional * slippage_bps / 1e4,
@@ -267,6 +313,7 @@ def _exit_breakout(
     bars: Sequence[Mapping[str, Any]],
     t: int,
     entry_price: float,
+    peak: float,
     held_bars: int,
     p: Mapping[str, Any],
 ) -> str | None:
@@ -278,6 +325,55 @@ def _exit_breakout(
     if held_bars >= int(p["max_holding_days"]):
         return "time_exit"
     return None
+
+
+def _signal_orb(bars, t, p):
+    # Exchange-local one-minute bars labelled by start time.
+    now = datetime.fromisoformat(str(bars[t]["time_key"]))
+    start = now.replace(hour=9, minute=30, second=0, microsecond=0)
+    elapsed = int((now - start).total_seconds() // 60)
+    n = int(p["opening_minutes"])
+    if len(str(bars[t]["time_key"])) <= 10:
+        raise ValueError("orb requires intraday time_key")
+    if elapsed < n:
+        return False
+    first = t
+    while first and str(bars[first - 1]["time_key"])[:10] == str(now.date()):
+        first -= 1
+    opening = bars[first : min(first + n, t)]
+    if len(opening) != n or any(
+        (datetime.fromisoformat(str(b["time_key"])) - start).total_seconds() != i * 60
+        for i, b in enumerate(opening)
+    ):
+        raise ValueError("missing opening minute bars")
+    return bars[t]["volume"] > 0 and bars[t]["close"] > max(b["high"] for b in opening)
+
+
+def _signal_event(bars, t, p):
+    today = date.fromisoformat(str(bars[t]["time_key"])[:10])
+    for i in range(t, -1, -1):
+        if (today - date.fromisoformat(str(bars[i]["time_key"])[:10])).days >= p[
+            "window_days"
+        ]:
+            break
+        if bars[i]["event"]:
+            return True
+    return False
+
+
+def _signal_put(bars, t, p):
+    # Long protective put, measured on its premium series.
+    n = int(p["lookback"])
+    return t >= n and bars[t]["close"] / bars[t - n]["close"] - 1 > p["min_return"]
+
+
+_TEMPLATES = {
+    "trend": (_signal_trend, _exit_trend),
+    "breakout": (_signal_breakout, _exit_breakout),
+    "orb": (_signal_orb, _exit_breakout),
+    "event": (_signal_event, _exit_breakout),
+    "options_hedge": (_signal_put, _exit_breakout),
+}
 
 
 def _iso_time(value: Any) -> str | None:
@@ -322,7 +418,10 @@ def run_backtest(
     if slippage_bps < 0 or impact_bps < 0:
         raise ValueError("slippage_bps and impact_bps must be >= 0")
     p = _merge_params(template, params)
-    _validate_bars(bars, need_high=template == "breakout")
+    _validate_bars(bars, template)
+    signal, exit_signal = _TEMPLATES[template]
+    kind = "option" if template == "options_hedge" else "stock"
+    multiplier = int(p["contract_multiplier"]) if kind == "option" else 1
     mk = _resolve_market(code, market)
     lot = int(p["lot_size"])
     target_weight = float(p["target_weight"])
@@ -341,13 +440,21 @@ def run_backtest(
         assert holding is not None
         qty = holding["qty"]
         fee, slip, imp = _side_costs(
-            fee_schedule, mk, "sell", price, qty, slippage_bps, impact_bps
+            fee_schedule,
+            mk,
+            "sell",
+            price,
+            qty,
+            slippage_bps,
+            impact_bps,
+            kind,
+            multiplier,
         )
         exit_cost = fee + slip + imp
-        cash += price * qty - exit_cost
+        cash += price * qty * multiplier - exit_cost
         entry_price = holding["entry_price"]
-        capital = qty * entry_price
-        cashflow = qty * (price - entry_price)
+        capital = qty * entry_price * multiplier
+        cashflow = qty * multiplier * (price - entry_price)
         fees = holding["fees"] + fee
         slippage = holding["slippage"] + slip
         impact = holding["impact"] + imp
@@ -366,6 +473,8 @@ def run_backtest(
                 "entry_price": entry_price,
                 "exit_price": price,
                 "qty": qty,
+                "instrument": kind,
+                "contract_multiplier": multiplier,
                 "fees": fees,
                 "fee_source": FeeMode.ESTIMATED.value,
                 "slippage": slippage,
@@ -402,8 +511,18 @@ def run_backtest(
         # 2) fill yesterday's entry at today's open
         if pending_entry:
             pending_entry = False
-            if holding is None:
-                qty = int(math.floor(cash * min(1, target_weight) / open_ / lot)) * lot
+            if holding is None and (
+                template != "orb"
+                or str(bar["time_key"])[:10] == str(bars[t - 1]["time_key"])[:10]
+            ):
+                qty = (
+                    int(
+                        math.floor(
+                            cash * min(1, target_weight) / open_ / multiplier / lot
+                        )
+                    )
+                    * lot
+                )
                 while qty > 0:
                     fee, slip, imp = _side_costs(
                         fee_schedule,
@@ -413,15 +532,19 @@ def run_backtest(
                         qty,
                         slippage_bps,
                         impact_bps,
+                        kind,
+                        multiplier,
                     )
                     entry_cost = fee + slip + imp
-                    if open_ * qty + entry_cost <= cash:
-                        cash -= open_ * qty + entry_cost
+                    if open_ * qty * multiplier + entry_cost <= cash:
+                        cash -= open_ * qty * multiplier + entry_cost
                         holding = {
                             "entry_idx": t,
                             "entry_time": bar["time_key"],
                             "entry_price": open_,
                             "qty": qty,
+                            "instrument": kind,
+                            "contract_multiplier": multiplier,
                             "peak": open_,
                             "fees": fee,
                             "slippage": slip,
@@ -442,34 +565,14 @@ def run_backtest(
             completed = t - holding["entry_idx"]
             held_bars = completed + 1  # after the next-open fill
             if pending_exit is None and held_bars >= min_hold:
-                if template == "trend":
-                    pending_exit = _exit_trend(
-                        bars,
-                        t,
-                        holding["entry_price"],
-                        holding["peak"],
-                        held_bars,
-                        p,
-                    )
-                else:
-                    pending_exit = _exit_breakout(
-                        bars,
-                        t,
-                        holding["entry_price"],
-                        held_bars,
-                        p,
-                    )
-        elif pending_exit is None:
-            signal = (
-                _signal_trend(bars, t, p)
-                if template == "trend"
-                else _signal_breakout(bars, t, p)
-            )
-            if signal:
-                pending_entry = True
+                pending_exit = exit_signal(
+                    bars, t, holding["entry_price"], holding["peak"], held_bars, p
+                )
+        elif pending_exit is None and signal(bars, t, p):
+            pending_entry = True
 
         equity_curve[bar["time_key"]] = (
-            cash + holding["qty"] * close if holding is not None else cash
+            cash + holding["qty"] * close * multiplier if holding is not None else cash
         )
 
     final_equity = next(reversed(equity_curve.values()), cash)

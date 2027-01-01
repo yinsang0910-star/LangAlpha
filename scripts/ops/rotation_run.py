@@ -33,11 +33,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from mcp_servers.futu_opend.adapter import (  # noqa: E402
     FutuAdapterError,
-    FutuOpenD,
     OpenDConfig,
 )
 from scripts.ops._db import build_db_uri, point_app_pool_at  # noqa: E402
-from scripts.ops.aodink_market import fetch_daily_bars, fetch_snapshots  # noqa: E402
+from scripts.ops.aodink_market import ScreeningOpenD, fetch_daily_bars, fetch_snapshots  # noqa: E402
 from src.server.services.rotation import RotationError  # noqa: E402
 
 TOP_RANKED = 10
@@ -68,9 +67,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--owner-id", required=True, help="owner user id (explicit for operators)"
     )
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--screens", help="JSON by market: account_id, filter_list, plate_code, num"
+    )
+    source.add_argument(
         "--symbols",
-        required=True,
         type=_codes,
         help="comma-separated Futu codes, e.g. HK.00700,US.AAPL",
     )
@@ -159,8 +161,34 @@ async def run(args: argparse.Namespace, adapter: Any | None = None) -> int:
             f"{args.as_of}: historical snapshot unavailable, not comparable with current quotes"
         )
     config = _load_config(args.config) if args.config else None
-    api = adapter or FutuOpenD(OpenDConfig.from_env())
-    snapshots = await asyncio.to_thread(fetch_snapshots, args.symbols, api)
+    api = adapter or ScreeningOpenD(OpenDConfig.from_env())
+    if getattr(args, "screens", None):
+        from src.server.services.market_universe import discover
+
+        screens = _load_config(args.screens)
+        held = set(args.current)
+        for market, screen in screens.items():
+            if market not in ("HK", "US"):
+                raise ValueError("unsupported market")
+            if "account_id" in screen:
+                positions = await asyncio.to_thread(
+                    api.positions, screen["account_id"], "SIMULATE", market
+                )
+                held.update(
+                    p["code"]
+                    for p in positions
+                    if float(p["qty"]) and p["code"].startswith(market + ".")
+                )
+        args.current = sorted(held)
+        args.symbols, snapshots, errors = await asyncio.to_thread(
+            discover, api, screens, held
+        )
+        for market, error in errors.items():
+            print(f"{market}: {error}", file=sys.stderr)
+        if not snapshots or held.difference(args.symbols):
+            raise ValueError("missing candidate or held snapshots")
+    else:
+        snapshots = await asyncio.to_thread(fetch_snapshots, args.symbols, api)
     at = datetime.now(UTC)
     app_pool = db_pool.get_or_create_pool()
     await app_pool.open()

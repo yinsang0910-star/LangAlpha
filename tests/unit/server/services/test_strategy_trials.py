@@ -250,6 +250,7 @@ def trial_in(**overrides) -> dict:
 
 @pytest.fixture(autouse=True)
 def no_policies(monkeypatch):
+    monkeypatch.setattr("src.server.services.strategy_trials.propose_once", AsyncMock())
     monkeypatch.setattr(
         "src.server.services.private_assets.active_policies",
         AsyncMock(return_value=[]),
@@ -446,6 +447,7 @@ async def test_family_trials_and_policy_config_let_all_layers_pass_to_validated(
     )
     assert second["layers"]["L2"]["status"] == "pass", second["layers"]["L2"]
     assert second["verdict"]["overall"] == "pass"
+    assert service.propose_once.await_args.kwargs["kind"] == "strategy_version"
     assert second["verdict"]["passed"] is True
     assert second["verdict"]["insufficient_layers"] == []
     assert db.trials[other["id"]]["state"] == "validated"
@@ -880,3 +882,52 @@ async def test_failure_to_settle_does_not_overwrite_results_with_empty_failure()
         )
     db.finish_run.assert_awaited_once()
     assert db.finish_run.await_args.kwargs["metrics"]["daily_returns"]
+
+
+@pytest.mark.asyncio
+async def test_whole_family_sweep():
+    rows = await service.run_sweep(
+        OWNER,
+        trial_in(),
+        {"min_return": [0.01, 0.02]},
+        bars_provider=bars_provider,
+        db_module=FakeDb(),
+        config={},
+    )
+    assert len(rows) == 2
+    for row in rows:
+        assert row["metrics"]["parameter_versions"] == 2
+        assert not row["verdict"]["passed"]
+
+
+@pytest.mark.asyncio
+async def test_failed_sweep_keeps_all_runs():
+    db = FakeDb()
+    rows = await service.run_sweep(
+        OWNER,
+        trial_in(),
+        {"min_return": [0.01, 0.02], "lookback": [2, 4]},
+        bars_provider=lambda *_: [],
+        db_module=db,
+        config={},
+    )
+    assert len(rows) == 4 and all(r["status"] == "failed" for r in rows)
+    assert len({db.trials[r["trial_id"]]["family_id"] for r in rows}) == 1
+
+
+@pytest.mark.asyncio
+async def test_rotation_cannot_select_its_own_past(monkeypatch):
+    source = AsyncMock(
+        return_value={
+            "created_at": NOW,
+            "status": "done",
+            "items": [{"rank": 1, "code": "US.AAPL"}],
+        }
+    )
+    monkeypatch.setattr("src.server.database.rotation.get_run", source)
+    spec = trial_in()
+    del spec["symbols"]
+    with pytest.raises(service.TrialInvalid, match="precede"):
+        await service.run_sweep(
+            OWNER, spec, {"min_return": [0.01]}, rotation_id="late", db_module=FakeDb()
+        )

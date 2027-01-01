@@ -175,3 +175,19 @@ def fetch_snapshots(
             }
         )
     return snapshots
+
+
+class ScreeningOpenD(FutuOpenD):
+    def _settle(self, result):
+        payload = self._settle_payload(result)
+        # get_stock_filter returns (last_page, all_count, FilterStockData[]).
+        if (
+            isinstance(payload, tuple)
+            and len(payload) == 3
+            and isinstance(payload[0], bool)
+        ):
+            return [
+                dict(code=stock.stock_code, last_page=payload[0])
+                for stock in payload[2]
+            ]
+        return super()._settle(result)

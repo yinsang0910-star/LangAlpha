@@ -162,6 +162,7 @@ FINANCE_PATHS = (
     "server/services/brokerage_tool_overlays.py",
     "server/services/brokerages.py",
     "server/services/cache/",
+    "server/services/daily_review.py",
     "server/services/egress/order_ledger.py",
     "server/services/insight_service.py",
     "server/services/market_data_feed.py",

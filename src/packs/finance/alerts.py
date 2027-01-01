@@ -7,7 +7,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from src.packs.finance.database.market_targets import HOOK_TYPE, MARKET_TARGET_OWED_SQL, ordering_key
+from src.packs.finance.database.market_targets import (
+    HOOK_TYPE,
+    MARKET_TARGET_OWED_SQL,
+    ordering_key,
+)
 from src.server.pack_api.alerts import OutboxAlert
 
 
@@ -26,6 +30,11 @@ async def _stamp(jobs: list[dict], run_id: str) -> Any:
 
 
 def alerts() -> Mapping[str, OutboxAlert]:
+    from src.server.pack_api.outbox_jobs import register_hook_executor
+
+    from src.server.services.daily_review import deliver_notice
+
+    register_hook_executor("daily_review", deliver_notice)
     return {
         HOOK_TYPE: OutboxAlert(
             MARKET_TARGET_OWED_SQL, ordering_key, offer=_offer, stamp=_stamp
