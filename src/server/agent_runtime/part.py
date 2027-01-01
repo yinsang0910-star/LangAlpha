@@ -105,6 +105,18 @@ def _tool_sets(build: ToolBuild) -> tuple[ToolSet, ...]:
         get_private_asset,
         propose_private_asset,
     )
+    private_assets = ToolSet(
+        name="private_assets",
+        tools=private_asset_tools,
+        free_of_computer=tuple(tool.name for tool in private_asset_tools),
+        saves_nothing=tuple(
+            tool.name
+            for tool in private_asset_tools
+            if tool.name != "propose_private_asset"
+        ),
+    )
+    if build.sandbox is None:
+        return (private_assets,) if build.own_data else ()
     sets: list[ToolSet] = [
         # A service the agent runs on the computer, and an HTML view inline
         # in the chat. Both read the computer, so neither skips the gate.
@@ -123,16 +135,7 @@ def _tool_sets(build: ToolBuild) -> tuple[ToolSet, ...]:
         # The owner's approved rules, read-only search/get plus a candidate
         # proposal; all run on the server, none touches the computer. Reads
         # are allowed on a turn that saves nothing; a proposal writes a row.
-        ToolSet(
-            name="private_assets",
-            tools=private_asset_tools,
-            free_of_computer=tuple(tool.name for tool in private_asset_tools),
-            saves_nothing=tuple(
-                tool.name
-                for tool in private_asset_tools
-                if tool.name != "propose_private_asset"
-            ),
-        ),
+        private_assets,
     ]
     # Messaging the user (send_message), present only when a channel gateway
     # is configured. Never without the sender's own data: the tool acts as

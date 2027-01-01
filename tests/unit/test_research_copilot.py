@@ -1,0 +1,188 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+
+@pytest.mark.asyncio
+async def test_windows_research_without_docker(monkeypatch):
+    from src.server.services.setup_settings import step
+    from src.server.handlers.chat.computer_acquire import acquire_session, research_only
+    from src.server.database import workspace
+    from harness.config import core
+
+    monkeypatch.setattr(
+        core,
+        "kind_availability",
+        AsyncMock(return_value={"docker": "daemon_unreachable"}),
+    )
+    monkeypatch.setattr(
+        core, "research_mode", lambda p, error, env: p == "docker" and bool(error)
+    )
+    deployment = SimpleNamespace(sandbox=SimpleNamespace(provider="docker"))
+    identity = AsyncMock(return_value={"computer_kind": "ssh"})
+    monkeypatch.setattr(workspace, "get_workspace_identity", identity)
+    assert not await research_only(deployment, "w", needs_startup=True)
+    identity.return_value = {"computer_kind": "docker"}
+    assert await research_only(deployment, "w", needs_startup=True)
+
+    monkeypatch.setattr(
+        step,
+        "kind_availability",
+        AsyncMock(
+            return_value={
+                "docker": "daemon_unreachable",
+                "local": "not_offered",
+                "daytona": "no_key",
+                "e2b": "no_key",
+            }
+        ),
+    )
+    status = await step._sandbox_status({}, {"SANDBOX_PROVIDER": "none"})
+    assert status["pure_research"] and not status["code_available"]
+    config = SimpleNamespace(mcp=SimpleNamespace(servers=[]))
+    config.to_core_config = lambda: config
+    sessions = [
+        s
+        async for s in acquire_session(
+            None,
+            None,
+            thread_id="t",
+            run_id="r",
+            workspace_id="w",
+            runs_in="w",
+            user_id="u",
+            needs_startup=True,
+            skills_signature=None,
+            shared=False,
+            research_config=config,
+        )
+    ]
+    assert len(sessions) == 1 and sessions[0].sandbox is None
+
+
+@pytest.mark.asyncio
+async def test_context_owner_and_usage(monkeypatch):
+    from src.packs.finance.tools.trading_context import get_trading_context
+    from src.server.services import (
+        autopilot,
+        ledger,
+        paper_trials,
+        private_assets,
+        rotation,
+        strategy_trials,
+    )
+
+    assert not get_trading_context.tool_call_schema.model_json_schema()["properties"]
+    for service, names in [
+        (autopilot, ("list_runs", "list_orders")),
+        (rotation, ("list_runs",)),
+        (strategy_trials, ("list_trials",)),
+        (paper_trials, ("list_trials",)),
+        (ledger, ("list_findings", "list_accounts")),
+    ]:
+        for name in names:
+            monkeypatch.setattr(service, name, AsyncMock(return_value=[]))
+    monkeypatch.setattr(autopilot, "load_configs", AsyncMock(return_value=([], [])))
+    ledger.list_accounts.return_value = [
+        {"acc_id": 1, "trd_env": "REAL"},
+        {"acc_id": 2, "trd_env": "SIMULATE", "raw": "private broker response"},
+    ]
+    monkeypatch.setattr(
+        ledger, "latest_snapshot", AsyncMock(return_value={"snapshot_id": 7})
+    )
+    monkeypatch.setattr(
+        ledger, "latest_positions", AsyncMock(return_value=(7, [{"code": "US.AAPL"}]))
+    )
+    monkeypatch.setattr(ledger, "list_orders", AsyncMock(return_value=[]))
+    asset = {
+        "asset_id": "a",
+        "version": {"version_no": 2, "title": "rule"},
+        "kind": "policy",
+    }
+    monkeypatch.setattr(
+        private_assets, "active_policies", AsyncMock(return_value=[asset, asset])
+    )
+    monkeypatch.setattr(private_assets, "record_usage", AsyncMock())
+    result = await get_trading_context.ainvoke(
+        {}, config={"configurable": {"user_id": "u", "thread_id": "t"}}
+    )
+    assert "rule" in result and "US.AAPL" in result
+    assert "REAL" not in result and "private broker response" not in result
+    ledger.latest_positions.assert_awaited_once_with("u", 2, "SIMULATE")
+    ledger.list_accounts.assert_awaited_once_with("u")
+    private_assets.record_usage.assert_awaited_once_with(
+        "u", "a", version_no=2, used_by="thread:t"
+    )
+
+
+@pytest.mark.asyncio
+async def test_research_graph_chats_without_computer():
+    from langchain_core.language_models.fake_chat_models import (
+        FakeMessagesListChatModel,
+    )
+    from langchain_core.messages import AIMessage
+    from src.server.services.agent_build import build_agent_graph_with_session
+
+    bound = []
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            bound.extend(t.name for t in tools)
+            return self
+
+    model = Model(responses=[AIMessage(content="研究就绪")])
+    config = SimpleNamespace(
+        feature_enabled=lambda _: False, get_llm_client=lambda: model
+    )
+    from harness.core.session import Session
+
+    session = Session("w", SimpleNamespace(mcp=SimpleNamespace(servers=[])))
+    session.pure_research = True
+    graph = await build_agent_graph_with_session(session, config)
+    result = await graph.ainvoke({"messages": [("user", "你好")]})
+    assert result["messages"][-1].content == "研究就绪"
+    assert "get_private_asset" in bound
+    assert not {"ExecuteCode", "execute_code", "read_file", "write_file"}.intersection(
+        bound
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", [None, "openai"])
+async def test_missing_model_guidance_and_sole_key(monkeypatch, provider):
+    from contextlib import nullcontext
+    from fastapi import HTTPException
+    from src.config import settings
+    from src.server.services import thread_agent
+    from src.server.services.llm import config
+
+    monkeypatch.setattr(settings, "HOST_MODE", "oss")
+    monkeypatch.setattr(
+        config, "deployment_key", lambda p: "configured" if p == provider else None
+    )
+
+    async def resolve(base, user, name, *args, **kwargs):
+        if name:
+            return name
+        raise ValueError(
+            "No model configured. Set llm in agent_config.yaml or select a model in Settings."
+        )
+
+    monkeypatch.setattr(config, "resolve_llm_config", resolve)
+    resolver = thread_agent.thread_resolver(
+        "u",
+        "t",
+        SimpleNamespace(workspace_id="w", role="analyst"),
+        identity=None,
+        thread={},
+        is_byok=False,
+        bot=SimpleNamespace(scope=SimpleNamespace(bound=nullcontext)),
+    )
+    if provider:
+        assert await resolver(None)
+    else:
+        with pytest.raises(HTTPException) as error:
+            await resolver(None)
+        assert error.value.status_code == 400
+        assert "密钥" in error.value.detail["message"]

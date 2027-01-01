@@ -137,6 +137,7 @@ async def test_middleware_injects_relevant_active_asset_once_per_message(
     # Same message again (after a tool result or another model call): no repeat.
     state = {"messages": [message, row]}
     assert await mw.abefore_model(state, None) is None
+    assert len(fake.usages) == 1
     # A new user message triggers a fresh lookup.
     new_state = {
         "messages": [message, row, HumanMessage(content="再查 stop loss 风控")]

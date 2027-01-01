@@ -160,6 +160,7 @@ from .run_stream_reader import stream_from_log
 from .computer_acquire import (
     StoppedAwaitingComputer,
     acquire_session,
+    research_only,
     close_stopped_while_acquiring,
 )
 from .detached import fire_and_forget as _fire_and_forget
@@ -414,6 +415,8 @@ async def astream_agent_workflow(
             # on the owning response's metadata at finalize.
             workspace_manager = WorkspaceManager.get_instance()
             needs_startup = not workspace_manager.has_ready_session(runs_in)
+            turn_config = config or runtime.agent_config
+            research = await research_only(turn_config, runs_in, needs_startup=needs_startup)
             # When the workspace a running LocalRunExecution for this thread
             # works in was evicted/restarted, it holds a stale sandbox reference;
             # cancel it first so admission/steering routes against live state
@@ -422,7 +425,7 @@ async def astream_agent_workflow(
             # would: a Home turn in the stand-in lives on when Home comes back.
             await manager.cancel_stale_workflow(
                 thread_id,
-                is_stale=lambda ws: not workspace_manager.has_ready_session(ws),
+                is_stale=lambda ws: not research and not workspace_manager.has_ready_session(ws),
             )
             from src.server.services.thread_mutation import ThreadMutationRunner
 
@@ -910,6 +913,7 @@ async def astream_agent_workflow(
                 runs_in=runs_in,
                 user_id=user_id,
                 needs_startup=needs_startup,
+                research_config=config if research else None,
                 skills_signature=config.skills_signature,
                 shared=identity.shared,
             )
@@ -929,7 +933,7 @@ async def astream_agent_workflow(
 
         _mark_phase("session")
 
-        if route.role == "chief_of_staff":
+        if session.sandbox and route.role == "chief_of_staff":
             # Home is often the workspace whose turn recreated the sandbox,
             # and its agent reads and edits the other workspaces' folders.
             await workspace_manager.restore_sibling_folders(session, runs_in)
@@ -1278,6 +1282,7 @@ async def astream_agent_workflow(
         # lands on ExecutionInfo.run_id and CheckpointMetadata.run_id so
         # LangSmith / checkpoint inspection can correlate by this UUID.
         graph_config["run_id"] = run_id
+        graph_config["configurable"]["__private_asset_reads"] = set()
         if handoff_brief is not None:
             graph_config["configurable"][BRIEF_CONFIG_KEY] = handoff_brief
         if inputs.bot is not None and inputs.bot.hands_to:

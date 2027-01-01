@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from harness.agent import parts
-from harness.agent.agent import AgentBuilder, AgentRole
+from harness.agent.agent import AgentBuilder, AgentRole, MainAgentState, direct_tool_middleware
 from harness.agent.graph import fetch_user_data_counts
 from harness.agent.middleware.compaction.window import WindowCoverage
 from harness.agent.middleware.runtime_context import TurnContext
@@ -323,6 +323,73 @@ async def build_agent_graph_with_session(
         workspace_id = project.workspace_id if project else ""
         logger.debug(f"Building agent graph with session for workspace: {workspace_id}")
 
+        if (
+            isinstance(session, Session)
+            and session.sandbox is None
+            and getattr(session, "pure_research", False)
+        ):
+            from langchain.agents import create_agent
+            from harness.agent.subagents.ceiling import sets_off
+            from src.server.agent_runtime.private_assets import (
+                PrivateAssetsContextMiddleware,
+            )
+
+            tools = []
+            middleware = []
+            for part in parts.installed():
+                if not part.tool_sets:
+                    continue
+                build = parts.ToolBuild(
+                    feature_enabled=config.feature_enabled,
+                    filesystem_backend=None,
+                    role=role,
+                    own_data=own_data,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    computers=None,
+                    tasks=background_registry,
+                    wakeups=False,
+                    sandbox=None,
+                    workspace_id=workspace_id,
+                    on_signed_url=None,
+                    inputs=(part_inputs or {}).get(part.name),
+                )
+                for group in part.tool_sets(build):
+                    if group.name in sets_off(tool_ceiling) or group.skill:
+                        continue
+                    allowed = set(group.free_of_computer)
+                    if tool_ceiling and tool_ceiling.saves_nothing:
+                        allowed.intersection_update(group.saves_nothing)
+                    tools.extend(t for t in group.tools if t.name in allowed)
+                    if group.name == "private_assets" and allowed:
+                        middleware.append(PrivateAssetsContextMiddleware())
+            if (
+                direct_mcp
+                and direct_mcp.tools
+                and not (tool_ceiling and tool_ceiling.saves_nothing)
+            ):
+                guards = [
+                    guard
+                    for part in parts.installed()
+                    if part.direct_tool_guards
+                    for guard in part.direct_tool_guards(
+                        parts.DirectToolBuild(
+                            tools=tuple(direct_mcp.tools),
+                            inputs=(part_inputs or {}).get(part.name),
+                        )
+                    )
+                ]
+                middleware.extend(direct_tool_middleware(direct_mcp, guards))
+                tools.extend(direct_mcp.tools)
+            return create_agent(
+                await asyncio.to_thread(config.get_llm_client),
+                tools=tools,
+                system_prompt="当前为纯投研会话。用可用工具核实数据并注明时间。代码执行、文件系统和容器工具不可用，需要时请说明应先配置代码沙箱。",
+                middleware=middleware,
+                checkpointer=checkpointer,
+                store=store,
+                state_schema=MainAgentState,
+            )
         if not session.sandbox or not mcp_registry:
             raise RuntimeError(
                 f"Session for workspace {workspace_id} is not properly initialized"

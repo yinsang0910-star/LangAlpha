@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "Futu OpenD (the local OpenAPI gateway) as one server: accounts, funds, positions, orders and deals, market snapshots, history K-lines (disk-cached) and quota, option chains and quotes, market state and stock screening, and order placement through the user's approval.",
   "author": {
-    "name": "LangAlpha",
+    "name": "OpenD integration contributors",
     "url": "https://langalpha.ai"
   },
   "homepage": "https://langalpha.ai",
@@ -21,7 +21,7 @@
       "servers": {
         "futu_opend": {
           "description": "Local Futu OpenD account, positions, orders, deals, market snapshots, cached history K-lines, option chain/quote and stock filter",
-          "instruction": "trd_env (REAL or SIMULATE) and account_id are passed to OpenD verbatim; call futu_list_accounts first for ids.",
+          "instruction": "Call futu_list_accounts for account_id. Writes require trd_env=SIMULATE. REAL writes are blocked.",
           "tool_exposure_mode": "compact",
           "relay": true,
           "auth": "futu_adapter",

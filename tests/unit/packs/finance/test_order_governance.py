@@ -593,3 +593,52 @@ async def test_an_argument_the_order_tool_declares_as_text_is_proposed_as_text(m
     await mw.aafter_model(state, None)
 
     assert ledger.proposed_args[0]["legs"] == '[{"side": "buy"}]'
+
+
+@pytest.mark.asyncio
+async def test_interactive_policy_denies_before_dispatch(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from src.server.services import policy_evaluator
+
+    evaluate = AsyncMock(
+        return_value=SimpleNamespace(verdict="deny", reasons=["limit"])
+    )
+    monkeypatch.setattr(policy_evaluator, "evaluate", evaluate)
+    ledger = _FakeLedger(approval_required=False)
+    ledger._user_id = "owner"
+    ledger._thread_id = "t"
+    guard = OrderGovernanceMiddleware(ledger, [_tool()])
+    await guard.aafter_model(_state(), None)
+    assert evaluate.await_args.kwargs["owner_id"] == "owner"
+    assert evaluate.await_args.kwargs["context"]["symbol"] == "US.AAPL"
+    assert ledger.refused and not ledger.consumed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", ["allow", "require_approval"])
+async def test_simulation_policy_changes_ledger_approval(monkeypatch, verdict):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from src.server.services import policy_evaluator
+
+    evaluate = AsyncMock(return_value=SimpleNamespace(verdict=verdict))
+    monkeypatch.setattr(policy_evaluator, "evaluate", evaluate)
+    ledger = _FakeLedger()
+    ledger._user_id = "owner"
+    ledger._thread_id = "t"
+    ledger.propose = AsyncMock(
+        return_value=Proposed(attempt_id="a", awaiting_decision=False, summary={})
+    )
+    tool = _tool(
+        stamp={**STAMP, "vendor": "futu", "order": {"action": "place", "mode": "live"}}
+    )
+    state = _state()
+    state["messages"][0].tool_calls[0]["args"].update(
+        trd_env="SIMULATE", account_id="1"
+    )
+    await OrderGovernanceMiddleware(ledger, [tool]).aafter_model(state, None)
+    stamp = ledger.propose.await_args.args[3]
+    assert stamp["order"]["mode"] == "paper"
+    assert stamp["approval"] is (verdict == "require_approval")
+    assert evaluate.await_args.kwargs["context"]["account"] == "1"

@@ -149,6 +149,17 @@ def build_app(
         json_response=True,
         host=host,
     )
+
+    async def status(request):
+        if enabled:
+            detail = "模拟交易工具已开启，仅允许 SIMULATE 写入。"
+        elif not token:
+            detail = "只读。模拟交易需配置 FUTU_OPEND_ADAPTER_TOKEN 和 FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS=1。"
+        else:
+            detail = "只读。设置 FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS=1 后重启适配器。"
+        return JSONResponse({"order_tools": enabled, "detail": detail})
+
+    app.add_route("/status", status, methods=["GET"])
     if token is not None:
         app.add_middleware(_RequireBearer, token=token)
     return app

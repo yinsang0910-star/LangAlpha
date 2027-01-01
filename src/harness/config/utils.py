@@ -209,8 +209,11 @@ def create_sandbox_config(
             offered_providers, in_reach, platform_secrets=bool(platform_secrets)
         )
 
+    provider = resolve_sandbox_provider(config_data, autodetect=autodetect)
+    # Workspace rows still need a physical provider kind, even for a chat that never starts it.
     sandbox_config = SandboxConfig(
-        provider=resolve_sandbox_provider(config_data, autodetect=autodetect),
+        provider="docker" if provider == "none" else provider,
+        pure_research=provider == "none",
         offered_providers=offered_providers,
         daytona=daytona_cfg,
         e2b=e2b_cfg,

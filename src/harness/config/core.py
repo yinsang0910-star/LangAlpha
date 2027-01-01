@@ -1305,6 +1305,7 @@ class PlatformSecretDefinition(BaseModel):
 class SandboxConfig(BaseModel):
     """Provider-agnostic sandbox configuration wrapper."""
 
+    pure_research: bool = False
     provider: Literal["daytona", "docker", "e2b", "local", "memory"] = "daytona"
     # Kinds a new computer may be created on besides ``provider``, which stays
     # the default. Only this list offers a kind: holding its credentials does
@@ -1434,6 +1435,19 @@ def kind_refusals(environ: Mapping[str, str] | None = None) -> dict[str, str | N
     for kind, key in KEYED_KINDS.items():
         refusals[kind] = None if environ.get(key) else KIND_NO_KEY
     return refusals
+
+
+def research_mode(
+    provider: str, docker_problem: str | None, environ: Mapping[str, str]
+) -> bool:
+    import sys
+
+    return provider == "none" or (
+        sys.platform == "win32"
+        and environ.get("HOST_MODE", "oss") == "oss"
+        and provider == "docker"
+        and docker_problem is not None
+    )
 
 
 async def docker_reachable(timeout: float = 1.5) -> bool:

@@ -67,6 +67,25 @@ async def _unless_stopped(acquire: asyncio.Task, stopped: asyncio.Event):
     raise StoppedAwaitingComputer
 
 
+async def research_only(config: Any, runs_in: str, *, needs_startup: bool) -> bool:
+    import os
+    from harness.config.core import kind_availability, research_mode
+
+    sandbox = getattr(config, "sandbox", None)
+    if getattr(sandbox, "pure_research", False) is True:
+        return True
+    provider = getattr(sandbox, "provider", None)
+    if not needs_startup or not research_mode(provider, "unavailable", os.environ):
+        return False
+    if not research_mode(provider, (await kind_availability())["docker"], os.environ):
+        return False
+    # A deployment can also have a working SSH or cloud computer.
+    from src.server.database.workspace import get_workspace_identity
+
+    row = await get_workspace_identity(runs_in)
+    return bool(row and row.get("computer_kind") in (None, "docker"))
+
+
 async def acquire_session(
     manager: Any,
     workspace_manager: Any,
@@ -79,6 +98,7 @@ async def acquire_session(
     needs_startup: bool,
     skills_signature: Any,
     shared: bool,
+    research_config: Any = None,
 ) -> AsyncIterator[Any]:
     """The ``workspace_status`` frames of the wait, then the session.
 
@@ -91,6 +111,13 @@ async def acquire_session(
     drain, which leaves the turn to the next process. The caller closes this
     generator when it stops early, so a dropped client still cancels the
     acquire."""
+    if research_config is not None:
+        from harness.core.session import Session
+
+        session = Session(runs_in, research_config.to_core_config())
+        session.pure_research = True
+        yield session
+        return
     try:
         with manager.awaiting_computer(thread_id, run_id) as stopped:
             if not needs_startup:

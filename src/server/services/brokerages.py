@@ -231,3 +231,101 @@ def brokerage_names() -> set[str]:
     """
     return set(_BY_NAME)
 
+
+async def trading_rules(owner, cfg, scopes):
+    from src.server.services import private_assets
+    from src.tools.private_assets.tool import record_reads
+
+    selected = [
+        a
+        for a in await private_assets.active_policies(owner)
+        if a["kind"] == "policy"
+        or any((a.get("scope") or {}).get(k) == v for k, v in scopes.items())
+    ]
+    await record_reads(owner, selected, cfg)
+    return selected
+
+
+async def order_policy(owner, context, used_by, seen):
+    from src.server.services.policy_evaluator import evaluate
+
+    return await evaluate(
+        action="order.place",
+        context=context,
+        owner_id=owner,
+        used_by=used_by,
+        used_assets=seen,
+    )
+
+
+async def trading_snapshot(owner: str) -> dict:
+    from src.server.services import (
+        autopilot,
+        ledger,
+        paper_trials,
+        rotation,
+        strategy_trials,
+    )
+
+    accounts = []
+    for account in await ledger.list_accounts(owner):
+        if account["trd_env"] != "SIMULATE":
+            continue
+        key = owner, account["acc_id"], account["trd_env"]
+        snapshot = await ledger.latest_snapshot(*key)
+        snapshot_id, positions = await ledger.latest_positions(*key)
+        accounts.append(
+            {
+                "account": account,
+                "snapshot": snapshot,
+                "position_snapshot_id": snapshot_id,
+                "positions": positions,
+                "orders": await ledger.list_orders(*key, limit=20),
+            }
+        )
+    try:
+        configs, issues = await autopilot.load_configs(owner)
+    except autopilot.AutopilotConfigMissing as exc:
+        configs, issues = [], [str(exc)]
+    runs = await rotation.list_runs(owner, limit=1)
+    strategies = []
+    for trial in await strategy_trials.list_trials(owner, limit=5):
+        history = (await strategy_trials.get_trial(owner, trial["id"]))["runs"]
+        latest = history[0] if history else {}
+        strategies.append(
+            {
+                "id": trial["id"],
+                "name": trial.get("name"),
+                "layers": latest.get("layers"),
+                "verdict": latest.get("verdict"),
+            }
+        )
+    papers = [
+        {
+            "id": trial["id"],
+            "name": trial.get("name"),
+            "state": trial["state"],
+            "target_closed_count": 30,
+            "summary": await paper_trials.summary(owner, trial["id"]),
+        }
+        for trial in await paper_trials.list_trials(owner, limit=5)
+    ]
+    return {
+        "accounts": accounts,
+        "recon_finding": await ledger.list_findings(
+            owner, trd_env="SIMULATE", limit=20
+        ),
+        "autopilot": {
+            "configs": configs,
+            "issues": issues,
+            "runs": await autopilot.list_runs(owner, limit=3),
+            "orders": await autopilot.list_orders(owner, limit=20),
+            "submitted": await autopilot.list_orders(owner, state="submitted"),
+            "awaiting_approval": await autopilot.list_orders(
+                owner, state="awaiting_approval"
+            ),
+        },
+        "rotation": await rotation.get_run(owner, runs[0]["id"]) if runs else None,
+        "strategy_trials": strategies,
+        "paper_trials": papers,
+    }

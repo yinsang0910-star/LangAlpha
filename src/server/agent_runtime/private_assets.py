@@ -395,6 +395,14 @@ class PrivateAssetsContextMiddleware(AgentMiddleware):
         rendered = render_context(picked, as_of=now, max_chars=self._max_chars)
         if not rendered:
             return None
+        from src.tools.private_assets.tool import record_reads
+
+        picked = [
+            a
+            for a in picked
+            if f"- [asset:{a['asset_id']} v{a['version']['version_no']}]" in rendered
+        ]
+        await record_reads(owner, picked, self._configurable())
         update = {
             "kind": ROW_KIND,
             "schema_version": SCHEMA_VERSION,
