@@ -126,13 +126,13 @@ def test_every_packs_lineage_file_only_reads():
     problems = {
         lineage.name: found
         for lineage in pack_lineages()
-        if (found := lineage_problems(lineage.path.read_text()))
+        if (found := lineage_problems(lineage.path.read_text(encoding="utf-8")))
     }
     assert not problems, problems
 
 
 def _docs_example() -> str:
-    section = re.search(r"## A database another line built\n(.*?)(?=\n## |\Z)", _DOC.read_text(), re.S)
+    section = re.search(r"## A database another line built\n(.*?)(?=\n## |\Z)", _DOC.read_text(encoding="utf-8"), re.S)
     return re.search(r"```python\n(.*?)```", section.group(1), re.S).group(1)
 
 

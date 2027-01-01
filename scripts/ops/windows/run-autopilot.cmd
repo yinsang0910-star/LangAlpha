@@ -38,7 +38,7 @@ set "PY=%REPO%\.venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
 echo ==== %DATE% %TIME% market=%MARKET% trigger=%TRIGGER% owner=%OWNER% ====>>"%LOG%"
 
-"%PY%" "%REPO%\scripts\ops\check_trading_day.py" --market %MARKET% %FORCE% >>"%LOG%" 2>&1
+"%PY%" "%REPO%\scripts\ops\check_trading_day.py" --market %MARKET% --require-open %FORCE% >>"%LOG%" 2>&1
 if errorlevel 2 goto precheck_failed
 if errorlevel 1 goto closed
 

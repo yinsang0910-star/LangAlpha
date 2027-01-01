@@ -12,9 +12,9 @@ All scripts are versioned; no secret or machine password lives here. Credentials
 | `start-aodink.ps1` | 按序启动 PG(5433) → Redis(6379) → backend(8000) → web(5173)。WMI `Win32_Process.Create` + `ShowWindow=0` 无黑窗，幂等。健康检查查 `/health`、`/api/v1/autopilot/config` 与前端 `/`（不再查已删的 `/aodink`）。 |
 | `stop-aodink.ps1` | 反序停止 web → backend → redis → pg；PID 文件只含数字，仅在该 PID 正监听目标端口或为其祖先时才结束，避免复用 PID 误杀。 |
 | `start-services.vbs` | 隐藏启动 `start-aodink.ps1`（任务 `Aodink-Services` 使用）。 |
-| `run-autopilot.cmd` / `.vbs` | 自动交易周期包装：调用 `scripts\ops\check_trading_day.py` 预检；休市或非开盘时段跳过选股，改跑轻量账本对账；失败写入 `logs\autopilot-failures.log`。支持 `--market hk|us|cn`、`--owner-id`、`--trigger`、`--force`、`--home`、`--repo`。 |
+| `run-autopilot.cmd` / `.vbs` | 自动交易周期包装：调用 `scripts\ops\check_trading_day.py --require-open` 预检；休市、节假日或非开盘时段跳过选股，改跑轻量账本对账；失败写入 `logs\autopilot-failures.log`。支持 `--market hk|us|cn`、`--owner-id`、`--trigger`、`--force`、`--home`、`--repo`。 |
 | `run-ledger-sync.cmd` / `.vbs` | 账本同步包装：每日运行；休市日默认仍执行轻量对账（`--require-trading-day` 可改为跳过）。 |
-| `install-aodink-tasks.ps1` | 一键注册计划任务（`-DryRun` 只打印不注册）：`Aodink-Services`（登录）、`Aodink-Autopilot-HK`（09:25–16:15 每 5 分钟）、`Aodink-Autopilot-US`（21:25–05:15 每 5 分钟，跨冬令/夏令）、`Aodink-Ledger-Sync`（每日 17:10）。 |
+| `install-aodink-tasks.ps1` | 一键注册计划任务（`-DryRun` 只打印不注册）：`Aodink-Services`（登录）、`Aodink-Autopilot-HK`（09:25–16:15 每 5 分钟）、`Aodink-Autopilot-US`（21:25–05:05 每 5 分钟，跨冬令/夏令）、`Aodink-Ledger-Sync`（每日 17:10）。 |
 | `../check_trading_day.py` | 复用 `market_protocol.calendars` 的交易日/开盘检查；退出码 0=开市/交易日、1=休市或非开盘、2=参数错误；`--force` 调试强制放行。 |
 
 ## 环境变量 / Environment

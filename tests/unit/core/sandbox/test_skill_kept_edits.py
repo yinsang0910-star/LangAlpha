@@ -36,11 +36,6 @@ from src.server.services.user_skills.validate import (
 )
 from tests.unit.sandbox_call_fakes import FakeSandboxCalls
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="runs the POSIX sh skill-sync script with flock and file mode bits",
-)
-
 _ENTRY = {"owner": "platform", "sourceType": "platform"}
 _SKIP_MODES = sys.platform == "win32" or os.geteuid() == 0
 
@@ -79,6 +74,8 @@ class _FakeSandbox(FakeSandboxCalls):
 
 @pytest.fixture
 def box(tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("runs the POSIX sh skill-sync script with flock and mode bits")
     layout = SandboxLayout(str(tmp_path))
     shared = Path(layout.skills)
     ws = Path(layout.for_workspace("acme-ab12").skills)

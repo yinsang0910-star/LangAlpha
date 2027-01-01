@@ -72,16 +72,22 @@ def test_stop_is_reverse_order_and_guards_pid_files():
     assert order == sorted(order)
     assert "Read-PidFile" in text and "Get-ProcessParents" in text
     assert "Remove-Item $PidFile" in text
+    # A port listener is killed only when its process name and command line
+    # identify it as Aodink's.
+    assert "Test-AodinkProcess" in text and "CommandLine" in text and "$proc.Name" in text
+    assert "Win32_Process" in text and "refusing to stop" in text
 
 
 def test_autopilot_wrapper_prechecks_calendar_and_logs_failures():
     text = _read("run-autopilot.cmd")
     assert "check_trading_day.py" in text
+    assert "--require-open" in text
     assert "autopilot-failures.log" in text
     assert "--trigger" in text and "run-ledger-sync.cmd" in text
     assert "--force" in text
-    assert "wscript.exe //B //Nologo" in _read("run-autopilot.vbs")
-    assert "0, False" in _read("run-autopilot.vbs")
+    vbs = _read("run-autopilot.vbs")
+    assert "wscript.exe //B //Nologo" in vbs
+    assert "shell.Run(cmd, 0, True)" in vbs and "WScript.Quit rc" in vbs
 
 
 def test_ledger_sync_wrapper_runs_reconciliation_even_when_closed():
@@ -89,7 +95,10 @@ def test_ledger_sync_wrapper_runs_reconciliation_even_when_closed():
     assert "check_trading_day.py" in text
     assert "ledger reconciliation still runs" in text
     assert "autopilot-failures.log" in text
-    assert "wscript.exe //B //Nologo" in _read("run-ledger-sync.vbs")
+    vbs = _read("run-ledger-sync.vbs")
+    assert "wscript.exe //B //Nologo" in vbs
+    assert "shell.Run(cmd, 0, True)" in vbs and "WScript.Quit rc" in vbs
+    assert "WScript.Quit shell.Run(cmd, 0, True)" in _read("start-services.vbs")
 
 
 def test_install_registers_both_sessions_and_ledger_sync_hidden():
@@ -102,6 +111,7 @@ def test_install_registers_both_sessions_and_ledger_sync_hidden():
     ):
         assert name in text
     assert "09:25" in text and "21:25" in text and "17:10" in text
+    assert "New-TimeSpan -Hours 7 -Minutes 40" in text
     assert "//B" in text and "//Nologo" in text and "wscript.exe" in text
     assert "-DryRun" in text
 

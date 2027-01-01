@@ -443,7 +443,7 @@ def _import_refusal(name: str) -> str:
 @cache
 def _base_texts() -> tuple[str, ...]:
     script = BASE_CHAIN.script()
-    return tuple(Path(script.get_revision(rev).path).read_text() for rev in BASE_CHAIN.order())
+    return tuple(Path(script.get_revision(rev).path).read_text(encoding="utf-8") for rev in BASE_CHAIN.order())
 
 
 @cache
@@ -571,7 +571,7 @@ class PackUnderTest:
         }
 
     def texts(self) -> dict[str, str]:
-        return {revision: path.read_text() for revision, path in self.sources().items()}
+        return {revision: path.read_text(encoding="utf-8") for revision, path in self.sources().items()}
 
 
 def _on_disk() -> list[PackUnderTest]:
@@ -608,7 +608,7 @@ def base_revisions_naming(paths: Mapping[str, Path], tables: set[str]) -> list[s
     ``tables``, in any case; its docstrings and comments are prose."""
     found = []
     for revision, path in paths.items():
-        sql = _sql_text(path.read_text())
+        sql = _sql_text(path.read_text(encoding="utf-8"))
         found += [
             f"base {revision} names {table}"
             for table in sorted(tables)
@@ -694,7 +694,7 @@ def cut_marker_problems(path: Path) -> list[str]:
     if not path.name.endswith("_pack_chains.py"):
         problems.append(f"{path.name} is not the marker, *_pack_chains.py")
     functions = {
-        node.name: node for node in ast.parse(path.read_text()).body if isinstance(node, ast.FunctionDef)
+        node.name: node for node in ast.parse(path.read_text(encoding="utf-8")).body if isinstance(node, ast.FunctionDef)
     }
     for name in ("upgrade", "downgrade"):
         body = functions[name].body if name in functions else None
@@ -988,7 +988,7 @@ def test_finance_adopting_revision_passes_unchanged():
     if finance is None:
         pytest.skip("finance is not on disk")
     path = finance.sources()["0001"]
-    read = _read(path.read_text())
+    read = _read(path.read_text(encoding="utf-8"))
     assert read.unread == []
     assert any("CREATE TABLE order_attempts" in s for s in read.sql)
     assert chain_violations(finance) == {}
@@ -1027,7 +1027,7 @@ def test_a_chain_with_a_gap_is_refused(tmp_path):
     (folder / "migrations/versions/0002_step.py").rename(
         folder / "migrations/versions/0003_step.py"
     )
-    text = (folder / "migrations/versions/0003_step.py").read_text()
+    text = (folder / "migrations/versions/0003_step.py").read_text(encoding="utf-8")
     (folder / "migrations/versions/0003_step.py").write_text(
         text.replace('revision = "0002"', 'revision = "0003"')
     )
@@ -1125,7 +1125,7 @@ def _every_rule(pack: PackUnderTest) -> list[str]:
 
 
 def test_the_docs_example_passes_every_rule(tmp_path):
-    example = re.search(r"```python\n(.*?)```", _DOC.read_text(), re.S).group(1)
+    example = re.search(r"```python\n(.*?)```", _DOC.read_text(encoding="utf-8"), re.S).group(1)
     assert f'requires_base = "{_BASE_HEAD}"' in example
     folder = pack_fixture.write_pack(
         tmp_path, revisions=(example.replace(_BASE_HEAD, BASE_CHAIN.head()),)
@@ -1137,7 +1137,7 @@ def test_a_revision_the_runner_writes_passes_every_rule(tmp_path):
     folder = pack_fixture.write_pack(tmp_path)
     written = new_revision(pack_fixture.NAME, folder, "pin entries")
     assert written.name == "0003_pin_entries.py"
-    assert _read(written.read_text()).unread == []
+    assert _read(written.read_text(encoding="utf-8")).unread == []
     assert _every_rule(PackUnderTest(pack_chain(pack_fixture.NAME, folder), pack_fixture.TABLES)) == []
 
 
@@ -1158,6 +1158,6 @@ def _bullets(text: str) -> list[str]:
 
 
 def test_the_docs_list_of_what_the_check_reads_is_this_modules():
-    doc = re.search(r"## What the check reads\n(.*?)(?=\n## |\Z)", _DOC.read_text(), re.S).group(1)
+    doc = re.search(r"## What the check reads\n(.*?)(?=\n## |\Z)", _DOC.read_text(encoding="utf-8"), re.S).group(1)
     here = re.search(r"What the check reads \(.*?\):\n(.*?)\n\"?\Z", __doc__, re.S).group(1)
     assert _bullets(doc) == _bullets(here)

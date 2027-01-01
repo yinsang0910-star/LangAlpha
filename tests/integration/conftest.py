@@ -11,7 +11,9 @@ from __future__ import annotations
 import asyncio
 import functools
 import os
+import re
 import sys
+from urllib.parse import urlsplit
 from unittest.mock import patch
 
 # psycopg's async mode refuses the ProactorEventLoop Windows picks by default;
@@ -399,6 +401,22 @@ _ALL_TABLES = [
 _TRUNCATE_ALL = f"TRUNCATE TABLE {', '.join(_ALL_TABLES)} CASCADE"
 
 
+# Only a clearly named scratch database may be cleared by these fixtures.
+_SCRATCH_DB_NAME = re.compile(r"^[a-z0-9_]+_(?:test|tests|tmp)(?:_[a-z0-9_]+)?$")
+_FORBIDDEN_DB_NAMES = frozenset({"aodink", "postgres", "template0", "template1"})
+
+
+def _assert_scratch_db_name(name: str) -> None:
+    """Fail closed before any connection or DROP SCHEMA touches a database."""
+    lowered = name.lower()
+    if lowered in _FORBIDDEN_DB_NAMES or not _SCRATCH_DB_NAME.fullmatch(lowered):
+        raise pytest.UsageError(
+            f"refusing TEST_DB_NAME={name!r}: integration fixtures drop the public schema "
+            "and require an explicitly named scratch database ending in _test or _tmp "
+            "(for example langalpha_test or aodink_w1c_tmp)"
+        )
+
+
 def _build_db_uri() -> str:
     """Build PostgreSQL connection string from env vars (CI-compatible defaults).
 
@@ -409,6 +427,7 @@ def _build_db_uri() -> str:
     host = os.getenv("TEST_DB_HOST", "localhost")
     port = os.getenv("TEST_DB_PORT", "5432")
     name = os.getenv("TEST_DB_NAME", "langalpha_test")
+    _assert_scratch_db_name(name)
     user = os.getenv("TEST_DB_USER", "postgres")
     password = os.getenv("TEST_DB_PASSWORD", "postgres")
     # Deliberately not DB_SSLMODE — reading it would let a production-shaped .env
@@ -451,6 +470,8 @@ async def test_db_pool(test_db_uri):
     yields the pool, then tears down by truncating all tables.
     """
     import psycopg
+
+    _assert_scratch_db_name(urlsplit(test_db_uri).path.lstrip("/"))
 
     # Nuke the whole schema for a clean slate before migrations. A named
     # drop-list goes stale every time a migration adds a table (it silently

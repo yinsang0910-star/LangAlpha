@@ -569,20 +569,23 @@ async def test_paper_position_close_appends_one_trade(test_db_pool):
     t0 = _now()
     pos = await pt_db.create_position(
         owner, paper["id"], symbol="000001.SZ", market="CN", side="long", qty=100.0,
-        entry_price=10.0, entry_time=t0, stop_price=9.0, new_risk=1.0, fees=2.5,
-        fee_source="estimated", at=t0,
+        multiplier=1.0, entry_price=10.0, entry_time=t0, stop_price=9.0, new_risk=1.0,
+        fees=2.5, fee_source="estimated", at=t0,
     )
     assert pos["status"] == "open" and pos["fees"] == Decimal("2.5")
     closed = await pt_db.close_position(
-        owner, paper["id"], pos["id"], exit_price=11.0, exit_time=t0 + timedelta(days=3),
+        owner, paper["id"], pos["id"], qty=Decimal("100"), expected_qty=Decimal("100"),
+        multiplier=Decimal("1"), exit_price=11.0, exit_time=t0 + timedelta(days=3),
         fees=5.0, fee_source="actual", net_return=0.1, holding_days=3.0, note="target", at=t0 + timedelta(days=3),
     )
     position, trade = closed["position"], closed["trade"]
     assert position["status"] == "closed" and position["fees"] == Decimal("2.5")
     assert trade["fees"] == Decimal("5.0") and trade["note"] == "target"
     assert trade["net_return"] == Decimal("0.10000000")
+    assert float(trade["multiplier"]) == 1.0 and float(position["multiplier"]) == 1.0
     again = await pt_db.close_position(
-        owner, paper["id"], pos["id"], exit_price=12.0, exit_time=t0 + timedelta(days=4),
+        owner, paper["id"], pos["id"], qty=Decimal("100"), expected_qty=Decimal("100"),
+        multiplier=Decimal("1"), exit_price=12.0, exit_time=t0 + timedelta(days=4),
         fees=1.0, fee_source="actual", net_return=0.2, holding_days=4.0, note="dup", at=t0 + timedelta(days=4),
     )
     assert again is None
@@ -596,11 +599,12 @@ async def test_paper_trade_fee_source_check(test_db_pool):
     t0 = _now()
     pos = await pt_db.create_position(
         owner, paper["id"], symbol="000001.SZ", market="CN", side="long", qty=100.0,
-        entry_price=10.0, entry_time=t0, stop_price=None, new_risk=None, fees=1.0,
-        fee_source="estimated", at=t0,
+        multiplier=1.0, entry_price=10.0, entry_time=t0, stop_price=None,
+        new_risk=None, fees=1.0, fee_source="estimated", at=t0,
     )
     await pt_db.close_position(
-        owner, paper["id"], pos["id"], exit_price=11.0, exit_time=t0, fees=2.0,
+        owner, paper["id"], pos["id"], qty=Decimal("100"), expected_qty=Decimal("100"),
+        multiplier=Decimal("1"), exit_price=11.0, exit_time=t0, fees=2.0,
         fee_source="actual", net_return=0.1, holding_days=1.0, note="", at=t0,
     )
     async with test_db_pool.connection() as conn:
@@ -623,15 +627,17 @@ async def test_paper_trade_numeric_scale_and_owner_isolation(test_db_pool):
     t0 = _now()
     pos = await pt_db.create_position(
         owner, paper["id"], symbol="000001.SZ", market="CN", side="long", qty=100.0,
-        entry_price=10.0, entry_time=t0, stop_price=None, new_risk=None, fees=1.0,
-        fee_source=None, at=t0,
+        multiplier=100.0, entry_price=10.0, entry_time=t0, stop_price=None,
+        new_risk=None, fees=1.0, fee_source=None, at=t0,
     )
     await pt_db.close_position(
-        owner, paper["id"], pos["id"], exit_price=10.5, exit_time=t0, fees=2.0,
+        owner, paper["id"], pos["id"], qty=Decimal("100"), expected_qty=Decimal("100"),
+        multiplier=Decimal("100"), exit_price=10.5, exit_time=t0, fees=2.0,
         fee_source="paper", net_return=0.12345678, holding_days=2.0, note="", at=t0,
     )
     trades = await pt_db.list_trades(owner, paper["id"])
     assert trades[0]["net_return"] == Decimal("0.12345678")
+    assert float(trades[0]["multiplier"]) == 100.0
     assert await pt_db.list_trades(other, paper["id"]) == []
     assert await pt_db.get_position(other, paper["id"], pos["id"]) is None
     assert await pt_db.latest_trial_by_template(owner, "tpl") is not None
@@ -644,11 +650,12 @@ async def test_paper_position_cascades_from_trial_delete(test_db_pool):
     t0 = _now()
     pos = await pt_db.create_position(
         owner, paper["id"], symbol="000001.SZ", market="CN", side="long", qty=100.0,
-        entry_price=10.0, entry_time=t0, stop_price=None, new_risk=None, fees=1.0,
-        fee_source=None, at=t0,
+        multiplier=100.0, entry_price=10.0, entry_time=t0, stop_price=None,
+        new_risk=None, fees=1.0, fee_source=None, at=t0,
     )
     await pt_db.close_position(
-        owner, paper["id"], pos["id"], exit_price=10.5, exit_time=t0, fees=2.0,
+        owner, paper["id"], pos["id"], qty=Decimal("100"), expected_qty=Decimal("100"),
+        multiplier=Decimal("1"), exit_price=10.5, exit_time=t0, fees=2.0,
         fee_source="paper", net_return=0.01, holding_days=1.0, note="", at=t0,
     )
     async with test_db_pool.connection() as conn:
@@ -727,7 +734,7 @@ async def test_rotation_run_items_rank_nulls_last_and_get_run(test_db_pool):
 
 
 # ---------------------------------------------------------------------------
-# Autopilot (204-207)
+# Autopilot (204-209)
 # ---------------------------------------------------------------------------
 
 
@@ -739,8 +746,56 @@ async def test_autopilot_open_side_partial_unique_blocks_duplicate(test_db_pool)
         await _make_order(owner)
     sell = await _make_order(owner, side="SELL", action="exit")
     assert sell["side"] == "SELL"
+    # 209: the open-side key adds trd_env and account_id.
+    other_account = await _make_order(owner, account_id="acc-2")
+    same_symbol_other_env = await _make_order(owner, trd_env="REAL")
+    assert other_account["account_id"] == "acc-2" and same_symbol_other_env["trd_env"] == "REAL"
     other_owner = await _make_order(_owner("ap-other"))
     assert other_owner["owner_id"] != first["owner_id"]
+    # 209: 'cancelling' is a blocking state and carries the same unique key.
+    cancelling = await _make_order(owner, symbol="CANCEL.HK", account_id="acc-cancel")
+    await ap_db.update_order(
+        owner, cancelling["id"], from_states=["proposed"], values={"state": "cancelling"}
+    )
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        await _make_order(owner, symbol="CANCEL.HK", account_id="acc-cancel")
+    async with test_db_pool.connection() as conn:
+        index = await (
+            await conn.execute(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' "
+                "AND indexname = 'uq_autopilot_order_open_side'"
+            )
+        ).fetchone()
+        assert index is not None
+        assert "(owner_id, trd_env, account_id, symbol, side)" in index["indexdef"]
+        assert "cancelling" in index["indexdef"]
+        order_cols = await (
+            await conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'autopilot_order'"
+            )
+        ).fetchall()
+        names = {row["column_name"] for row in order_cols}
+        assert {
+            "filled_at", "reconciled_at", "broker_updated_at", "dealt_avg_price",
+            "actual_fee", "paper_trial_id", "paper_recorded_qty", "paper_recorded_value",
+            "paper_recorded_fees", "multiplier", "risk_basis", "reprice_pending",
+        } <= names
+        paper_cols = await (
+            await conn.execute(
+                "SELECT table_name, column_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name IN ('paper_position', 'paper_trade') "
+                "AND column_name = 'multiplier'"
+            )
+        ).fetchall()
+        assert {row["table_name"] for row in paper_cols} == {"paper_position", "paper_trade"}
+        account_index = await (
+            await conn.execute(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' "
+                "AND indexname = 'idx_paper_trial_account'"
+            )
+        ).fetchone()
+        assert account_index is not None and "account_id" in account_index["indexdef"]
 
 
 async def test_autopilot_terminal_state_frees_open_side(test_db_pool):
@@ -753,8 +808,13 @@ async def test_autopilot_terminal_state_frees_open_side(test_db_pool):
     assert filled["state"] == "filled"
     second = await _make_order(owner, created_at=t0 + timedelta(seconds=1))
     assert second["state"] == "proposed" and second["id"] != first["id"]
-    blocking = await ap_db.blocking_order(owner, "00700.HK", states=["proposed", "filled"])
+    blocking = await ap_db.blocking_order(
+        owner, "00700.HK", states=["proposed", "filled"], account_id="acc-1", trd_env="SIMULATE"
+    )
     assert blocking["id"] == second["id"]
+    assert await ap_db.blocking_order(
+        owner, "00700.HK", states=["proposed", "filled"], account_id="acc-2", trd_env="SIMULATE"
+    ) is None
 
 
 async def test_autopilot_idempotency_key_unique_conflict(test_db_pool):
@@ -773,6 +833,7 @@ async def test_autopilot_order_side_state_and_qty_checks(test_db_pool):
         await _make_order(owner, state="bogus", symbol="C2.HK")
     with pytest.raises(psycopg.errors.CheckViolation):
         await _make_order(owner, qty=0, symbol="C3.HK")
+    assert (await _make_order(owner, state="cancelling", symbol="C4.HK"))["state"] == "cancelling"
 
 
 async def test_autopilot_guarded_transition_unrecorded_distinct_on_and_run_crud(test_db_pool):
@@ -805,32 +866,56 @@ async def test_autopilot_guarded_transition_unrecorded_distinct_on_and_run_crud(
     with pytest.raises(ValueError):
         await ap_db.update_order(owner, order["id"], from_states=["approved"], values={})
 
-    # filled_orders_unrecorded: only filled with neither marker.
-    pending = await _make_order(owner, symbol="BBB.HK", state="filled", created_at=t0 + timedelta(minutes=1))
-    recorded = await _make_order(owner, symbol="CCC.HK", state="filled", created_at=t0 + timedelta(minutes=2))
-    skipped = await _make_order(owner, symbol="DDD.HK", state="filled", created_at=t0 + timedelta(minutes=3))
+    # 209: filled_orders_unrecorded retries cumulative unmirrored fills only.
+    t1, t2, t3 = (t0 + timedelta(minutes=i) for i in (1, 2, 3))
+    pending = await _make_order(owner, symbol="BBB.HK", created_at=t1)
+    recorded = await _make_order(owner, symbol="CCC.HK", created_at=t2)
+    skipped = await _make_order(owner, symbol="DDD.HK", created_at=t3)
     dry = await _make_order(owner, symbol="EEE.HK", state="dry_run", created_at=t0 + timedelta(minutes=4))
+    for row, filled_at in ((pending, t1), (recorded, t2), (skipped, t3)):
+        filled_row = await ap_db.update_order(
+            owner, row["id"], from_states=["proposed"],
+            values={"state": "filled", "dealt_qty": 100.0, "filled_at": filled_at},
+        )
+        assert filled_row["state"] == "filled" and filled_row["dealt_qty"] == Decimal("100")
     await ap_db.update_order(
-        owner, recorded["id"], from_states=["filled"], values={"paper_recorded_at": t0}
+        owner, recorded["id"], from_states=["filled"],
+        values={"paper_recorded_qty": 100.0, "paper_recorded_at": t2},
     )
     await ap_db.update_order(
-        owner, skipped["id"], from_states=["filled"], values={"paper_skipped_at": t0}
+        owner, skipped["id"], from_states=["filled"], values={"paper_skipped_at": t3}
     )
     unrecorded = await ap_db.filled_orders_unrecorded(owner)
     assert [row["symbol"] for row in unrecorded] == ["BBB.HK"]
 
-    # DISTINCT ON: latest filled BUY per symbol, SELL and dry_run excluded.
-    buy_old = await _make_order(owner, symbol="AAA.HK", state="filled", created_at=t0 + timedelta(minutes=10))
-    buy_new = await _make_order(
-        owner, symbol="AAA.HK", state="filled", created_at=t0 + timedelta(minutes=20)
+    # 209: latest filled BUY per (account, trd_env), SELL and dry_run excluded.
+    t10, t20, t30 = (t0 + timedelta(minutes=i) for i in (10, 20, 30))
+    buy_old = await _make_order(owner, symbol="AAA.HK", created_at=t10)
+    await ap_db.update_order(
+        owner, buy_old["id"], from_states=["proposed"],
+        values={"state": "filled", "dealt_qty": 100.0, "filled_at": t10},
     )
-    await _make_order(owner, symbol="AAA.HK", side="SELL", action="exit", state="filled",
-                      created_at=t0 + timedelta(minutes=30))
-    latest = await ap_db.latest_filled_buy_times(owner)
-    assert latest["BBB.HK"] == pending["updated_at"]
-    assert latest["AAA.HK"] == buy_new["updated_at"] != buy_old["updated_at"]
-    assert "EEE.HK" not in latest
+    buy_new = await _make_order(owner, symbol="AAA.HK", created_at=t20)
+    await ap_db.update_order(
+        owner, buy_new["id"], from_states=["proposed"],
+        values={"state": "filled", "dealt_qty": 100.0, "filled_at": t20},
+    )
+    sell = await _make_order(owner, symbol="AAA.HK", side="SELL", action="exit", created_at=t30)
+    await ap_db.update_order(
+        owner, sell["id"], from_states=["proposed"],
+        values={"state": "filled", "dealt_qty": 100.0, "filled_at": t30},
+    )
+    other_account = await _make_order(owner, symbol="FGH.HK", account_id="acc-2", created_at=t30)
+    await ap_db.update_order(
+        owner, other_account["id"], from_states=["proposed"],
+        values={"state": "filled", "dealt_qty": 100.0, "filled_at": t30},
+    )
+    latest = await ap_db.latest_filled_buy_times(owner, "acc-1", "SIMULATE")
+    assert latest["BBB.HK"] == t1
+    assert latest["AAA.HK"] == t20 and latest["AAA.HK"] != t10
+    assert "EEE.HK" not in latest and "FGH.HK" not in latest
     assert {"BBB.HK", "CCC.HK", "DDD.HK", "AAA.HK"} <= set(latest)
+    assert (await ap_db.latest_filled_buy_times(owner, "acc-2", "SIMULATE"))["FGH.HK"] == t30
 
     # autopilot_run delete leaves the order with no run.
     async with test_db_pool.connection() as conn:

@@ -5,7 +5,7 @@
 # Tasks / 任务:
 #   Aodink-Services        at logon, starts PG/Redis/backend/frontend hidden
 #   Aodink-Autopilot-HK    every 5 min, 09:25-16:15 local (HK session window)
-#   Aodink-Autopilot-US    every 5 min, 21:25-05:15 local (US winter/summer window)
+#   Aodink-Autopilot-US    every 5 min, 21:25-05:05 local (US winter/summer window)
 #   Aodink-Ledger-Sync     daily 17:10 local (ledger reconciliation)
 # Wrappers precheck the exchange calendar with scripts\ops\check_trading_day.py,
 # so a holiday skips selection and only runs the lightweight ledger sync.
@@ -61,7 +61,7 @@ $tasks = @(
             '--market', 'us', '--trigger', 'scheduled', '--owner-id', "`"$OwnerId`"",
             '--home', "`"$Root`"", '--repo', "`"$Repo`""
         )
-        Triggers = @(New-RepetitionTrigger '21:25' (New-TimeSpan -Hours 7 -Minutes 50))
+        Triggers = @(New-RepetitionTrigger '21:25' (New-TimeSpan -Hours 7 -Minutes 40))
     },
     @{
         Name = 'Aodink-Ledger-Sync'

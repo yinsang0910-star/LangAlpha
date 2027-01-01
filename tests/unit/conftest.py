@@ -22,18 +22,38 @@ with contextlib.suppress(ImportError):  # Windows has no uvloop
 
 if sys.platform == "win32":
     # Windows' SelectorEventLoop builds its self-pipe from a loopback TCP
-    # socketpair, which pytest_socket's guard refuses. Let only socketpair
-    # through with the real socket class; every other socket stays blocked.
-    _real_socket = pytest_socket._true_socket
-    _socketpair = socket.socketpair
+    # socketpair, which pytest_socket's guard refuses. Build only that pair
+    # with the real socket class kept aside; the process-wide guard is never
+    # lifted, so another thread cannot slip an unguarded socket through.
+    _REAL_SOCKET = pytest_socket._true_socket
 
-    def _loopback_socketpair(*args, **kwargs):
-        guard = socket.socket
-        socket.socket = _real_socket
+    def _loopback_socketpair(family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0):
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            raise ValueError("only a loopback socketpair is allowed in unit tests")
+        if type != socket.SOCK_STREAM or proto != 0:
+            raise ValueError("only a stream loopback socketpair is allowed in unit tests")
+        host = "127.0.0.1" if family == socket.AF_INET else "::1"
+        lsock = _REAL_SOCKET(family, type, proto)
         try:
-            return _socketpair(*args, **kwargs)
+            lsock.bind((host, 0))
+            lsock.listen()
+            addr, port = lsock.getsockname()[:2]
+            csock = _REAL_SOCKET(family, type, proto)
+            try:
+                csock.setblocking(False)
+                try:
+                    csock.connect((addr, port))
+                except (BlockingIOError, InterruptedError):
+                    pass
+                csock.setblocking(True)
+                fd, _ = lsock._accept()
+                ssock = _REAL_SOCKET(family, type, proto, fileno=fd)
+            except BaseException:
+                csock.close()
+                raise
         finally:
-            socket.socket = guard
+            lsock.close()
+        return ssock, csock
 
     socket.socketpair = _loopback_socketpair
 

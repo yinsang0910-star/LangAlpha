@@ -7,4 +7,4 @@ cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Fi
 For Each arg In WScript.Arguments
     cmd = cmd & " """ & Replace(arg, """", """""") & """"
 Next
-shell.Run cmd, 0, False
+WScript.Quit shell.Run(cmd, 0, True)

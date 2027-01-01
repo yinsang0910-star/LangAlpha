@@ -84,6 +84,21 @@ function Get-ListenerPids([int]$Port) {
     return @($pids | Sort-Object -Unique)
 }
 
+function Test-AodinkProcess([int]$ProcessId) {
+    # Only a process that is recognisably Aodink's is stopped: a listener on
+    # one of these ports by any other program is refused, never killed.
+    $proc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
+    if (-not $proc) { return $false }
+    $name = [string]$proc.Name
+    $cmd = [string]$proc.CommandLine
+    if (-not $cmd) { return $false }
+    if ($name -notmatch '^(python|pythonw|node|cmd|pnpm|redis-server)(\.exe)?$') { return $false }
+    if ($cmd -match 'server\.py' -or $cmd -match 'vite' -or $cmd -match 'pnpm' -or $cmd -match 'redis-server') { return $true }
+    if ($Root -and $cmd.IndexOf($Root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    if ($Repo -and $cmd.IndexOf($Repo, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    return $false
+}
+
 function Stop-Port([int]$Port, [string]$Name, [string]$PidFile) {
     $listeners = @(Get-ListenerPids $Port)
     $recorded = Read-PidFile $PidFile
@@ -103,14 +118,24 @@ function Stop-Port([int]$Port, [string]$Name, [string]$PidFile) {
     }
     $stopped = $false
     foreach ($procId in ($targets | Sort-Object -Unique)) {
+        if (-not (Test-AodinkProcess $procId)) {
+            Write-Host "[$Name] refusing to stop pid $procId on port ${Port}: not an Aodink process"
+            continue
+        }
         & taskkill.exe /PID $procId /T /F 2>$null | Out-Null
         if ($LASTEXITCODE -eq 0) { $stopped = $true; Write-Host "[$Name] stopped pid $procId" }
     }
     if (Test-Path $PidFile) { Remove-Item $PidFile -ErrorAction SilentlyContinue }
     if ($listeners.Count -eq 0 -and -not $stopped) { Write-Host "[$Name] not running on port $Port" }
     if (-not (Wait-Closed $Port 15)) {
-        $left = Get-ListenerPids $Port
-        foreach ($procId in $left) { & taskkill.exe /PID $procId /T /F 2>$null | Out-Null }
+        $left = @(Get-ListenerPids $Port)
+        foreach ($procId in $left) {
+            if (-not (Test-AodinkProcess $procId)) {
+                Write-Host "[$Name] refusing to stop pid $procId on port ${Port}: not an Aodink process"
+                continue
+            }
+            & taskkill.exe /PID $procId /T /F 2>$null | Out-Null
+        }
         if (-not (Wait-Closed $Port 10)) {
             Write-Host "[$Name] FAILED: port $Port still listening"
             $script:failed = $true

@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import io
 import os
-import sys
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -28,11 +27,6 @@ from src.server.services.user_skills.validate import (
     validate_skill_archive,
 )
 from tests.unit.core.sandbox.test_skill_kept_edits import _aside, _install, box  # noqa: F401
-
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="runs the POSIX sh skill-sync script through the computer half",
-)
 
 _MD = (
     b"---\nname: brief\ndescription: Write the brief.\ncommand: brief\n---\n"
