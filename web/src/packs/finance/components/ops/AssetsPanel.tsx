@@ -58,7 +58,7 @@ import {
   labelOf,
   scopeLabels,
 } from './labels';
-import { summarizeAssetTitle } from './assetWords';
+import { isReadOnlyAutopilotConfig, summarizeAssetTitle } from './assetWords';
 
 interface QuickCard {
   key: string;
@@ -168,6 +168,8 @@ function ProposalForm({ seed, onClose, onDone }: { seed: FormSeed; onClose: () =
   const [formError, setFormError] = useState<string | null>(null);
   const schema = schemaOf(asset, kind, seed.scope);
   const structuredObj = readObject(structuredText);
+  const scopeObj = revision && asset ? asset.scope : readObject(scopeText);
+  const readOnlyAutopilot = isReadOnlyAutopilotConfig(scopeObj, structuredObj);
 
   const setField = (key: string, value: unknown) => {
     const next = { ...structuredObj };
@@ -177,8 +179,10 @@ function ProposalForm({ seed, onClose, onDone }: { seed: FormSeed; onClose: () =
   };
 
   const mutation = useMutation({
-    mutationFn: (payload: AssetProposalInput) =>
-      revision && asset ? proposeAssetRevision(asset.asset_id, payload) : createPrivateAsset(payload),
+    mutationFn: (payload: AssetProposalInput) => {
+      if (readOnlyAutopilot) throw new Error(t('financeOps:rules.realAutopilotBlocked'));
+      return revision && asset ? proposeAssetRevision(asset.asset_id, payload) : createPrivateAsset(payload);
+    },
     onSuccess: (saved) => {
       void qc.invalidateQueries({ queryKey: opsKeys.assets() });
       onDone(saved);
@@ -188,6 +192,7 @@ function ProposalForm({ seed, onClose, onDone }: { seed: FormSeed; onClose: () =
   const submit = () => {
     setFormError(null);
     try {
+      if (readOnlyAutopilot) throw new Error(t('financeOps:rules.realAutopilotBlocked'));
       if (!title.trim()) throw new Error(t('financeOps:rules.titleRequired'));
       let structured: unknown;
       try {
@@ -395,9 +400,10 @@ function ProposalForm({ seed, onClose, onDone }: { seed: FormSeed; onClose: () =
           <OpsTextarea value={evidenceText} onChange={(e) => setEvidenceText(e.target.value)} />
         </OpsDetails>
 
+        {readOnlyAutopilot && <OpsCallout tone="warn">{t('financeOps:rules.realAutopilotReadOnly')}</OpsCallout>}
         {(formError || mutation.error) && <OpsCallout tone="danger">{formError || errorMessage(mutation.error)}</OpsCallout>}
         <div className="ops-actions">
-          <OpsButton variant="primary" busy={mutation.isPending} onClick={submit}>
+          <OpsButton variant="primary" busy={mutation.isPending} disabled={readOnlyAutopilot} onClick={submit}>
             {mutation.isPending ? t('financeOps:rules.submitting') : t('financeOps:rules.submit')}
           </OpsButton>
           <span className="ops-small ops-muted">{t('financeOps:rules.approvalNote')}</span>
@@ -430,6 +436,10 @@ function AssetDetail({
       const asset = assetQ.data;
       if (!asset) throw new Error(t('financeOps:rules.assetMissing'));
       const candidate = versionsQ.data?.find((v) => v.status === 'candidate');
+      const current = candidate ?? asset.version;
+      if (isReadOnlyAutopilotConfig(asset.scope, current.structured)) {
+        throw new Error(t('financeOps:rules.realAutopilotBlocked'));
+      }
       const versionNo = candidate?.version_no ?? (asset.version.status === 'candidate' ? asset.version.version_no : undefined);
       if (kind === 'approve') return approveAsset(assetId, versionNo ? { version_no: versionNo } : {});
       if (kind === 'reject') return rejectAsset(assetId, { ...(versionNo ? { version_no: versionNo } : {}), ...(rejectReason.trim() ? { reason: rejectReason.trim() } : {}) });
@@ -443,8 +453,16 @@ function AssetDetail({
     onError: (err) => setFeedback({ tone: 'danger', text: errorMessage(err) || t('financeOps:rules.decisionFailed') }),
   });
   const rollback = useMutation({
-    mutationFn: (versionNo: number) =>
-      rollbackAsset(assetId, { to_version_no: versionNo, ...(rollbackReason.trim() ? { reason: rollbackReason.trim() } : {}) }),
+    mutationFn: (versionNo: number) => {
+      const asset = assetQ.data;
+      if (!asset) throw new Error(t('financeOps:rules.assetMissing'));
+      const target = versionsQ.data?.find((v) => v.version_no === versionNo);
+      if (isReadOnlyAutopilotConfig(asset.scope, asset.version.structured)
+        || isReadOnlyAutopilotConfig(asset.scope, target?.structured)) {
+        throw new Error(t('financeOps:rules.realAutopilotBlocked'));
+      }
+      return rollbackAsset(assetId, { to_version_no: versionNo, ...(rollbackReason.trim() ? { reason: rollbackReason.trim() } : {}) });
+    },
     onSuccess: (row) => {
       setFeedback({ tone: 'accent', text: t('financeOps:rules.rollbackDone', { version: row.current_version_no }) });
       refresh();
@@ -460,6 +478,7 @@ function AssetDetail({
   const version = candidate ?? asset.version;
   const busy = decision.isPending || rollback.isPending;
   const summary = summarizeAssetTitle(asset.title);
+  const readOnlyAutopilot = isReadOnlyAutopilotConfig(asset.scope, version.structured);
 
   return (
     <OpsCard
@@ -482,7 +501,9 @@ function AssetDetail({
           ))}
         </div>
 
-        {candidate && (
+        {readOnlyAutopilot ? (
+          <OpsCallout tone="warn">{t('financeOps:rules.realAutopilotReadOnly')}</OpsCallout>
+        ) : candidate ? (
           <OpsCallout tone="accent">
             <div className="ops-row is-between">
               <span>{t('financeOps:rules.candidateNote', { version: version.version_no })}</span>
@@ -503,12 +524,14 @@ function AssetDetail({
               />
             </div>
           </OpsCallout>
-        )}
+        ) : null}
 
         <div className="ops-actions">
-          <OpsButton size="sm" variant="secondary" onClick={() => onRevise(asset)}>
-            {t('financeOps:rules.revise')}
-          </OpsButton>
+          {!readOnlyAutopilot && (
+            <OpsButton size="sm" variant="secondary" onClick={() => onRevise(asset)}>
+              {t('financeOps:rules.revise')}
+            </OpsButton>
+          )}
           <OpsButton size="sm" variant="ghost" onClick={() => void assetQ.refetch()}>
             {t('financeOps:common.refresh')}
           </OpsButton>
@@ -558,7 +581,8 @@ function AssetDetail({
           ) : (
             <div className="ops-list">
               {versionsQ.data.map((v: AssetVersion) => {
-                const rollbackable = v.status === 'superseded' || (v.status === 'active' && v.version_no !== asset.current_version_no);
+                const rollbackable = !readOnlyAutopilot
+                  && (v.status === 'superseded' || (v.status === 'active' && v.version_no !== asset.current_version_no));
                 return (
                   <div key={v.version_no} className="ops-item">
                     <div className="ops-row is-between">
@@ -828,18 +852,21 @@ export function AssetsView({ initialScope }: { initialScope?: Record<string, unk
                   const isCandidate = asset.version?.status === 'candidate';
                   const isSelected = asset.asset_id === selectedId;
                   const summary = summarizeAssetTitle(asset.title);
+                  const readOnlyConfig = isReadOnlyAutopilotConfig(asset.scope, asset.version?.structured);
                   return (
                     <button
                       key={asset.asset_id}
                       type="button"
-                      className={`ops-item is-clickable${isCandidate ? ' is-accent' : ''}${isSelected ? ' is-active' : ''}`}
+                      className={`ops-item is-clickable${isCandidate && !readOnlyConfig ? ' is-accent' : ''}${isSelected ? ' is-active' : ''}`}
                       aria-current={isSelected}
                       title={summary.full}
                       onClick={() => setSelectedId(asset.asset_id)}
                     >
                       <div className="ops-row is-between">
                         <span style={{ fontWeight: 600, fontSize: '0.85rem' }}>{summary.short || asset.title}</span>
-                        {isCandidate ? (
+                        {readOnlyConfig ? (
+                          <OpsBadge tone="info">{t('financeOps:rules.realAutopilotReadOnly')}</OpsBadge>
+                        ) : isCandidate ? (
                           <OpsBadge tone="accent">{t('financeOps:rules.pendingApproval')}</OpsBadge>
                         ) : (
                           <OpsBadge tone={statusTone(asset.version?.status ?? asset.status)}>

@@ -30,3 +30,12 @@ export function summarizeAssetTitle(title: string): AssetSummary {
   const short = candidate.length > 40 ? `${candidate.slice(0, 38)}…` : candidate;
   return { short: short || `${full.slice(0, 34)}…`, full };
 }
+
+/** An autopilot config asset that points at a live account is read-only: it can
+ * neither be proposed, approved nor enabled from the rules library. */
+export function isReadOnlyAutopilotConfig(scope: unknown, structured: unknown): boolean {
+  const sc = scope && typeof scope === 'object' ? (scope as Record<string, unknown>) : {};
+  if (sc.autopilot !== 'config') return false;
+  const st = structured && typeof structured === 'object' ? (structured as Record<string, unknown>) : {};
+  return st.trd_env !== 'SIMULATE';
+}

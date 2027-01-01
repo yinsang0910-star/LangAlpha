@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { TFunction } from 'i18next';
 import i18n from '@/i18n';
 import {
+  ACCOUNT_TAG_KEYS,
   ASSET_EVENT_KEYS,
   ASSET_KIND_KEYS,
   ENV_KEYS,
@@ -15,7 +16,7 @@ import {
   scopeLabels,
 } from '../components/ops/labels';
 import { describeGap, describeLayerGaps, describeRunGaps } from '../components/ops/validationReasons';
-import { summarizeAssetTitle } from '../components/ops/assetWords';
+import { isReadOnlyAutopilotConfig, summarizeAssetTitle } from '../components/ops/assetWords';
 import { describeRotationReason } from '../components/ops/rotationWords';
 import { describeRiskNote } from '../components/ops/autopilotWords';
 
@@ -119,7 +120,7 @@ describe('business labels keep technical codes out of the main UI', () => {
   });
 
   it('translates every label table key in both locales', () => {
-    const tables = [ASSET_EVENT_KEYS, ASSET_KIND_KEYS, ENV_KEYS, LEDGER_ORDER_STATUS_KEYS, ORDER_TYPE_KEYS, TRIGGER_KEYS, VERSION_STATUS_KEYS];
+    const tables = [ACCOUNT_TAG_KEYS, ASSET_EVENT_KEYS, ASSET_KIND_KEYS, ENV_KEYS, LEDGER_ORDER_STATUS_KEYS, ORDER_TYPE_KEYS, TRIGGER_KEYS, VERSION_STATUS_KEYS];
     for (const table of tables) {
       for (const key of Object.values(table)) {
         expect(tzh(key)).not.toBe(key);
@@ -129,6 +130,12 @@ describe('business labels keep technical codes out of the main UI', () => {
     expect(labelOf(ENV_KEYS, 'SIMULATE', tzh)).toBe('模拟盘');
     expect(labelOf(ENV_KEYS, 'REAL', tzh)).toBe('实盘 · 只读');
     expect(labelOf({ NORMAL: 'financeOps:labels.orderType.normal' }, 'NORMAL', tzh)).toBe('正常交易');
+    expect(labelOf(ACCOUNT_TAG_KEYS, 'STOCK_AND_OPTION', tzh)).toBe('股票与期权');
+    expect(labelOf(ACCOUNT_TAG_KEYS, 'STOCK', tzh)).toBe('股票');
+    expect(labelOf(ACCOUNT_TAG_KEYS, 'OPTION', tzh)).toBe('期权');
+    expect(labelOf(ACCOUNT_TAG_KEYS, 'HKFUND', tzh)).toBe('港股基金');
+    expect(labelOf(ACCOUNT_TAG_KEYS, 'USFUND', tzh)).toBe('美股基金');
+    expect(labelOf(ACCOUNT_TAG_KEYS, 'HK', tzh)).toBe('HK');
   });
 
   it('states the identity mode and simulate-only rule', () => {
@@ -137,5 +144,14 @@ describe('business labels keep technical codes out of the main UI', () => {
     expect(isSimulate('SIMULATE')).toBe(true);
     expect(isSimulate('REAL')).toBe(false);
     expect(isSimulate(undefined)).toBe(false);
+  });
+});
+
+describe('REAL autopilot config guard', () => {
+  it('treats any non-SIMULATE autopilot config as read-only and allows only SIMULATE', () => {
+    expect(isReadOnlyAutopilotConfig({ autopilot: 'config' }, { trd_env: 'REAL' })).toBe(true);
+    expect(isReadOnlyAutopilotConfig({ autopilot: 'config' }, {})).toBe(true);
+    expect(isReadOnlyAutopilotConfig({ autopilot: 'config' }, { trd_env: 'SIMULATE' })).toBe(false);
+    expect(isReadOnlyAutopilotConfig({ risk: 'limits' }, { trd_env: 'REAL' })).toBe(false);
   });
 });

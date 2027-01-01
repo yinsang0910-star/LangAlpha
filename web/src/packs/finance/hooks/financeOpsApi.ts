@@ -263,22 +263,6 @@ export interface AutopilotOrder {
   submitted_at?: string | null;
 }
 
-export interface AutopilotApprovalProposal {
-  id: string;
-  symbol: string;
-  market?: string;
-  side: string;
-  qty: number;
-  price?: number | null;
-  order_type?: string;
-  trd_env?: string;
-  account_id?: string;
-  action?: string;
-  reason?: string;
-  /** Current autopilot order state; drives which actions the card offers. */
-  state?: string;
-}
-
 export const AUTOPILOT_ORDER_STATES = [
   'awaiting_approval', 'outcome_unknown', 'proposed', 'approved', 'submitted', 'deduped',
   'cancelling', 'failed', 'rejected', 'denied', 'filled', 'cancelled', 'dry_run',

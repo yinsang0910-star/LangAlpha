@@ -195,7 +195,7 @@ function StateActions({ detail }: { detail: PaperTrialDetail }) {
 
 function ProgressCard({ detail }: { detail: PaperTrialDetail }) {
   const { t } = useTranslation();
-  const { num, pct, signed, dt } = useOpsFormatters();
+  const { num, pct, signedPct, dt } = useOpsFormatters();
   const closed = detail.summary.closed_count;
   const ratio = Math.max(0, Math.min(1, closed / PAPER_TRIAL_TARGET));
   const fees = paperFeeSummary(detail);
@@ -225,8 +225,8 @@ function ProgressCard({ detail }: { detail: PaperTrialDetail }) {
         <div className="ops-grid">
           <OpsMetric label={t('financeOps:paper.winRate')} value={pct(detail.summary.win_rate, 2)} />
           <OpsMetric label={t('financeOps:paper.expectancy')} value={num(detail.summary.expectancy, 2)} />
-          <OpsMetric label={t('financeOps:paper.meanNet')} value={signed(detail.summary.mean_net_return, 4)} tone={detail.summary.mean_net_return > 0 ? 'profit' : detail.summary.mean_net_return < 0 ? 'loss' : undefined} />
-          <OpsMetric label={t('financeOps:paper.totalReturn')} value={signed(detail.summary.total_return, 2)} />
+          <OpsMetric label={t('financeOps:paper.meanNet')} value={signedPct(detail.summary.mean_net_return, 2)} tone={detail.summary.mean_net_return > 0 ? 'profit' : detail.summary.mean_net_return < 0 ? 'loss' : undefined} />
+          <OpsMetric label={t('financeOps:paper.totalReturn')} value={signedPct(detail.summary.total_return, 2)} />
           <OpsMetric label={t('financeOps:paper.maxDrawdown')} value={pct(detail.summary.max_drawdown, 2)} />
           <OpsMetric
             label={t('financeOps:paper.totalFees')}

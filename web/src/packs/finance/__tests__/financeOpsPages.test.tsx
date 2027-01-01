@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
@@ -22,7 +22,7 @@ vi.mock('lightweight-charts', () => ({
   createChart: createChartMock,
 }));
 
-import { AutopilotApprovalCard } from '../components/ops/AutopilotApprovalCard';
+import { EquityCurve } from '../components/ops/EquityCurve';
 import PortfolioPage from '../pages/PortfolioPage';
 import AutopilotPage from '../pages/AutopilotPage';
 import StrategiesPage from '../pages/StrategiesPage';
@@ -76,7 +76,7 @@ describe('Portfolio page (ledger)', () => {
     return {
       '/api/v1/ledger/accounts': {
         accounts: [
-          { acc_id: LONG_ID, trd_env: 'SIMULATE', markets: ['HK'], sim_acc_type: 'STD', last_seen: observed },
+          { acc_id: LONG_ID, trd_env: 'SIMULATE', markets: ['HK', 'HKFUND'], sim_acc_type: 'STOCK_AND_OPTION', last_seen: observed },
           { acc_id: '88888888', trd_env: 'REAL', markets: ['US'], last_seen: observed },
         ],
       },
@@ -119,6 +119,22 @@ describe('Portfolio page (ledger)', () => {
     expect(await screen.findByText('Frozen 100')).toBeInTheDocument();
     expect(screen.getByText('Total assets differ from cash plus market value')).toBeInTheDocument();
     expect(screen.getAllByText('HK.00700').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('HK funds')).toBeInTheDocument();
+    expect(screen.getByText('Stocks & options')).toBeInTheDocument();
+    expect(screen.queryByText('HKFUND')).toBeNull();
+    expect(screen.queryByText('STOCK_AND_OPTION')).toBeNull();
+  });
+
+  it('labels a null snapshot currency explicitly instead of showing a lone dash', async () => {
+    mockGet(ledgerRoutes({
+      [`/api/v1/ledger/accounts/${LONG_ID}/snapshot`]: {
+        acc_id: LONG_ID, snapshot_id: 1, trd_env: 'SIMULATE', observed_at: observed,
+        total_assets: 100000, cash: 50000, market_val: 50000, currency: null, raw: {},
+      },
+    }));
+    wrap(<PortfolioPage />);
+    await screen.findByText(LONG_ID);
+    expect((await screen.findAllByText('Currency not provided')).length).toBeGreaterThanOrEqual(2);
   });
 
   it('triggers a sync and reports a 409 sync_in_progress without crashing', async () => {
@@ -271,6 +287,9 @@ describe('Strategies page (five layers + paper trial)', () => {
     await waitFor(() => expect(createChartMock).toHaveBeenCalled());
     const setData = chartAddSeries.mock.results[0].value.setData as ReturnType<typeof vi.fn>;
     expect(setData.mock.calls[0][0]).toHaveLength(3);
+    expect(screen.getByTestId('equity-range-start')).toHaveTextContent('2027-01-01');
+    expect(screen.getByTestId('equity-range-end')).toHaveTextContent('2027-01-03');
+    expect(screen.getByTestId('equity-last')).toHaveTextContent('Last 1.0450 · +4.50%');
   });
 
   it('renders the 30-trade progress bar, fee sources and paper tables', async () => {
@@ -286,11 +305,34 @@ describe('Strategies page (five layers + paper trial)', () => {
     expect(bar).toHaveAttribute('aria-valuenow', '7');
     expect(bar).toHaveAttribute('aria-valuemax', '30');
     expect(screen.getByText('Win rate').parentElement?.textContent).toContain('57.14%');
+    expect(screen.getByText('Mean net return').parentElement?.textContent).toContain('1.20%');
+    expect(screen.getByText('Total return').parentElement?.textContent).toContain('9.00%');
+    expect(screen.queryByText('0.0120')).toBeNull();
+    expect(screen.queryByText('-0.01')).toBeNull();
     expect(screen.getAllByText('Actual').length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText('Estimated').length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText('US.MSFT').length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText('US.AAPL').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('Trades 2.25 · Open 1.75')).toBeInTheDocument();
+  });
+});
+
+describe('EquityCurve tone and range', () => {
+  it('draws a losing curve in the loss colour with matching last-value text and range ticks', () => {
+    render(
+      <EquityCurve
+        points={[{ time: 0, value: 1 }, { time: 1, value: 0.98 }]}
+        dated={false}
+        rangeStart="2026-09-01"
+        rangeEnd="2026-12-30"
+      />,
+    );
+    expect(screen.getByTestId('equity-range-start')).toHaveTextContent('2026-09-01');
+    expect(screen.getByTestId('equity-range-end')).toHaveTextContent('2026-12-30');
+    const last = screen.getByTestId('equity-last');
+    expect(last).toHaveTextContent('Last 0.9800 · -2.00%');
+    expect(last).toHaveClass('is-loss');
+    expect((chartAddSeries.mock.calls[0] as unknown as [unknown, { color?: string }])[1].color).toBe('#F85149');
   });
 });
 
@@ -367,27 +409,3 @@ describe('Rules page (private assets)', () => {
   });
 });
 
-describe('Autopilot chat approval card', () => {
-  it('approves the autopilot order and settles the interrupted call', async () => {
-    postMock.mockResolvedValueOnce(ok({ id: 'ao-1', state: 'submitted' }));
-    const onApprove = vi.fn();
-    const onReject = vi.fn();
-    render(
-      <AutopilotApprovalCard
-        data={{
-          status: 'pending', toolName: 'place_order', server: 'futu', tool: 'place_order', args: {}, actionIndex: 0, actionCount: 1,
-          autopilotOrder: { id: 'ao-1', symbol: 'US.AAPL', side: 'BUY', qty: 5, price: 200, order_type: 'NORMAL', trd_env: 'SIMULATE', account_id: '****0001', action: 'enter', reason: 'per-ticket confirm' },
-        } as never}
-        onApprove={onApprove}
-        onReject={onReject}
-      />,
-    );
-    expect(screen.getByText('Authorization A · autopilot order')).toBeInTheDocument();
-    expect(screen.getByText('per-ticket confirm')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
-    await waitFor(() => expect(postMock).toHaveBeenCalledWith('/api/v1/autopilot/orders/ao-1/approve'));
-    expect(onApprove).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText('Done: Submitted')).toBeInTheDocument();
-    expect(within(document.body).queryByText('Reject')).toBeNull();
-  });
-});

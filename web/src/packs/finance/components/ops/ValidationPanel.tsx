@@ -272,7 +272,7 @@ function LayerRow({ name, layer }: { name: (typeof LAYERS)[number]; layer: Valid
   );
 }
 
-function RunPanel({ run }: { run: TrialRun }) {
+function RunPanel({ run, rangeStart, rangeEnd }: { run: TrialRun; rangeStart?: string; rangeEnd?: string }) {
   const { t } = useTranslation();
   const { num, signedPct, dt } = useOpsFormatters();
   const metrics = run.metrics ?? {};
@@ -338,7 +338,7 @@ function RunPanel({ run }: { run: TrialRun }) {
       <OpsCard title={t('financeOps:validation.curveTitle')} subtitle={t('financeOps:validation.curveSub')}>
         {curve.points.length >= 2 ? (
           <>
-            <EquityCurve points={curve.points} dated={curve.dated} />
+            <EquityCurve points={curve.points} dated={curve.dated} rangeStart={rangeStart} rangeEnd={rangeEnd} />
             <div className="ops-chart-note">
               {t('financeOps:validation.curveNote', { count: curve.points.length })}
             </div>
@@ -448,7 +448,7 @@ function TrialDetail({ trialId }: { trialId: string }) {
               <span className="ops-small ops-muted">{t('financeOps:validation.runsCount', { count: runs.length })}</span>
             </div>
           )}
-          {latest && <RunPanel key={latest.id} run={latest} />}
+          {latest && <RunPanel key={latest.id} run={latest} rangeStart={detail.start_date} rangeEnd={detail.end_date} />}
         </>
       )}
     </div>

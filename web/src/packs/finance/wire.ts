@@ -6,7 +6,6 @@ import type { WakeupOrder, WakeupPrice } from './wakeups/types';
 import type { PriceFormFields, PriceTriggerConfig } from './automations/types';
 import type { ReplayFeed } from './replay/replayFeed';
 import type { ChartAsk } from './chat/chartTabKind';
-import type { AutopilotApprovalProposal } from './hooks/financeOpsApi';
 
 declare module '@/packs/wire' {
   interface PackRequestContext {
@@ -30,8 +29,6 @@ declare module '@/packs/wire' {
     /** The order this call would place, for the card that asks about the
      *  trade. Null for a call that places none. */
     order?: OrderProposal | null;
-    /** An autopilot order awaiting the owner's "授权甲" per-ticket approval. */
-    autopilotOrder?: AutopilotApprovalProposal | null;
   }
 
   interface PackThreadReadings {

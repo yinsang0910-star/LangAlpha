@@ -134,12 +134,14 @@ function OrderActions({
 }: {
   order: AutopilotOrder;
   busy: ActionKind | null;
-  onAction: (id: string, kind: ActionKind) => void;
+  onAction: (order: AutopilotOrder, kind: ActionKind) => void;
 }) {
   const { t } = useTranslation();
   // Real-money orders are read-only here: no approve, reject or reconcile may
   // ever reach the broker for a REAL account.
   if (!isSimulate(order.trd_env)) return null;
+  // autopilot.py accepts decisions only from awaiting_approval; proposed or a
+  // missing state must never offer approve/reject.
   const awaiting = order.state === 'awaiting_approval';
   const reconcilable = BROKER_STATES.has(order.state);
   if (!awaiting && !reconcilable) return null;
@@ -147,16 +149,16 @@ function OrderActions({
     <div className="ops-actions">
       {awaiting && (
         <>
-          <OpsButton variant="primary" size="sm" busy={busy === 'approve'} onClick={() => onAction(order.id, 'approve')}>
+          <OpsButton variant="primary" size="sm" busy={busy === 'approve'} onClick={() => onAction(order, 'approve')}>
             {t('financeOps:autopilot.approve')}
           </OpsButton>
-          <OpsButton variant="danger" size="sm" busy={busy === 'reject'} onClick={() => onAction(order.id, 'reject')}>
+          <OpsButton variant="danger" size="sm" busy={busy === 'reject'} onClick={() => onAction(order, 'reject')}>
             {t('financeOps:autopilot.reject')}
           </OpsButton>
         </>
       )}
       {reconcilable && (
-        <OpsButton variant="secondary" size="sm" busy={busy === 'reconcile'} onClick={() => onAction(order.id, 'reconcile')}>
+        <OpsButton variant="secondary" size="sm" busy={busy === 'reconcile'} onClick={() => onAction(order, 'reconcile')}>
           {t('financeOps:autopilot.reconcile')}
         </OpsButton>
       )}
@@ -195,16 +197,21 @@ function ConfigCard() {
       title={t('financeOps:autopilot.configTitle')}
       subtitle={t('financeOps:autopilot.configSub')}
       actions={
-        <>
-          <OpsBadge tone={cfg.enabled ? 'success' : 'neutral'}>
-            {cfg.enabled ? t('financeOps:autopilot.enabled') : t('financeOps:autopilot.disabled')}
-          </OpsBadge>
-          <OpsBadge tone={isSimulate(cfg.trd_env) ? 'success' : 'info'}>
-            {isSimulate(cfg.trd_env) && cfg.enabled
-              ? envModeLabel(cfg.trd_env, t)
-              : labelOf(ENV_KEYS, cfg.trd_env, t)}
-          </OpsBadge>
-        </>
+        isSimulate(cfg.trd_env) ? (
+          <>
+            <OpsBadge tone={cfg.enabled ? 'success' : 'neutral'}>
+              {cfg.enabled ? t('financeOps:autopilot.enabled') : t('financeOps:autopilot.disabled')}
+            </OpsBadge>
+            <OpsBadge tone="success">
+              {cfg.enabled ? envModeLabel(cfg.trd_env, t) : labelOf(ENV_KEYS, cfg.trd_env, t)}
+            </OpsBadge>
+          </>
+        ) : (
+          <>
+            <OpsBadge tone="info">{labelOf(ENV_KEYS, cfg.trd_env, t)}</OpsBadge>
+            <OpsBadge>{t('financeOps:autopilot.configReadOnly')}</OpsBadge>
+          </>
+        )
       }
     >
       <div className="ops-stack">
@@ -341,7 +348,7 @@ function ApprovalQueue({
   feedback,
 }: {
   busyOf: (id: string) => ActionKind | null;
-  onAction: (id: string, kind: ActionKind) => void;
+  onAction: (order: AutopilotOrder, kind: ActionKind) => void;
   feedback: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -389,7 +396,7 @@ function OrdersCard({
   feedback,
 }: {
   busyOf: (id: string) => ActionKind | null;
-  onAction: (id: string, kind: ActionKind) => void;
+  onAction: (order: AutopilotOrder, kind: ActionKind) => void;
   feedback: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -447,7 +454,15 @@ export function AutopilotView() {
   const [feedback, setFeedback] = useState<{ tone: 'accent' | 'danger'; text: string } | null>(null);
   const { dt } = useOpsFormatters();
 
-  const runAction = async (id: string, kind: ActionKind) => {
+  const runAction = async (order: AutopilotOrder, kind: ActionKind) => {
+    // Guard execution as well as rendering: only a simulated awaiting order
+    // may be approved/rejected, and only a simulated broker-state order reconciled.
+    if (kind === 'reconcile') {
+      if (!(BROKER_STATES.has(order.state) && isSimulate(order.trd_env))) return;
+    } else if (!(order.state === 'awaiting_approval' && isSimulate(order.trd_env))) {
+      return;
+    }
+    const id = order.id;
     setFeedback(null);
     try {
       const row = await action.mutateAsync({ id, kind });
@@ -466,7 +481,7 @@ export function AutopilotView() {
 
   const busyOf = (id: string): ActionKind | null =>
     action.isPending && action.variables?.id === id ? action.variables.kind : null;
-  const onAction = (id: string, kind: ActionKind) => void runAction(id, kind);
+  const onAction = (order: AutopilotOrder, kind: ActionKind) => void runAction(order, kind);
   const feedbackNode = feedback ? <OpsCallout tone={feedback.tone}>{feedback.text}</OpsCallout> : null;
 
   return (

@@ -76,7 +76,8 @@
     "accountsSubEmbedded": "The live Futu client connection status is shown on the Connections tab of this page; the accounts below are historical snapshots saved by ledger sync, not live connectivity.",
     "selectedBadge": "••{{tail}} · {{mode}}",
     "selectedAccountBanner": "Selected account: ••{{tail}} · {{mode}}. Paper accounts may schedule and approve; live accounts are read-only for review and reconciliation.",
-    "accountTail": "••••{{tail}}"
+    "accountTail": "••••{{tail}}",
+    "currencyMissing": "Currency not provided"
   },
   "autopilot": {
     "kicker": "Autopilot",
@@ -142,7 +143,8 @@
       "haltNoThreshold": "Risk: halt-all is on but no drawdown threshold is set",
       "invalidConfig": "Risk: configuration invalid; skipped this run",
       "other": "Risk note (expand details for the raw record)"
-    }
+    },
+    "configReadOnly": "Read-only"
   },
   "labels": {
     "state": {
@@ -366,6 +368,13 @@
       "disabled": "Disabled",
       "submitting": "Submitting",
       "waitingSubmit": "Waiting to submit"
+    },
+    "accountTag": {
+      "stockAndOption": "Stocks & options",
+      "stock": "Stocks",
+      "option": "Options",
+      "hkFund": "HK funds",
+      "usFund": "US funds"
     }
   },
   "rotation": {
@@ -548,7 +557,8 @@
     "layerMetrics": "Layer metrics",
     "rawMetrics": "Full metrics and data provenance",
     "rawReasons": "Raw gate reasons (English formulas)",
-    "reasonsInRaw": "The five-layer check did not pass; open the folded raw reasons for details."
+    "reasonsInRaw": "The five-layer check did not pass; open the folded raw reasons for details.",
+    "curveLast": "Last {{value}} · {{pct}}"
   },
   "paper": {
     "trialsTitle": "30-trade paper trials",
@@ -698,7 +708,7 @@
     "scopeRevisionHint": "A revision keeps the asset's scope; it cannot be changed here.",
     "structured": "Structured content (JSON)",
     "structuredHint": "Follow the asset's contract; the quick fields above stay in sync with this",
-    "evidence": "Evidence (JSON array)",
+    "evidence": "Evidence",
     "evidenceHint": "Optional supporting evidence list",
     "submit": "Submit for approval",
     "submitting": "Submitting…",
@@ -757,7 +767,9 @@
       "priority": "Priority",
       "reason": "Reason"
     },
-    "fullBody": "Show full text"
+    "fullBody": "Show full text",
+    "realAutopilotReadOnly": "Live config · read-only",
+    "realAutopilotBlocked": "A live autopilot config is read-only; proposing, approving or enabling it is blocked."
   },
   "approval": {
     "title": "Authorization A · autopilot order",
@@ -769,7 +781,7 @@
     "failed": "That action failed. Please retry.",
     "resultLost": "Approved without a tool result; reconcile it on the Risk & approvals page.",
     "replayNote": "This is an earlier approval record and can no longer be acted on.",
-    "realReadOnly": "Live orders are shown read-only; approve, reject and submit are disabled in chat."
+    "realReadOnly": "Live · read-only, ordering disabled"
   },
   "strategies": {
     "kicker": "Quant validation",

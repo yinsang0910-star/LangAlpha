@@ -1,5 +1,4 @@
 import { readTypedTicker } from '@/lib/marketUtils';
-import { OrderApprovalCard } from '../chat/orders/OrderApprovalCard';
 import { AutopilotApprovalCard } from '../components/ops/AutopilotApprovalCard';
 import { OrderReceiptCard } from '../chat/orders/OrderReceiptCard';
 import type { ChatPart } from '@/packs/slots/chat';
@@ -57,7 +56,7 @@ const chat: ChatPart = {
   wakeups: { price: priceWakeups, order: orderWakeups },
   userDecks: [ChartSelectionDeck],
   // A person deciding on a trade, drawn in the shape of the receipt it becomes.
-  approvals: { autopilotOrder: AutopilotApprovalCard, order: AutopilotApprovalCard },
+  approvals: { order: AutopilotApprovalCard },
   appActions: [{ key: 'dashboard', Offer: PinAppOffer }],
   issueCategories: [{ value: 'Wrong ticker or company', key: 'wrongTicker', place: { after: 'incorrectData' } }],
 };

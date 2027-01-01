@@ -205,6 +205,14 @@ export const FEE_SOURCE_KEYS: Record<string, string> = {
   unavailable: 'financeOps:labels.feeSource.unavailable',
 };
 
+export const ACCOUNT_TAG_KEYS: Record<string, string> = {
+  STOCK_AND_OPTION: 'financeOps:labels.accountTag.stockAndOption',
+  STOCK: 'financeOps:labels.accountTag.stock',
+  OPTION: 'financeOps:labels.accountTag.option',
+  HKFUND: 'financeOps:labels.accountTag.hkFund',
+  USFUND: 'financeOps:labels.accountTag.usFund',
+};
+
 export const LEDGER_ORDER_STATUS_KEYS: Record<string, string> = {
   SUBMITTED: 'financeOps:labels.orderStatus.submitted',
   FILLED: 'financeOps:labels.orderStatus.filled',

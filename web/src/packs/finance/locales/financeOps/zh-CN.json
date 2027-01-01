@@ -76,7 +76,8 @@
     "accountsSubEmbedded": "富途客户端当前实时连接状态见本页「连接」标签；以下是账本同步保存的历史账户快照，不代表客户端此刻在线。",
     "selectedBadge": "尾号 {{tail}} · {{mode}}",
     "selectedAccountBanner": "当前选中账户：尾号 {{tail}} · {{mode}}。模拟盘可调度与审批；实盘仅只读查看与对账。",
-    "accountTail": "尾号 {{tail}}"
+    "accountTail": "尾号 {{tail}}",
+    "currencyMissing": "币种未提供"
   },
   "autopilot": {
     "kicker": "自动调度",
@@ -142,7 +143,8 @@
       "haltNoThreshold": "风控：已开启回撤后全部暂停，但未设置回撤阈值",
       "invalidConfig": "风控：配置无效，已跳过本轮风控",
       "other": "风控提示（展开详情查看原始记录）"
-    }
+    },
+    "configReadOnly": "仅只读"
   },
   "labels": {
     "state": {
@@ -366,6 +368,13 @@
       "disabled": "已失效",
       "submitting": "提交中",
       "waitingSubmit": "等待提交"
+    },
+    "accountTag": {
+      "stockAndOption": "股票与期权",
+      "stock": "股票",
+      "option": "期权",
+      "hkFund": "港股基金",
+      "usFund": "美股基金"
     }
   },
   "rotation": {
@@ -548,7 +557,8 @@
     "layerMetrics": "该层指标",
     "rawMetrics": "完整指标与数据快照",
     "rawReasons": "原始判定依据（英文公式）",
-    "reasonsInRaw": "未通过五层检验，英文原始判定依据已收起，展开可查看。"
+    "reasonsInRaw": "未通过五层检验，英文原始判定依据已收起，展开可查看。",
+    "curveLast": "末值 {{value}} · {{pct}}"
   },
   "paper": {
     "trialsTitle": "30 笔试炼",
@@ -698,7 +708,7 @@
     "scopeRevisionHint": "修订沿用资产的作用范围，不可在此修改。",
     "structured": "结构化内容（JSON）",
     "structuredHint": "按该资产的契约填写；上方快捷字段与这里保持同步",
-    "evidence": "证据（JSON 数组）",
+    "evidence": "证据",
     "evidenceHint": "可选的支撑证据列表",
     "submit": "提交审批",
     "submitting": "提交中…",
@@ -757,7 +767,9 @@
       "priority": "优先级",
       "reason": "说明"
     },
-    "fullBody": "展开完整正文"
+    "fullBody": "展开完整正文",
+    "realAutopilotReadOnly": "实盘配置 · 仅只读",
+    "realAutopilotBlocked": "实盘自动调度配置仅只读，禁止提议、审批或启用。"
   },
   "approval": {
     "title": "授权甲 · 自动调度委托",
@@ -769,7 +781,7 @@
     "failed": "操作失败，请重试。",
     "resultLost": "已批准但未收到工具结果，请到风控审批页对账。",
     "replayNote": "这是一条历史审批记录，无法再操作。",
-    "realReadOnly": "实盘订单仅只读展示，禁止在聊天中审批、拒绝或提交。"
+    "realReadOnly": "实盘 · 只读不可下单"
   },
   "strategies": {
     "kicker": "量化验证",

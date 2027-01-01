@@ -26,7 +26,7 @@ import {
   useLedgerSnapshot,
   useSyncRuns,
 } from '../../hooks/useFinanceOps';
-import { ENV_KEYS, FINDING_KIND_KEYS, LEDGER_ORDER_STATUS_KEYS, SEVERITY_KEYS, SIDE_KEYS, SYNC_STATUS_KEYS, envModeLabel, isSimulate, labelOf } from './labels';
+import { ACCOUNT_TAG_KEYS, ENV_KEYS, FINDING_KIND_KEYS, LEDGER_ORDER_STATUS_KEYS, SEVERITY_KEYS, SIDE_KEYS, SYNC_STATUS_KEYS, envModeLabel, isSimulate, labelOf } from './labels';
 import {
   OpsBadge,
   OpsButton,
@@ -96,9 +96,11 @@ function AccountCard({
       </div>
       <div className="ops-row" style={{ marginTop: 8 }}>
         {(account.markets ?? []).map((market) => (
-          <span key={market} className="ops-chip">{market}</span>
+          <span key={market} className="ops-chip">{labelOf(ACCOUNT_TAG_KEYS, market, t)}</span>
         ))}
-        {account.sim_acc_type ? <span className="ops-chip">{account.sim_acc_type}</span> : null}
+        {account.sim_acc_type && account.sim_acc_type !== 'N/A' ? (
+          <span className="ops-chip">{labelOf(ACCOUNT_TAG_KEYS, account.sim_acc_type, t)}</span>
+        ) : null}
       </div>
       <div className="ops-small ops-muted" style={{ marginTop: 8 }}>
         {t('financeOps:portfolio.lastSeen')} {dt(account.last_seen)}
@@ -349,13 +351,14 @@ export function PortfolioView({ embedded = false }: { embedded?: boolean }) {
 
   const frozen = frozenCashOf(snapshot);
   const currency = snapshot?.currency ?? '';
-  const amount = (value: number | null | undefined, cur = currency) =>
+  const missingCurrency = currency ? undefined : t('financeOps:portfolio.currencyMissing');
+  const amount = (value: number | null | undefined) =>
     value === null || value === undefined ? (
       '—'
     ) : (
       <span className="ops-money">
         {num(value, 2)}
-        {cur ? <span className="ops-money-cur"> {cur}</span> : null}
+        {currency ? <span className="ops-money-cur"> {currency}</span> : null}
       </span>
     );
 
@@ -425,22 +428,29 @@ export function PortfolioView({ embedded = false }: { embedded?: boolean }) {
                 label={t('financeOps:portfolio.totalAssets')}
                 value={amount(snapshot.total_assets)}
                 sub={
-                  identity ? (
-                    <>
-                      <span className="ops-sub-line">{t('financeOps:portfolio.accountTail', { tail: identity.tail })}</span>
-                      <span className="ops-sub-line">{identity.mode}</span>
-                    </>
-                  ) : undefined
+                  <>
+                    {identity ? (
+                      <>
+                        <span className="ops-sub-line">{t('financeOps:portfolio.accountTail', { tail: identity.tail })}</span>
+                        <span className="ops-sub-line">{identity.mode}</span>
+                      </>
+                    ) : null}
+                    {missingCurrency ? <span className="ops-sub-line">{missingCurrency}</span> : null}
+                  </>
                 }
               />
-              <OpsMetric label={t('financeOps:portfolio.cash')} value={amount(snapshot.cash)} />
+              <OpsMetric label={t('financeOps:portfolio.cash')} value={amount(snapshot.cash)} sub={missingCurrency} />
               <OpsMetric
                 label={t('financeOps:portfolio.frozen')}
                 value={frozen === null ? '—' : amount(frozen)}
-                sub={frozen === null ? t('financeOps:common.notProvided') : undefined}
+                sub={frozen === null ? t('financeOps:common.notProvided') : missingCurrency}
               />
-              <OpsMetric label={t('financeOps:portfolio.marketVal')} value={amount(snapshot.market_val)} />
-              <OpsMetric label={t('financeOps:portfolio.currency')} value={snapshot.currency || '—'} sub={dt(snapshot.observed_at)} />
+              <OpsMetric label={t('financeOps:portfolio.marketVal')} value={amount(snapshot.market_val)} sub={missingCurrency} />
+              <OpsMetric
+                label={t('financeOps:portfolio.currency')}
+                value={snapshot.currency || t('financeOps:portfolio.currencyMissing')}
+                sub={dt(snapshot.observed_at)}
+              />
             </div>
           )}
 
