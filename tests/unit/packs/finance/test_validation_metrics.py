@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import itertools
+from time import perf_counter
+
 import numpy as np
 import pytest
 
 from src.packs.finance.validation.metrics import (
+    PboResult,
+    _column_sharpe,
     block_bootstrap_ci,
     deflated_sharpe_ratio,
     max_drawdown,
@@ -169,3 +174,93 @@ def test_champion_at_odd_median_receives_half_credit():
     # The first and second columns exchange first and second place across halves.
     matrix = [[2, 1, -1], [3, 2, 0], [1, 2, -1], [2, 3, 0]]
     assert pbo_cscv(matrix, n_train_blocks=1).pbo == 0.5
+
+
+def _brute_pbo(matrix: np.ndarray, n_train_blocks: int) -> PboResult:
+    matrix = np.unique(np.asarray(matrix, dtype=float), axis=1)
+    n_periods, n_trials = matrix.shape
+    n_splits = 2 * n_train_blocks
+    bounds = [int(round(i * n_periods / n_splits)) for i in range(n_splits + 1)]
+    blocks = [matrix[bounds[i] : bounds[i + 1]] for i in range(n_splits)]
+    median = (n_trials + 1) / 2.0
+    below_median = 0
+    total = 0
+    for train_idx in itertools.combinations(range(n_splits), n_train_blocks):
+        train_set = set(train_idx)
+        train_rows = np.concatenate([blocks[i] for i in train_idx], axis=0)
+        test_rows = np.concatenate(
+            [blocks[i] for i in range(n_splits) if i not in train_set], axis=0
+        )
+        train_perf = _column_sharpe(train_rows)
+        test_perf = _column_sharpe(test_rows)
+        champions = np.flatnonzero(train_perf == train_perf.max())
+        # Split training ties equally. Exact out-of-sample medians are neutral.
+        for champion in champions:
+            score = test_perf[champion]
+            rank = (
+                1
+                + np.count_nonzero(test_perf > score)
+                + (np.count_nonzero(test_perf == score) - 1) / 2
+            )
+            below_median += (
+                1.0 if rank > median else 0.5 if rank == median else 0.0
+            ) / len(champions)
+        total += 1
+    return PboResult(
+        pbo=below_median / total if total else 0.0,
+        n_splits=total,
+        n_trials=n_trials,
+        n_periods=n_periods,
+        n_train_blocks=n_train_blocks,
+    )
+
+
+def _assert_pbo_matches(actual: PboResult, expected: PboResult) -> None:
+    assert abs(actual.pbo - expected.pbo) <= 1e-12
+    assert actual.n_splits == expected.n_splits
+    assert actual.n_trials == expected.n_trials
+    assert actual.n_periods == expected.n_periods
+    assert actual.n_train_blocks == expected.n_train_blocks
+
+
+@pytest.mark.parametrize(
+    ("periods", "trials", "blocks"),
+    [(2, 3, 1), (3, 4, 1), (16, 2, 2), (25, 5, 3), (77, 8, 4), (120, 9, 5), (137, 7, 6)],
+)
+def test_pbo_random_splits_match_reference(periods, trials, blocks):
+    matrix = np.random.default_rng(periods).normal(size=(periods, trials))
+    _assert_pbo_matches(pbo_cscv(matrix, n_train_blocks=blocks), _brute_pbo(matrix, blocks))
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [
+        [[0.01, i, -i] for i in range(4)] + [[i, -i, i + 1] for i in range(4)],
+        [[1, 2, 3]] * 8,  # All champions, all test ranks tied.
+        [[1, 2, -1], [2, 4, 0], [1, -1, 0], [2, 0, 1]],  # Two champions.
+        [[2, 1, -1], [3, 2, 0], [1, 2, -1], [2, 3, 0]],  # Exact median.
+        [[1, 1, 2], [2, 2, 0], [0, 0, 2], [1, 1, 3]],  # Duplicate trial.
+    ],
+)
+def test_pbo_ties_match_reference(matrix):
+    data = np.asarray(matrix, dtype=float)
+    _assert_pbo_matches(pbo_cscv(data, n_train_blocks=1), _brute_pbo(data, 1))
+
+
+def test_pbo_eight_block_speedup(capsys):
+    matrix = np.random.default_rng(216).normal(size=(256, 24))
+    start = perf_counter()
+    expected = _brute_pbo(matrix, 8)
+    middle = perf_counter()
+    actual = pbo_cscv(matrix, n_train_blocks=8)
+    end = perf_counter()
+    reference_ms = (middle - start) * 1000
+    optimized_ms = (end - middle) * 1000
+    with capsys.disabled():
+        print(
+            f"\nCSCV: {reference_ms:.2f} ms -> {optimized_ms:.2f} ms "
+            f"({reference_ms / optimized_ms:.1f}x), PBO={actual.pbo:.12f}"
+        )
+    _assert_pbo_matches(actual, expected)
+    assert actual.n_splits == 12_870
+    assert optimized_ms * 5 <= reference_ms
