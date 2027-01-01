@@ -931,7 +931,7 @@ async def test_exit_uses_holdings_capped_by_lot_after_valid_elimination(env):
     [
         ({}, True, None, True),
         ({"price": 6.155}, True, None, False),
-        ({"side": "BUY"}, True, None, False),
+        ({"side": "BUY", "action": "enter"}, True, None, True),
         ({"account_id": "90000002"}, True, None, False),
         ({"trd_env": "REAL"}, True, None, False),
         ({"state": "deduped"}, True, None, False),
@@ -1299,6 +1299,80 @@ async def test_second_cycle_does_not_duplicate_enter_order(env):
     )
     assert len(env["db"].orders) == 1
     assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotate", [False, True])
+async def test_stale_buy_waits_for_cancellation_before_reusing_cash(env, monkeypatch, rotate):
+    monkeypatch.setattr(service, "_regular_session", lambda market: True)
+    snaps, bars = universe()
+    api = FakeAdapter()
+    api.cancel_order = Mock()
+    args = dict(snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=api)
+    first = await service.sync_cycle(OWNER, **args)
+    old = env["db"].orders[first["orders"][0]["id"]]
+    assert (old["price"], old["qty"]) == (10, 20)
+    if rotate:
+        bars["AAA.US"], bars["BBB.US"] = bars["BBB.US"], bars["AAA.US"]
+        env["db"].ledger.latest_snapshot.return_value["cash"] = 400
+    else:
+        snaps[0]["ask_price"] = 13
+
+    waiting = await service.sync_cycle(OWNER, **args)
+    api.cancel_order.assert_called_once_with(90000001, "SIMULATE", "US", order_id="FUTU-1")
+    assert old["state"] == "cancelling" and not waiting["orders"]
+    assert waiting["summary"]["cancelled_buys"] == [{
+        "order_id": old["id"],
+        "symbol": "AAA.US",
+        "reason": "inactive_buy" if rotate else "price_increased",
+    }]
+    assert waiting["summary"]["allocation"]["strategies"][0]["pending"] == 200
+
+    result = await service.sync_cycle(
+        OWNER, **args, broker_orders=[_fill_row("FUTU-1", "CANCELLED_ALL", 0)]
+    )
+    assert old["state"] == "cancelled"
+    plan = result["summary"]["allocation"]
+    assert plan["frozen"] == plan["strategies"][0]["pending"] == 0
+    expected = ("BBB.US", 10, 20) if rotate else ("AAA.US", 13, 10)
+    assert [(c["code"], c["price"], c["qty"]) for c in api.calls[1:]] == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case, error, state",
+    [
+        ("dry_run", None, "submitted"),
+        ("closed", None, "submitted"),
+        ("missing_id", None, "submitted"),
+        ("unsupported", None, "submitted"),
+        ("unchanged", None, "submitted"),
+        ("unknown", TimeoutError("timeout"), "cancelling"),
+        ("rejected", ValueError("rejected"), "submitted"),
+    ],
+)
+async def test_buy_cancel_guards_and_failures(env, monkeypatch, case, error, state):
+    monkeypatch.setattr(service, "_regular_session", lambda market: case != "closed")
+    snaps, bars = universe()
+    api = FakeAdapter()
+    args = dict(snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=api)
+    first = await service.sync_cycle(OWNER, **args)
+    old = env["db"].orders[first["orders"][0]["id"]]
+    if case == "missing_id":
+        old["futu_order_id"] = None
+    cancel = Mock(side_effect=error)
+    if case != "unsupported":
+        api.cancel_order = cancel
+    snaps[0]["ask_price"] = 10 if case == "unchanged" else 11
+    result = await service.sync_cycle(OWNER, **args, place=case != "dry_run")
+    assert result["run"]["status"] == "done"
+    assert old["state"] == state and len(api.calls) == 1
+    assert "cancelled_buys" not in result["summary"]
+    if error:
+        cancel.assert_called_once()
+        assert str(error) in old["error"] == result["summary"]["cancel_errors"][0]["error"]
+    else:
+        cancel.assert_not_called()
 
 
 @pytest.mark.asyncio
