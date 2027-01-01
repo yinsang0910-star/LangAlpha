@@ -4,6 +4,7 @@ that a removal takes away only what it set."""
 import asyncio
 import json
 import os
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -156,7 +157,9 @@ class TestNeedsSetup:
             return await step._status_from(rows)
 
     async def test_a_new_deployment_needs_it(self):
-        assert (await self._status({}))["needs_setup"] is True
+        status = await self._status({})
+        assert status["needs_setup"] is (sys.platform != "win32")
+        assert status["sandbox"]["pure_research"] is (sys.platform == "win32")
 
     async def test_finishing_it_ends_it(self):
         status = await self._status({"SETUP_COMPLETED": "1"})
@@ -295,7 +298,10 @@ class TestOfferedProviders:
         monkeypatch.setenv("E2B_API_KEY", "k")
         monkeypatch.setenv("LANGALPHA_LOCAL_COMPUTER", "1")
         monkeypatch.setenv("LANGALPHA_OWNER_SECRET", "s3cret")
-        assert self._offered("local") == ("local", "e2b", "docker")
+        if sys.platform == "win32":
+            assert self._offered("local") == ("e2b", "docker")
+        else:
+            assert self._offered("local") == ("local", "e2b", "docker")
 
     def test_local_is_offered_only_as_the_choice(self, monkeypatch):
         monkeypatch.setenv("LANGALPHA_LOCAL_COMPUTER", "1")

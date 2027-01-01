@@ -159,6 +159,30 @@ class BindingsInput(BaseModel):
     model_config = {"extra": "forbid"}
 
 
+async def adapter_status() -> str:
+    import os
+    import httpx
+
+    token = os.getenv("FUTU_OPEND_ADAPTER_TOKEN", "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=1) as client:
+            response = await client.get("http://127.0.0.1:7783/status", headers=headers)
+        if response.status_code in (401, 403):
+            return "适配器鉴权失败，请核对两端的 FUTU_OPEND_ADAPTER_TOKEN。"
+        response.raise_for_status()
+        detail = response.json()["detail"]
+        if not isinstance(detail, str):
+            raise ValueError("Invalid adapter status")
+        return detail
+    except httpx.RequestError:
+        return "未连接到本机 7783 端口，请启动富途适配器。"
+    except (httpx.HTTPStatusError, ValueError, KeyError, TypeError):
+        return "本机 7783 未返回适配器状态，请检查运行版本。"
+    except Exception:
+        return "本机 7783 适配器状态暂时不可用，请检查连接。"
+
+
 async def _require_plugin(name: str, user_id: CurrentUserId) -> dict[str, Any]:
     """The installed plugin, or 404 — every endpoint that addresses one."""
     row = await get_plugin(user_id, name)
@@ -281,7 +305,7 @@ async def list_plugins_endpoint(user_id: CurrentUserId) -> PluginListResponse:
     deployment_disabled = {s.name for s in declared if not s.enabled}
     # Bundles ship with the app rather than being installed, so they lead the
     # list and are not counted against the user's slots.
-    return PluginListResponse(
+    response = PluginListResponse(
         plugins=[
             *await list_bundled(
                 disables.bundles,
@@ -303,6 +327,11 @@ async def list_plugins_endpoint(user_id: CurrentUserId) -> PluginListResponse:
         max_plugins=MAX_PLUGINS_PER_USER,
         remaining_slots=max(0, MAX_PLUGINS_PER_USER - len(rows)),
     )
+
+    for plugin in response.plugins:
+        if plugin.name == "futu-opend":
+            plugin.description = await adapter_status() + " " + plugin.description
+    return response
 
 
 async def _plugin_response(

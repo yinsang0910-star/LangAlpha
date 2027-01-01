@@ -231,3 +231,165 @@ def brokerage_names() -> set[str]:
     """
     return set(_BY_NAME)
 
+
+async def trading_rules(owner, cfg, scopes):
+    from src.server.services import private_assets
+    from src.tools.private_assets.tool import record_reads
+
+    selected = [
+        a
+        for a in await private_assets.active_policies(owner)
+        if a["kind"] == "policy"
+        or any((a.get("scope") or {}).get(k) == v for k, v in scopes.items())
+    ]
+    await record_reads(owner, selected, cfg)
+    return selected
+
+
+async def order_policy(ledger, context, seen):
+    from src.server.services.policy_evaluator import PolicyEvaluationError, evaluate
+
+    owner = getattr(ledger, "_user_id", None)
+    if not owner:
+        return None, []
+    run = getattr(ledger, "_run_id", None)
+    used_by = f"turn:{run}" if run else f"thread:{ledger._thread_id}"
+    try:
+        result = await evaluate(
+            action="order.place",
+            context=context,
+            owner_id=owner,
+            used_by=used_by,
+            used_assets=seen,
+        )
+    except PolicyEvaluationError:
+        return "deny", ["授权规则评估失败，订单未发送。"]
+    return result.verdict, result.reasons if result.verdict == "deny" else []
+
+
+async def trading_snapshot(owner: str, section: str | None, cfg: dict) -> dict:
+    from src.server.services import (
+        autopilot,
+        ledger,
+        paper_trials,
+        rotation,
+        strategy_trials,
+    )
+
+    data = {}
+    if section in (None, "accounts"):
+        accounts = []
+        for account in await ledger.list_accounts(owner):
+            if account["trd_env"] != "SIMULATE":
+                continue
+            key = owner, account["acc_id"], account["trd_env"]
+            snapshot = await ledger.latest_snapshot(*key)
+            snapshot_id, positions = await ledger.latest_positions(*key)
+            accounts.append(
+                {
+                    "account": account,
+                    "snapshot": snapshot,
+                    "position_snapshot_id": snapshot_id,
+                    "positions": positions,
+                    "orders": await ledger.list_orders(*key, limit=10),
+                }
+            )
+        data["accounts"] = accounts
+    if section in (None, "recon_finding"):
+        data["recon_finding"] = await ledger.list_findings(
+            owner, trd_env="SIMULATE", limit=10
+        )
+    if section in (None, "autopilot"):
+        try:
+            configs, issues = await autopilot.load_configs(owner)
+        except autopilot.AutopilotConfigMissing as exc:
+            configs, issues = [], [str(exc)]
+        data["autopilot"] = {
+            "configs": configs,
+            "issues": issues,
+            "runs": await autopilot.list_runs(owner, limit=5),
+            "orders": await autopilot.list_orders(owner, limit=10),
+            "submitted": await autopilot.list_orders(
+                owner, state="submitted", limit=10
+            ),
+            "awaiting_approval": await autopilot.list_orders(
+                owner, state="awaiting_approval", limit=10
+            ),
+        }
+        if not section:
+            for key in ("orders", "submitted", "awaiting_approval"):
+                data["autopilot"][key] = [
+                    {
+                        k: order[k]
+                        for k in (
+                            "id",
+                            "account_id",
+                            "symbol",
+                            "side",
+                            "qty",
+                            "price",
+                            "state",
+                            "updated_at",
+                        )
+                        if k in order
+                    }
+                    for order in data["autopilot"][key]
+                ]
+    if section in (None, "rotation"):
+        runs = await rotation.list_runs(owner, limit=1)
+        data["rotation"] = (
+            await rotation.get_run(owner, runs[0]["id"]) if runs else None
+        )
+    if section in (None, "strategy_trials"):
+        strategies = []
+        for trial in await strategy_trials.list_trials(owner, limit=5):
+            history = (await strategy_trials.get_trial(owner, trial["id"]))["runs"]
+            latest = history[0] if history else {}
+            layers = latest.get("layers") or {}
+            if not section:
+                layers = {
+                    name: layer.get("passed")
+                    for name, layer in layers.items()
+                    if isinstance(layer, dict)
+                }
+            strategies.append(
+                {
+                    "id": trial["id"],
+                    "name": trial.get("name"),
+                    "layers": layers,
+                    "verdict": latest.get("verdict"),
+                }
+            )
+        data["strategy_trials"] = strategies
+    if section in (None, "paper_trials"):
+        trials = await paper_trials.list_trials(owner, limit=5)
+        target = None
+        if trials:
+            from src.server.services import private_assets
+            from src.tools.private_assets.tool import record_reads
+
+            gates = await private_assets.active_policies(
+                owner, scope=strategy_trials.GATE_POLICY_SCOPE
+            )
+            for gate in gates:
+                structured = (
+                    gate.get("structured")
+                    or gate.get("version", {}).get("structured")
+                    or {}
+                )
+                layer = structured.get("L4") or {}
+                if "min_closed_trades" in layer:
+                    target = layer["min_closed_trades"]
+                    await record_reads(owner, [gate], cfg)
+                    break
+        data["paper_trials"] = [
+            {
+                "id": trial["id"],
+                "name": trial.get("name"),
+                "state": trial["state"],
+                "target_closed_count": target,
+                "summary": await paper_trials.summary(owner, trial["id"]),
+            }
+            for trial in trials
+        ]
+    return data

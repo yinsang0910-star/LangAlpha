@@ -27,11 +27,13 @@ keeps a local process on the loopback port from calling a write around the
 approval flow. With the tools off, discovery lists the sixteen read tools and
 no direct order tool is bound.
 
-Known trade-off: all three write tools are declared as live orders so the
-ledger's approval mode is conservatively `live`; a `SIMULATE` order therefore
-also stops for approval until the per-call `trd_env` can be read before the
-gate. Under the default trading permission (`approve_each`) every futu write
-asks the user.
+Use `trd_env=SIMULATE` and the exact `account_id` from `futu_list_accounts`.
+Simulation placements use the owner's active order policies. A policy may
+require confirmation or deny placement. REAL writes remain blocked.
+The plugin list reports the adapter status from `GET /status` on port 7783.
+Use the same token in the backend and adapter environments, and restart the
+adapter after changing the order switch. A running adapter does not establish
+that OpenD is signed in or that a ledger snapshot is current.
 
 Run it with `uv run --with "futu-api==10.11.7108" --with "protobuf==6.33.6"
 python -m src.server.futu_opend_adapter`, or in compose with the opt-in profile

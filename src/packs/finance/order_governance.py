@@ -290,6 +290,7 @@ class OrderGovernanceMiddleware(AgentMiddleware):
         # miss here is looked up on the ledger, and a call no gate recorded is
         # refused rather than run unattributed.
         self._attempts: dict[str, str] = {}
+        self._used_assets: set = set()
 
     @property
     def held_tools(self) -> frozenset[str]:
@@ -381,17 +382,56 @@ class OrderGovernanceMiddleware(AgentMiddleware):
             for call in calls
         ]
         proposals: dict[str, Proposed] = {}
+        messages: list[ToolMessage] = []
         for call in calls:
             stamp = self._stamps[call["name"]]
+            order = stamp["order"]
+            args = call["args"]
+            if stamp.get("vendor") == "futu" and args.get("trd_env") == "SIMULATE":
+                stamp = {**stamp, "order": {**order, "mode": "paper"}}
+            verdict = None
+            if order.get("action") == "place":
+                from src.server.services.brokerages import order_policy
+
+                symbol = args.get("code") or args.get("symbol") or args.get("ticker")
+                env = (
+                    args.get("trd_env")
+                    if stamp.get("vendor") == "futu"
+                    else ("SIMULATE" if order.get("mode") == "paper" else "REAL")
+                )
+                context = {
+                    "subject": "owner",
+                    "symbol": symbol,
+                    "market": args.get("market")
+                    or str(symbol or "").partition(".")[0].upper(),
+                    "account": args.get(
+                        "account_id", args.get("acc_id", args.get("account"))
+                    ),
+                    "side": args.get("trd_side", args.get("side")),
+                    "qty": args.get("qty", args.get("quantity")),
+                    "price": args.get("price"),
+                    "trd_env": env,
+                    "tool": "place_order",
+                }
+                verdict, reasons = await order_policy(self._ledger, context, self._used_assets)
+                if verdict and env == "SIMULATE":
+                    stamp = {**stamp, "approval": verdict != "allow"}
+                elif verdict and verdict != "allow":
+                    stamp = {**stamp, "approval": True}
             proposed = await self._ledger.propose(
                 last_ai.id, call["id"], call["name"], stamp, call["args"]
             )
+            if verdict == "deny":
+                reason = "授权规则拒绝下单。" + " ".join(reasons)
+                receipt = await self._ledger.refuse(proposed.attempt_id, reason)
+                messages.append(self._blocked(call, stamp, reason, receipt))
+                continue
             proposals[call["id"]] = proposed
             self._attempts[call["id"]] = proposed.attempt_id
 
-        awaiting = [call for call in calls if proposals[call["id"]].awaiting_decision]
+        awaiting = [call for call in calls if call["id"] in proposals and proposals[call["id"]].awaiting_decision]
         if not awaiting:
-            return None
+            return {"messages": [last_ai, *messages]} if messages else None
 
         answer = interrupt(
             {
@@ -424,7 +464,6 @@ class OrderGovernanceMiddleware(AgentMiddleware):
         if not isinstance(decisions, Mapping):
             decisions = {}
 
-        messages: list[ToolMessage] = []
         for call in awaiting:
             stamp = self._stamps[call["name"]]
             proposal = proposals[call["id"]]

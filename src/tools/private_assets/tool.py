@@ -24,6 +24,16 @@ _KINDS = (
 )
 
 
+async def record_reads(owner: str, items: list[dict], cfg: dict) -> None:
+    from src.server.services.policy_evaluator import record_asset_use
+
+    turn = cfg.get("run_id") or cfg.get("turn_id")
+    used_by = f"turn:{turn}" if turn else f"thread:{cfg.get('thread_id') or 'agent'}"
+    seen = cfg.get("__private_asset_reads", set())
+    for item in items:
+        await record_asset_use(owner, item, used_by, seen)
+
+
 def _owner(config: RunnableConfig) -> str | None:
     return ((config or {}).get("configurable") or {}).get("user_id")
 
@@ -168,6 +178,7 @@ async def get_private_asset(
         asset = await assets.get_asset(owner, asset_id, as_of=when)
     except assets.PrivateAssetError as e:
         return _unavailable(e)
+    await record_reads(owner, [asset], config["configurable"])
     version = asset["version"]
     lines = [
         f"{_citation(asset)} {version['title']}",

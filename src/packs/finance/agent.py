@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 
 def _tool_sets(build: ToolBuild) -> tuple[ToolSet, ...]:
+    from src.packs.finance.tools.trading_context import get_trading_context
     from src.tools.market_data.tool import (
         get_company_overview,
         get_daily_prices,
@@ -50,9 +51,11 @@ def _tool_sets(build: ToolBuild) -> tuple[ToolSet, ...]:
         get_options_chain,  # Options contracts chain with snapshot pricing
         screen_stocks,  # Stock screener with filters
     )
+    if build.own_data:
+        market_data += (get_trading_context,)
     tools = [
         # SEC filings; full text to data/sec/
-        create_sec_filing_tool(build.filesystem_backend),
+        *([create_sec_filing_tool(build.filesystem_backend)] if build.filesystem_backend is not None else []),
         *market_data,
     ]
     if build.feature_enabled("market_watch"):

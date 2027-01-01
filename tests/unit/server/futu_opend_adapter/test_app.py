@@ -181,3 +181,21 @@ async def test_bundle_exposes_reads_only_and_points_at_the_loopback_adapter() ->
     registered = {tool.name for tool in await mcp.list_tools()}
     offered = set(server["tools"])
     assert offered == registered == _READ_TOOLS | _ORDER_TOOLS
+
+
+async def test_status_explains_read_only_and_respects_auth(monkeypatch):
+    for token in (None, "test"):
+        if token:
+            monkeypatch.setenv("FUTU_OPEND_ADAPTER_TOKEN", token)
+            monkeypatch.setenv("FUTU_OPEND_ADAPTER_ENABLE_ORDER_TOOLS", "1")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=build_app()), base_url="http://localhost"
+        ) as client:
+            response = await client.get("/status")
+            if token:
+                assert response.status_code == 401
+                response = await client.get("/status", headers=_bearer(token))
+            assert response.json()["order_tools"] is bool(token)
+            assert ("SIMULATE" if token else "ENABLE_ORDER_TOOLS") in response.json()[
+                "detail"
+            ]

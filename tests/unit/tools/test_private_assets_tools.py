@@ -110,6 +110,7 @@ async def test_search_and_get_only_return_active_versions_in_force(fake):
 
     full = await get_private_asset.ainvoke({"asset_id": asset_id}, config=_config())
     assert f"[asset:{asset_id} v2]" in full
+    assert len(fake.usages) == 1 and fake.usages[0]["version_no"] == 2
     assert "effective:" in full and "..open" in full
     assert "evidence:" in full and "note-1" in full
     assert "content_hash:" in full

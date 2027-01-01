@@ -44,6 +44,35 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+async def _connected_model(user_id: str, is_byok: bool) -> str | None:
+    """Only infer a destination for private prompts when exactly one provider is configured."""
+    from src.llms.llm import LLM
+    from src.server.database.api_keys import get_byok_configs_for_providers
+    from src.server.services.llm.config import deployment_key
+    from src.server.services.llm.user_models import get_model_preference
+
+    candidates = {}
+    if is_byok:
+        prefs = await get_model_preference(user_id, cached=False)
+        for entry in prefs.get("custom_models") or []:
+            if entry.get("provider") and entry.get("name"):
+                candidates.setdefault(entry["provider"], entry["name"])
+    for name, info in LLM.get_model_config().listed_models():
+        if provider := info.get("provider"):
+            candidates.setdefault(provider, name)
+    keys = (
+        await get_byok_configs_for_providers(user_id, list(candidates))
+        if is_byok
+        else {}
+    )
+    connected = [
+        name
+        for provider, name in candidates.items()
+        if keys.get(provider, {}).get("api_key") or deployment_key(provider)
+    ]
+    return connected[0] if len(connected) == 1 else None
+
+
 def thread_resolver(
     user_id: str,
     thread_id: str,
@@ -85,19 +114,50 @@ def thread_resolver(
             # work to runs with every part.
             read.append(await TurnBot.of_thread(thread, user_id=identity.owner))
         with read[0].scope.bound():
-            return await resolve_llm_config(
-                runtime.agent_config,
-                user_id,
-                model,
-                is_byok,
-                reasoning_effort=effort,
-                fast_mode=fast,
-                thread_id=thread_id,
-                enabled_subagents=enabled_subagents,
-                workspace_id=route.workspace_id,
-                identity=identity,
-                role=route.role,
-            )
+            from src.config.settings import HOST_MODE
+
+            async def configured(name):
+                return await resolve_llm_config(
+                    runtime.agent_config,
+                    user_id,
+                    name,
+                    is_byok,
+                    reasoning_effort=effort,
+                    fast_mode=fast,
+                    thread_id=thread_id,
+                    enabled_subagents=enabled_subagents,
+                    workspace_id=route.workspace_id,
+                    identity=identity,
+                    role=route.role,
+                )
+
+            try:
+                return await configured(model)
+            except (ValueError, HTTPException) as exc:
+                if isinstance(exc, ValueError):
+                    if not str(exc).startswith("No model configured."):
+                        raise
+                    detail = {"type": "model_required"}
+                else:
+                    detail = exc.detail
+                if (
+                    HOST_MODE != "oss"
+                    or not isinstance(detail, dict)
+                    or detail.get("type")
+                    not in (
+                        "model_required",
+                        "byok_key_required",
+                    )
+                ):
+                    raise
+                if not model and detail["type"] == "model_required":
+                    if selected := await _connected_model(user_id, is_byok):
+                        return await configured(selected)
+                detail["message"] = (
+                    "请在设置 → 模型中添加可用的 API 密钥并选择模型，或在 .env 中配置模型密钥后重启服务。"
+                )
+                detail["link"] = {"url": "/settings?tab=model", "label": "打开模型设置"}
+                raise HTTPException(status_code=400, detail=detail) from exc
 
     return resolve
 
@@ -114,6 +174,47 @@ async def thread_route(thread_id: str, user_id: str) -> tuple[dict[str, Any], Tu
         raise HTTPException(status_code=404, detail=f"Thread not found: {thread_id}")
     workspace = await get_workspace(str(row["workspace_id"]))
     return row, turn_route(user_id, workspace)
+
+
+async def _research_view(session, workspace_id, owner):
+    from harness.core.mcp_registry import get_global_registry
+    from harness.core.session import EgressBinding
+    from src.config.env import EGRESS_RELAY_SECRET
+    from src.server.database.workspace import get_workspace_identity
+    from src.server.database.egress_grants import active_relay_grants_for_computer
+    from src.server.services.computer_manager._types import WorkspaceToolView
+    from src.server.services.egress.session_binding import RelayBind, sync_egress_relay
+    from src.server.services.mcp_config import resolve_mcp_config
+    from src.server.services.workspace_manager import WorkspaceManager
+
+    empty = WorkspaceToolView(workspace_id, session, None, None, {}, None, None)
+    if not owner or not EGRESS_RELAY_SECRET:
+        return empty
+    try:
+        row = await get_workspace_identity(workspace_id)
+        if not row or not row.get("computer_id"):
+            return empty
+        computer = str(row["computer_id"])
+        manager = WorkspaceManager.get_instance()
+        resolved = await resolve_mcp_config(manager.config, owner, workspace_id)
+        if (
+            await sync_egress_relay(workspace_id, computer, owner, session, resolved)
+            != RelayBind.APPLIED
+        ):
+            return empty
+        # No credential file is pushed on a host-only turn. The binder mints its own token.
+        grants = await active_relay_grants_for_computer(computer, user_id=owner)
+        session.mcp_registry = get_global_registry()
+        return await manager._install_session_composite(
+            session,
+            resolved,
+            user_id=owner,
+            workspace_id=workspace_id,
+            egress_binding=EgressBinding(grants=grants, jwt_exp=0, user_id=owner),
+        )
+    except Exception:
+        logger.warning("纯投研会话未能绑定直连工具", exc_info=True)
+        return empty
 
 
 async def resolve_project_context(session: Any, workspace_id: str) -> ProjectContext | None:
@@ -240,6 +341,7 @@ class AgentInputs:
         from dataclasses import replace
 
         from harness.agent.subagents.ceiling import registry_servers, turn_reach
+        from harness.core.session import Session
         from src.server.services.bots import memory as bot_memory
         from src.server.services.egress.direct_tools import direct_tools_for_turn
         from src.server.services.forks.start import ThreadStart
@@ -247,7 +349,10 @@ class AgentInputs:
         from src.server.services.turn_profile import with_pack_profile
         from src.server.services.workspace_manager import WorkspaceManager
 
-        tool_view = WorkspaceManager.get_instance().tool_view(session, workspace_id)
+        if getattr(session, "sandbox", None) is None and isinstance(session, Session):
+            tool_view = await _research_view(session, workspace_id, identity.owner)
+        else:
+            tool_view = WorkspaceManager.get_instance().tool_view(session, workspace_id)
         start = ThreadStart.of(fork)
 
         async def project_reads() -> tuple[Any, ...]:

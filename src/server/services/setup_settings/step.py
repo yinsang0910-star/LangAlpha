@@ -9,6 +9,7 @@ from harness.config.core import (
     KIND_DAEMON_UNREACHABLE,
     KIND_NOT_OFFERED,
     kind_availability,
+    research_mode,
 )
 from harness.core.sandbox.providers._ssh_bootstrap import INSTALL_GROUPS, selected_groups
 from src.server.database.computer import any_computer_exists
@@ -30,7 +31,7 @@ from src.server.services.setup_settings.environment import (
     set_outside_app,
 )
 
-KINDS = ("local", "docker", *SANDBOX_KEYS)
+KINDS = ("none", "local", "docker", *SANDBOX_KEYS)
 
 _MAX_VALUE_LENGTH = 4096
 
@@ -127,8 +128,15 @@ async def _sandbox_status(rows: Mapping[str, str], environ: Mapping[str, str]) -
         {"kind": kind, "available": True, "detail": None, "key_set": availability[kind] is None}
         for kind in SANDBOX_KEYS
     )
+    provider = _current_provider(environ)
+    research = research_mode(provider, availability["docker"], environ)
     return {
-        "provider": _current_provider(environ),
+        "provider": provider,
+        "pure_research": research,
+        "code_available": not research and availability.get(provider) is None,
+        "detail": "纯投研与交易上下文可用，代码沙箱未启用。请在模型设置中配置密钥并选择模型。"
+        if research
+        else None,
         "provider_source": _provider_source(rows, environ),
         "options": options,
     }
@@ -147,10 +155,11 @@ async def _status_from(rows: Mapping[str, str]) -> dict[str, Any]:
     never lags a save another worker took."""
     environ = environ_with(effective_values(rows))
     completed = COMPLETED_SETTING in rows
+    sandbox = await _sandbox_status(rows, environ)
     return {
         "completed": completed,
-        "needs_setup": not completed and not await _predates_the_step(),
-        "sandbox": await _sandbox_status(rows, environ),
+        "needs_setup": not completed and not sandbox["pure_research"] and not await _predates_the_step(),
+        "sandbox": sandbox,
         "keys": _key_status(rows),
         # Inside the desktop app the server is the reader's own computer, so it
         # stops when that computer sleeps or the app quits; set by the app.
