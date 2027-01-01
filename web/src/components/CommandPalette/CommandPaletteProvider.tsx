@@ -75,7 +75,11 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
   // Mounted from the first open on, so a close plays its exit rather than
   // cutting to nothing; what it shows is rebuilt on every open.
   const [used, setUsed] = useState(false);
-  if (isOpen && !used) setUsed(true);
+  // An open before the idle warm finished keeps the palette mounted for good;
+  // updated in an effect so rendering never sets state.
+  useEffect(() => {
+    if (isOpen && !used) setUsed(true);
+  }, [isOpen, used]);
   // A new lazy component for code that failed to load, mounted only from the
   // next open, so its one load is that open's and not a moment after the miss.
   const retryPalette = useCallback(() => {

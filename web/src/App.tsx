@@ -524,7 +524,10 @@ function SignedOutRedirect({ left }: { left: boolean }) {
 function App() {
   const { isLoggedIn, isInitialized, userId } = useAuth();
   const [wasLoggedIn, setWasLoggedIn] = useState(isLoggedIn);
-  if (isLoggedIn && !wasLoggedIn) setWasLoggedIn(true);
+  // A render-phase update warns when it lands on another component's state; latch in an effect instead.
+  useEffect(() => {
+    if (isLoggedIn) setWasLoggedIn(true);
+  }, [isLoggedIn]);
   useFinderSync(isInitialized, isLoggedIn ? userId : null);
   const packPublicRoutes = usePackPublicRoutes();
 

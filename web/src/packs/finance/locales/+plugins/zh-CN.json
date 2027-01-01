@@ -49,7 +49,8 @@
     },
     "manageTradingPermission": "在设置中更改",
     "manageTradingPermissionLabel": "管理交易权限",
-    "orders": "订单"
+    "orders": "订单",
+    "portfolio": "模拟账户"
   },
   "detail": {
     "orderApprovalLive": "每笔实盘订单前先询问",

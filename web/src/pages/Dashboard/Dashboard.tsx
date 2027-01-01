@@ -64,14 +64,16 @@ function DashboardPage({ switcher, notice }: DashboardPageProps) {
   const [settingsFor, setSettingsFor] = useState<string | null>(null);
   // A window narrowed to a phone's width leaves edit mode and closes the
   // dialogs that edit, or the toolbar would sit over a column it cannot edit
-  // and a dialog left open would save a change from it.
-  if (!canEdit && (editMode || addOpen || presetsOpen || resetConfirmOpen || settingsFor !== null)) {
+  // and a dialog left open would save a change from it. Kept in an effect,
+  // since no component may update another component's state while rendering.
+  useEffect(() => {
+    if (canEdit) return;
     setEditMode(false);
     setAddOpen(false);
     setPresetsOpen(false);
     setResetConfirmOpen(false);
     setSettingsFor(null);
-  }
+  }, [canEdit]);
   const pageRef = useRef<HTMLDivElement>(null);
   useScrollMemory(pageRef, 'page:dashboard');
 

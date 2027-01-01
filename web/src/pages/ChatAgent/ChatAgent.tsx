@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useState, useEffect, useRef } from 'react';
+import React, { Suspense, useCallback, useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router';
 import { useTranslation } from 'react-i18next';
 import { SwapCell } from '@/components/ui/crossfade';
@@ -142,10 +142,13 @@ function ChatAgent(): React.ReactElement | null {
     cache.evict(borrowing.length ? new Set([...deletedThreads, ...borrowing]) : deletedThreads, threadId);
   }, [deletedThreads, threadId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Use synchronous update to avoid stale workspace on first render after navigation
-  if (workspaceId && workspaceId !== resolvedWorkspaceId) {
-    setResolvedWorkspaceId(workspaceId);
-  }
+  // Keep the remembered workspace in step with the route. Updated in an effect:
+  // a render-phase setState is not a legal cross-component update.
+  useLayoutEffect(() => {
+    if (workspaceId && workspaceId !== resolvedWorkspaceId) {
+      setResolvedWorkspaceId(workspaceId);
+    }
+  }, [workspaceId, resolvedWorkspaceId]);
 
   // Proactively warm the sandbox the moment a user enters a workspace.
   // Covers direct URL nav, refresh, and back-button — the gallery-click
@@ -166,36 +169,22 @@ function ChatAgent(): React.ReactElement | null {
   // immediate navigate().
   const resolvingRef = useRef(new Map<string, { oldThreadId: string; newThreadId: string }>());
 
-  // Ensure cache entry exists before first paint so chatViews is never empty
-  // when threadId is set (same setState-during-render pattern as setResolvedWorkspaceId above).
-  if (threadId && workspaceId && !threadDeleted && !cache.entries.some(e => e.workspaceId === workspaceId && e.threadId === threadId)) {
-    // Don't create a duplicate entry if a resolution touches this threadId — either as
-    // the target (URL is ahead, cache hasn't renamed yet) or as the source (cache is
-    // ahead, URL still points at the old __default__). Without this check, the
-    // intermediate render between cache.updateKey committing and navigate() landing
-    // spawns a duplicate __default__ entry, which mounts a fresh ChatView and kicks
-    // off a new backend thread — the root of the __default__ ↔ new-GUID flicker.
-    const pending = resolvingRef.current.get(workspaceId);
-    const isBridging = !!pending && (pending.oldThreadId === threadId || pending.newThreadId === threadId);
-    if (!isBridging) {
-      const cached = queryClient.getQueryData(queryKeys.workspaces.detail(workspaceId)) as Record<string, unknown> | undefined;
-      const wsName = (cached?.name as string) || state?.workspaceName || '';
-      cache.touch({ workspaceId, threadId, workspaceName: wsName, initialTaskId: taskId });
-    }
-  }
-
-  // Promote to MRU and update metadata (workspace name, taskId) on subsequent renders.
-  // Only the target-side check is needed here: this effect is dep-gated on [threadId,
-  // workspaceId], so it re-fires exactly once after navigate() lands on the new threadId.
-  // Before that fire, the set-during-render block above already handles the bridge window.
-  useEffect(() => {
+  // Ensure the active thread has a cached view, and promote it to MRU with the
+  // workspace name and task id on later renders. Done in an effect rather than
+  // during render: touching the cache synchronously in render updates state
+  // while another component (or the same pass) is still rendering.
+  // The bridge guard keeps the intermediate render between cache.updateKey
+  // committing and navigate() landing from spawning a duplicate entry for the
+  // __default__ ↔ new-GUID handover.
+  useLayoutEffect(() => {
     if (!threadId || !workspaceId) return;
     if (threadDeleted) {
       navigate(`/chat/${workspaceId}`, { replace: true });
       return;
     }
     const pending = resolvingRef.current.get(workspaceId);
-    if (pending && pending.newThreadId === threadId) return;
+    const isBridging = !!pending && (pending.oldThreadId === threadId || pending.newThreadId === threadId);
+    if (isBridging && !cache.entries.some(e => e.workspaceId === workspaceId && e.threadId === threadId)) return;
     const cached = queryClient.getQueryData(queryKeys.workspaces.detail(workspaceId)) as Record<string, unknown> | undefined;
     const wsName = (cached?.name as string) || state?.workspaceName || '';
     cache.touch({ workspaceId, threadId, workspaceName: wsName, initialTaskId: taskId });

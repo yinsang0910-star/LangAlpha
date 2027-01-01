@@ -46,5 +46,11 @@
       "earnings": "财报日历",
       "portfolio": "持仓"
     }
+  },
+  "financeNav": {
+    "portfolio": "模拟账户",
+    "autopilot": "风控审批",
+    "strategies": "五层检验",
+    "rules": "策略规则库"
   }
 }

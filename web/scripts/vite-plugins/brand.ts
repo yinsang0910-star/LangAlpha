@@ -25,7 +25,7 @@ export const BRAND_FILES = [
 ] as const;
 
 /** The files public/ serves at the site's root, which a brand folder replaces there. */
-const SERVED = ['logo-favicon.svg', 'logo-favicon-dark.svg', 'logo_words.png', 'logo_words.svg'];
+const SERVED = ['logo.svg', 'logo-dark.svg', 'logo-favicon.svg', 'logo-favicon-dark.svg', 'logo_words.png', 'logo_words.svg'];
 
 const ALIAS = /^@brand-assets\//;
 const MARK = /\.svg\?mark$/;
@@ -83,7 +83,10 @@ export function brand(assets: string | undefined, name: string | undefined, root
     name: 'la-brand',
     enforce: 'pre',
     config: () => ({
-      resolve: { alias: [{ find: ALIAS, replacement: `${art}/` }] },
+      // Vite module ids use forward slashes on every platform, so the alias
+      // replacement must too: a Windows native path (backslashes) as a prefix
+      // never matches an import of `@brand-assets/logo.svg`.
+      resolve: { alias: [{ find: ALIAS, replacement: `${art.replaceAll(path.sep, '/')}/` }] },
       // The dev server serves a folder outside the project only when allowed,
       // and an allow list replaces the default one, so it names both.
       ...(folder && { server: { fs: { allow: [searchForWorkspaceRoot(root), folder] } } }),
