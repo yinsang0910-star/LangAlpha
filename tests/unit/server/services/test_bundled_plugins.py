@@ -44,6 +44,7 @@ def _manifest(name: str, **extension) -> dict:
 
 @pytest.fixture
 def bundles_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr("src.config.pack_roots.pack_roots", lambda: ())
     root = tmp_path / "plugins"
     root.mkdir()
     monkeypatch.setattr(bundle_reader, "BUNDLES_DIR", root)
@@ -117,6 +118,9 @@ class TestListing:
         bundle("partial", "search", "lookup")
         bundle("hidden", "read", "write")
         bundle("empty")
+        bundle("futu-opend", "futu_opend")
+        failure = ExceptionGroup("transport", [OSError("blocked")])
+        monkeypatch.setattr("httpx.AsyncClient.get", AsyncMock(side_effect=failure))
         bundle("switched-off", "notes")
         mixed = bundle("mixed", "export", skills={"xlsx": {"needs_servers": []}})
         _write_skill(mixed, "xlsx")
@@ -136,6 +140,7 @@ class TestListing:
 
         response = await plugins.list_plugins_endpoint("user-1")
         cards = {p.name: p for p in response.plugins}
+        assert "7783" in cards["futu-opend"].description
         assert "hidden" not in cards
         assert cards["partial"].enabled
         assert [c.name for c in cards["partial"].components] == ["lookup"]
@@ -218,7 +223,7 @@ class TestListing:
         assert {i.name for i in await list_bundled()} == {"broken", "ours"}
 
     @pytest.mark.asyncio
-    async def test_a_missing_directory_is_survivable(self, monkeypatch, tmp_path):
+    async def test_a_missing_directory_is_survivable(self, monkeypatch, tmp_path, bundles_dir):
         monkeypatch.setattr(bundle_reader, "BUNDLES_DIR", tmp_path / "gone")
         assert await list_bundled() == []
 
@@ -581,3 +586,12 @@ class TestAComponentLinkAlwaysLandsSomewhere:
         _write_skill(bundles_dir / "alt", "not-in-the-registry")
 
         assert component_owners().skills == {"not-in-the-registry": "alt"}
+
+@pytest.mark.asyncio
+async def test_adapter_status_survives_grouped_transport_failure(monkeypatch):
+    import httpx
+    from src.server.app.plugins import adapter_status
+
+    error = ExceptionGroup("transport", [OSError("blocked")])
+    monkeypatch.setattr(httpx.AsyncClient, "get", AsyncMock(side_effect=error))
+    assert "7783" in await adapter_status()

@@ -642,3 +642,23 @@ async def test_simulation_policy_changes_ledger_approval(monkeypatch, verdict):
     assert stamp["order"]["mode"] == "paper"
     assert stamp["approval"] is (verdict == "require_approval")
     assert evaluate.await_args.kwargs["context"]["account"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_policy_read_failure_refuses_order(monkeypatch):
+    from unittest.mock import AsyncMock
+    from src.server.services import policy_evaluator
+
+    monkeypatch.setattr(
+        policy_evaluator,
+        "evaluate",
+        AsyncMock(side_effect=policy_evaluator.PolicyEvaluationError("unavailable")),
+    )
+    ledger = _FakeLedger()
+    ledger._user_id = "owner"
+    ledger._thread_id = "thread"
+    result = await OrderGovernanceMiddleware(ledger, [_tool()]).aafter_model(
+        _state(), None
+    )
+    assert ledger.refused and not ledger.consumed
+    assert "评估" in result["messages"][-1].content

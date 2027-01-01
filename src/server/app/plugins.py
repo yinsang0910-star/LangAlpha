@@ -171,11 +171,16 @@ async def adapter_status() -> str:
         if response.status_code in (401, 403):
             return "适配器鉴权失败，请核对两端的 FUTU_OPEND_ADAPTER_TOKEN。"
         response.raise_for_status()
-        return response.json()["detail"]
+        detail = response.json()["detail"]
+        if not isinstance(detail, str):
+            raise ValueError("Invalid adapter status")
+        return detail
     except httpx.RequestError:
         return "未连接到本机 7783 端口，请启动富途适配器。"
     except (httpx.HTTPStatusError, ValueError, KeyError, TypeError):
         return "本机 7783 未返回适配器状态，请检查运行版本。"
+    except Exception:
+        return "本机 7783 适配器状态暂时不可用，请检查连接。"
 
 
 async def _require_plugin(name: str, user_id: CurrentUserId) -> dict[str, Any]:

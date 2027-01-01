@@ -385,13 +385,12 @@ class OrderGovernanceMiddleware(AgentMiddleware):
         messages: list[ToolMessage] = []
         for call in calls:
             stamp = self._stamps[call["name"]]
-            owner = getattr(self._ledger, "_user_id", None)
             order = stamp["order"]
             args = call["args"]
             if stamp.get("vendor") == "futu" and args.get("trd_env") == "SIMULATE":
                 stamp = {**stamp, "order": {**order, "mode": "paper"}}
             verdict = None
-            if owner and order.get("action") == "place":
+            if order.get("action") == "place":
                 from src.server.services.brokerages import order_policy
 
                 symbol = args.get("code") or args.get("symbol") or args.get("ticker")
@@ -414,21 +413,16 @@ class OrderGovernanceMiddleware(AgentMiddleware):
                     "trd_env": env,
                     "tool": "place_order",
                 }
-                run_id = getattr(self._ledger, "_run_id", None)
-                used_by = (
-                    f"turn:{run_id}" if run_id else f"thread:{self._ledger._thread_id}"
-                )
-                result = await order_policy(owner, context, used_by, self._used_assets)
-                verdict = result.verdict
-                if env == "SIMULATE":
+                verdict, reasons = await order_policy(self._ledger, context, self._used_assets)
+                if verdict and env == "SIMULATE":
                     stamp = {**stamp, "approval": verdict != "allow"}
-                elif verdict != "allow":
+                elif verdict and verdict != "allow":
                     stamp = {**stamp, "approval": True}
             proposed = await self._ledger.propose(
                 last_ai.id, call["id"], call["name"], stamp, call["args"]
             )
             if verdict == "deny":
-                reason = "授权规则拒绝下单。" + " ".join(result.reasons)
+                reason = "授权规则拒绝下单。" + " ".join(reasons)
                 receipt = await self._ledger.refuse(proposed.attempt_id, reason)
                 messages.append(self._blocked(call, stamp, reason, receipt))
                 continue

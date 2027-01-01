@@ -336,6 +336,10 @@ async def build_agent_graph_with_session(
 
             tools = []
             middleware = []
+            off = sets_off(tool_ceiling)
+            web = parts.web_tools() if "web_search" not in off else None
+            if web:
+                tools.extend((web.search(provider=config.search_api, depth=config.search_depth), web.fetch()))
             for part in parts.installed():
                 if not part.tool_sets:
                     continue
@@ -355,7 +359,7 @@ async def build_agent_graph_with_session(
                     inputs=(part_inputs or {}).get(part.name),
                 )
                 for group in part.tool_sets(build):
-                    if group.name in sets_off(tool_ceiling) or group.skill:
+                    if group.name in off or group.skill:
                         continue
                     allowed = set(group.free_of_computer)
                     if tool_ceiling and tool_ceiling.saves_nothing:

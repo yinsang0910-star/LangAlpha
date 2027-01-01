@@ -73,7 +73,9 @@ async def test_context_owner_and_usage(monkeypatch):
         strategy_trials,
     )
 
-    assert not get_trading_context.tool_call_schema.model_json_schema()["properties"]
+    assert set(
+        get_trading_context.tool_call_schema.model_json_schema()["properties"]
+    ) == {"section"}
     for service, names in [
         (autopilot, ("list_runs", "list_orders")),
         (rotation, ("list_runs",)),
@@ -84,6 +86,9 @@ async def test_context_owner_and_usage(monkeypatch):
         for name in names:
             monkeypatch.setattr(service, name, AsyncMock(return_value=[]))
     monkeypatch.setattr(autopilot, "load_configs", AsyncMock(return_value=([], [])))
+    autopilot.list_orders.return_value = [
+        {"symbol": "US.AAPL", "risk_basis": {"large": "x" * 68000}}
+    ]
     ledger.list_accounts.return_value = [
         {"acc_id": 1, "trd_env": "REAL"},
         {"acc_id": 2, "trd_env": "SIMULATE", "raw": "private broker response"},
@@ -108,6 +113,7 @@ async def test_context_owner_and_usage(monkeypatch):
         {}, config={"configurable": {"user_id": "u", "thread_id": "t"}}
     )
     assert "rule" in result and "US.AAPL" in result
+    assert "risk_basis" not in result and len(result) < 2000
     assert "REAL" not in result and "private broker response" not in result
     ledger.latest_positions.assert_awaited_once_with("u", 2, "SIMULATE")
     ledger.list_accounts.assert_awaited_once_with("u")
@@ -133,7 +139,10 @@ async def test_research_graph_chats_without_computer():
 
     model = Model(responses=[AIMessage(content="研究就绪")])
     config = SimpleNamespace(
-        feature_enabled=lambda _: False, get_llm_client=lambda: model
+        feature_enabled=lambda _: False,
+        get_llm_client=lambda: model,
+        search_api=None,
+        search_depth=None,
     )
     from harness.core.session import Session
 
@@ -142,7 +151,7 @@ async def test_research_graph_chats_without_computer():
     graph = await build_agent_graph_with_session(session, config)
     result = await graph.ainvoke({"messages": [("user", "你好")]})
     assert result["messages"][-1].content == "研究就绪"
-    assert "get_private_asset" in bound
+    assert {"get_private_asset", "WebSearch", "WebFetch"}.issubset(bound)
     assert not {"ExecuteCode", "execute_code", "read_file", "write_file"}.intersection(
         bound
     )
@@ -186,3 +195,49 @@ async def test_missing_model_guidance_and_sole_key(monkeypatch, provider):
             await resolver(None)
         assert error.value.status_code == 400
         assert "密钥" in error.value.detail["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minimum", [None, 42])
+async def test_paper_section_reads_owner_gate_only(monkeypatch, minimum):
+    import json
+    from src.server.services import private_assets, paper_trials
+    from src.packs.finance.tools.trading_context import get_trading_context
+
+    rows = (
+        []
+        if minimum is None
+        else [
+            {
+                "asset_id": "g",
+                "scope": {"validation": "gates"},
+                "kind": "constraint",
+                "version": {
+                    "version_no": 1,
+                    "structured": {"L4": {"min_closed_trades": minimum}},
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(private_assets, "active_policies", AsyncMock(return_value=rows))
+    monkeypatch.setattr(private_assets, "record_usage", AsyncMock())
+    monkeypatch.setattr(
+        paper_trials,
+        "list_trials",
+        AsyncMock(return_value=[{"id": "p", "state": "active"}]),
+    )
+    monkeypatch.setattr(
+        paper_trials, "summary", AsyncMock(return_value={"closed_count": 3})
+    )
+    result = json.loads(
+        await get_trading_context.ainvoke(
+            {"section": "paper_trials"},
+            config={"configurable": {"user_id": "u", "thread_id": "t"}},
+        )
+    )
+    assert list(result) == ["paper_trials"]
+    assert result["paper_trials"][0]["target_closed_count"] == minimum
+    if minimum:
+        private_assets.record_usage.assert_awaited_once_with(
+            "u", "g", version_no=1, used_by="thread:t"
+        )

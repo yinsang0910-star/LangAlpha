@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "Futu OpenD (the local OpenAPI gateway) as one server: accounts, funds, positions, orders and deals, market snapshots, history K-lines (disk-cached) and quota, option chains and quotes, market state and stock screening, and order placement through the user's approval.",
   "author": {
-    "name": "OpenD integration contributors",
+    "name": "LangAlpha",
     "url": "https://langalpha.ai"
   },
   "homepage": "https://langalpha.ai",
