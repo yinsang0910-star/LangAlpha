@@ -119,6 +119,23 @@ def test_install_registers_both_sessions_and_ledger_sync_hidden():
     assert "-DryRun" in text
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Script Host")
+@pytest.mark.parametrize("launcher", ["run-autopilot", "run-ledger-sync"])
+def test_vbs_forwards_arguments(tmp_path, launcher):
+    folder = tmp_path / "scheduled task"
+    folder.mkdir()
+    script = folder / f"{launcher}.vbs"
+    shutil.copyfile(WINDOWS / script.name, script)
+    script.with_suffix(".cmd").write_text(
+        '@echo %* >"%~dp0args.txt"\n@exit /b 0\n', encoding="ascii"
+    )
+    args = ["--market", "hk", "--owner-id", "test owner", "--home", "home dir"]
+    subprocess.run(["cscript.exe", "//B", "//Nologo", str(script), *args], check=True)
+    assert (folder / "args.txt").read_text(encoding="ascii").strip() == " ".join(
+        f'"{arg}"' for arg in args
+    )
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="a Windows checkout keeps .cmd/.vbs CRLF")
 def test_cmd_and_vbs_files_use_crlf_line_endings():
     for name in (

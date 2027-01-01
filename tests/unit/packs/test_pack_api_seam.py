@@ -224,7 +224,7 @@ def _bound_imports(tree: ast.Module, module: str, is_package: bool) -> dict[str,
 def _namespace_misuses(pack: str, modules: dict[str, Path], root: Path = REPO_ROOT) -> list[str]:
     """Every call in the pack's modules to a namespaced function whose pack
     argument is not the pack's own name, placed relative to ``root``."""
-    trees = {name: ast.parse(path.read_text()) for name, path in modules.items()}
+    trees = {name: ast.parse(path.read_text(encoding="utf-8")) for name, path in modules.items()}
     strings = {name: _strings(tree) for name, tree in trees.items()}
 
     def own_constant(dotted: str) -> str | None:

@@ -41,8 +41,10 @@ def test_single_market_snapshot(market, currency):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing", [None, "US.A", "US.B"])
-async def test_review_preopen_fallback_and_missing_prices(monkeypatch, missing):
+@pytest.mark.parametrize(
+    "missing,legacy", [(None, False), ("US.A", False), ("US.B", False), (None, True)]
+)
+async def test_review_preopen_fallback_and_missing_prices(monkeypatch, missing, legacy):
     from datetime import datetime, UTC
     from unittest.mock import AsyncMock, MagicMock
     from src.server.services.daily_review import daily_review
@@ -65,8 +67,18 @@ async def test_review_preopen_fallback_and_missing_prices(monkeypatch, missing):
     conn = MagicMock()
     cursor = conn.cursor.return_value.__aenter__.return_value
     cursor.execute = AsyncMock()
+    trades = []
+    propose = AsyncMock()
+    if legacy:
+        trades = [
+            dict(id=note, paper_trial_id="trial", net_return=-0.2, note=note)
+            for note in ("[legacy_backfilled]", "legacy_close")
+        ]
+        monkeypatch.setattr("src.server.database.paper_trials.get_trial", AsyncMock())
+        monkeypatch.setattr("src.server.services.paper_trials.review_due", AsyncMock())
+        monkeypatch.setattr("src.server.services.strategy_trials.propose_once", propose)
     cursor.fetchall = AsyncMock(
-        side_effect=[[], snapshot(13), snapshot(22), [], [], [], [], []]
+        side_effect=[[], snapshot(13), snapshot(22), [], [], [], [], trades]
     )
     monkeypatch.setattr(
         "src.server.database.pool.get_db_connection",
@@ -108,10 +120,13 @@ async def test_review_preopen_fallback_and_missing_prices(monkeypatch, missing):
         rotation_id="r",
         benchmark="US.B",
         comparison={},
-        thresholds={},
+        thresholds={"loss_return": -0.1} if legacy else {},
     )
     assert "ASC" in cursor.execute.await_args_list[1].args[0]
     if missing:
         assert result["missing"] == [missing] and result["status"] == "skipped"
     else:
         assert result["currency"] == "USD" and result["losses"] == []
+        if legacy:
+            assert "p.note" in cursor.execute.await_args_list[7].args[0]
+            propose.assert_not_awaited()

@@ -174,7 +174,7 @@ async def daily_review(
             (owner_id, rotation_id, t0, t1),
         )
         trades = await rows(
-            """SELECT p.id::text,p.paper_trial_id::text,p.net_return,p.fees FROM paper_trade p JOIN paper_trial t ON t.id=p.paper_trial_id WHERE t.owner_id=%s AND t.account_id=%s AND p.market=%s AND p.exit_time>%s AND p.exit_time<=%s""",
+            """SELECT p.id::text,p.paper_trial_id::text,p.net_return,p.fees,p.note FROM paper_trade p JOIN paper_trial t ON t.id=p.paper_trial_id WHERE t.owner_id=%s AND t.account_id=%s AND p.market=%s AND p.exit_time>%s AND p.exit_time<=%s""",
             (owner_id, str(account_id), market, t0, t1),
         )
     positions = await ledger.list_snapshot_positions(owner_id, opening["snapshot_id"])
@@ -242,7 +242,9 @@ async def daily_review(
     losses = [
         t["id"]
         for t in trades
-        if loss_limit is not None and t["net_return"] < loss_limit
+        if loss_limit is not None
+        and paper_trials._eligible_close(t)
+        and t["net_return"] < loss_limit
     ]
     scope = {"account": str(account_id), "day": day, "market": market}
     evidence = [
