@@ -8,6 +8,7 @@ dependencies; until then the row stays staged and the sweep tries again.
 
 import asyncio
 import json
+import shutil
 import subprocess
 import sys
 from contextlib import asynccontextmanager
@@ -192,6 +193,7 @@ async def test_a_put_back_says_whether_trying_again_can_help(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("sh") is None, reason="requires POSIX sh")
 @pytest.mark.parametrize(
     ("aside", "under_name", "outcome"),
     [(True, False, "back"), (False, True, "back"), (True, True, "never"), (False, False, "never")],
