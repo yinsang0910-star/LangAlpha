@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
@@ -353,3 +354,50 @@ async def test_scheduled_round_keeps_option_contract_size_and_does_not_requery_o
     assert sync.await_args.kwargs["snapshots"][0]["option_contract_size"] == 50
     api.orders.assert_not_called()
     api.order_history.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_option_round_preserves_exchange_times_through_rotation(monkeypatch):
+    code = "US.AAPL270108C300000"
+    cfg = {
+        "enabled": True,
+        "account_id": "123",
+        "trd_env": "SIMULATE",
+        "symbols": [code, "HK.00700", "US.MSFT"],
+        "total_capital": 1000,
+        "lot_size": {"US": 1, "HK": 100},
+        "order_type": "NORMAL",
+        "days": 10,
+    }
+    received = datetime(2026, 7, 9, 0, 30, tzinfo=UTC)
+    clock = Mock()
+    clock.now.side_effect = lambda tz: received.astimezone(tz)
+    api = Mock()
+    api.market_snapshot.return_value = [
+        {"code": code, "update_time": "2026-07-08 15:55:00"},
+        {"code": "HK.00700", "update_time": "2026-07-08 15:55:00"},
+        {"code": "US.MSFT"},
+    ]
+    bars = Mock(return_value={})
+    rotate = AsyncMock(return_value={"items": []})
+    db = AsyncMock()
+    db.create_run.return_value = {"id": "run"}
+    monkeypatch.setattr(aodink_autopilot, "datetime", clock)
+    monkeypatch.setattr(aodink_autopilot, "_with_pool", lambda fn: fn())
+    monkeypatch.setattr(aodink_autopilot, "fetch_daily_bars", bars)
+    monkeypatch.setattr(service, "_db", lambda: db)
+    monkeypatch.setattr(service.rotation, "run_rotation", rotate)
+    monkeypatch.setattr(
+        service.autopilot_risk, "load_risk_config", AsyncMock(return_value=None)
+    )
+
+    await aodink_autopilot._run_cycle("owner", place=False, adapter=api, config=cfg)
+
+    snapshots, _, decision = rotate.await_args.args[2:]
+    assert [row["as_of"] for row in snapshots] == [
+        "2026-07-08T19:55:00+00:00",
+        "2026-07-08T07:55:00+00:00",
+        received.isoformat(),
+    ]
+    assert bars.call_args.kwargs["as_of"] == decision == received
+    assert decision.isoformat() == "2026-07-08T20:30:00-04:00"

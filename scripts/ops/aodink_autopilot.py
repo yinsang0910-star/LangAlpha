@@ -209,9 +209,8 @@ async def _run_cycle(
             )
         api = adapter or FutuOpenD(OpenDConfig.from_env())
         symbols = list(cfg["symbols"])
-        as_of = now.astimezone(
-            ledger.exchange_zone(ledger.order_market({"code": symbols[0]}))
-        ).date()
+        zone = ledger.exchange_zone(ledger.order_market({"code": symbols[0]}))
+        as_of = now.astimezone(zone).date()
         account_data: dict[str, Any] = {}
         if place:
             account_id = int(cfg["account_id"])
@@ -289,21 +288,32 @@ async def _run_cycle(
         # The common stock projection drops broker contract sizes.
         if any(is_option(code) for code in symbols):
             raw = await asyncio.to_thread(api.market_snapshot, symbols)
-            snapshots = [
-                {**row, "market": ledger.order_market(row)}
-                for row in raw
-                if row.get("code")
-            ]
+            received = datetime.now(UTC)
+            snapshots = []
+            for row in raw:
+                if not row.get("code"):
+                    continue
+                market = ledger.order_market(row)
+                stamp = row.get("as_of") or row.get("update_time")
+                observed = ledger._dt(stamp, market) if stamp else received
+                snapshots.append(
+                    {
+                        **row,
+                        "market": market,
+                        "as_of": observed.isoformat() if observed else None,
+                    }
+                )
         else:
             snapshots = await asyncio.to_thread(fetch_snapshots, symbols, api)
+        decision_at = datetime.now(zone)
         bars = await asyncio.to_thread(
-            fetch_daily_bars, symbols, cfg["days"], api, as_of=as_of
+            fetch_daily_bars, symbols, cfg["days"], api, as_of=decision_at
         )
         return await service.sync_cycle(
             owner_id,
             snapshots=snapshots,
             bars_by_code=bars,
-            as_of=now,
+            as_of=decision_at,
             config=cfg,
             place=place,
             trigger=trigger,

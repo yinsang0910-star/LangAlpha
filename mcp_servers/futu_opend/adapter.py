@@ -577,9 +577,9 @@ class FutuOpenD:
 
         The MD5 comes from the argument or ``FUTU_TRADE_UNLOCK_PASSWORD_MD5``;
         it is never echoed, logged or put into an error. OpenD keeps unlock
-        state per connection, so each write (place/modify/cancel) unlocks its
-        own context automatically when the config carries the MD5; read calls
-        never unlock and never fail because the password is wrong.
+        state per connection. Only authorized writes with ``trd_env == "REAL"``
+        and a configured MD5 use ``auto_unlock``. SIMULATE writes and reads
+        never unlock automatically.
         """
         md5 = (password_md5 or self.config.unlock_password_md5 or "").strip()
         if not md5:

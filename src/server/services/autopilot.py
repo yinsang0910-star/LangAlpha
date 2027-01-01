@@ -1428,7 +1428,7 @@ async def sync_cycle(
             [symbol for symbol, qty in holdings.items() if qty > 0],
             snapshots,
             bars_by_code,
-            as_of_date,
+            as_of if isinstance(as_of, datetime) else as_of_date,
             config=cfg["rotation_config"],
             trigger="autopilot",
         )

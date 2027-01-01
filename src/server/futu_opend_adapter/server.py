@@ -101,14 +101,13 @@ def _simulation_only(tool):
     from functools import wraps
     from inspect import signature
 
-    from mcp_servers.futu_opend.adapter import FutuAdapterError
-    from src.server.services.brokerage_orders.futu import FutuOrderAdapter
+    from mcp_servers.futu_opend.adapter import FutuAdapterError, require_write_env
 
     @wraps(tool)
     def checked(*args, **kwargs):
         data = signature(tool).bind(*args, **kwargs).arguments
         try:
-            FutuOrderAdapter.check_write(data["account_id"], data["trd_env"])
+            require_write_env(data["account_id"], data["trd_env"])
         except FutuAdapterError as exc:
             return {"ok": False, "error": exc.as_dict()}
         return tool(*args, **kwargs)
