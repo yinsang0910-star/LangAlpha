@@ -563,6 +563,8 @@ def _market(code: str, snapshot: Mapping[str, Any] | None) -> str:
         raw = snapshot.get("market")
         if isinstance(raw, str) and raw.strip():
             return raw.strip().upper()
+    if code.upper().startswith("CN."):
+        return "CN"
     return ledger.order_market(
         {"code": code}, code.rsplit(".", 1)[-1].upper() if "." in code else ""
     )
@@ -1295,7 +1297,32 @@ async def _reprice_exits(owner_id, db, adapter, cfg, snapshots, summary):
 
 
 def _currency(market):
-    return {"HK": "HKD", "US": "USD"}.get(market)
+    return {"HK": "HKD", "US": "USD", "CN": "CNY"}.get(market)
+
+
+def _single_market_currency(accounts, cfg, exposure):
+    """OpenD can omit the settlement currency even on a single-market account."""
+    markets = {
+        market
+        for account in accounts
+        if str(account["acc_id"]) == cfg["account_id"]
+        and account["trd_env"] == cfg["trd_env"]
+        for market in account.get("markets") or ()
+    }
+    if len(markets) != 1:
+        return None
+    market = markets.pop()
+    currency = _currency(market)
+    if any(_market(code, None) != market for code in cfg["symbols"]):
+        return None
+    for row in exposure:
+        if row.get("qty") and (
+            _market(row.get("code") or "", None) != market
+            or row.get("market") not in (None, "", market)
+            or ledger._text(row.get("currency")) not in (None, currency)
+        ):
+            return None
+    return currency
 
 
 async def _account_plan(owner_id, cfg, at, snapshot, positions, db, frozen):
@@ -1316,14 +1343,17 @@ async def _account_plan(owner_id, cfg, at, snapshot, positions, db, frozen):
             {strategy: 1} if strategy else weights
         )
         total = sum(Decimal(str(v)) for v in parts.values())
+        if total <= 0:
+            raise allocation.AllocationInvalid("strategy_amounts must sum to > 0")
         for name, value in parts.items():
             totals[name] = (
                 totals.get(name, Decimal(0)) + amount * Decimal(str(value)) / total
             )
 
     for row in positions:
-        market = ledger.order_market(row)
-        if not row.get("qty") or (row.get("currency") or _currency(market)) != currency:
+        market = _market(row.get("code") or "", row)
+        position_currency = ledger._text(row.get("currency")) or _currency(market)
+        if not row.get("qty") or position_currency != currency:
             continue
         value = ledger._dec(row.get("market_val"))
         if value is None:
@@ -1545,9 +1575,10 @@ async def sync_cycle(
         snapshots_by_code = {
             str(row["code"]).strip(): row for row in snapshots if row.get("code")
         }
-        if snapshot and snapshot.get("cash") is not None and snapshot.get("currency"):
-            frozen = ledger._dec((snapshot.get("raw") or {}).get("frozen_cash"))
-            if frozen is not None:
+        if snapshot and snapshot.get("cash") is not None:
+            raw = snapshot.get("raw") or {}
+            frozen = ledger._dec(raw.get("frozen_cash"))
+            if frozen is not None and snapshot.get("currency"):
                 cash = max(0.0, float(snapshot["cash"]) - float(frozen))
             if frozen is not None and any(
                 item.get("action") == "enter" for item in items
@@ -1567,9 +1598,21 @@ async def sync_cycle(
                         if qty > 0
                     ]
                 )
-                plan = await _account_plan(
-                    owner_id, cfg, at, snapshot, exposure, db, frozen
-                )
+                if not snapshot.get("currency") and not ledger._text(
+                    raw.get("currency")
+                ):
+                    accounts = await ledger.list_accounts(owner_id, db_module=ledger_db)
+                    snapshot = {
+                        **snapshot,
+                        "currency": _single_market_currency(accounts, cfg, exposure),
+                    }
+                if snapshot.get("currency"):
+                    try:
+                        plan = await _account_plan(
+                            owner_id, cfg, at, snapshot, exposure, db, frozen
+                        )
+                    except allocation.AllocationInvalid as exc:
+                        summary["allocation_error"] = str(exc)
                 if plan:
                     summary["allocation"] = {
                         k: v
@@ -1744,7 +1787,9 @@ async def sync_cycle(
                 )
                 continue
             if intent["side"] == "BUY":
-                reason = _size_buy(intent, plan, remaining)
+                reason = summary.get("allocation_error") or _size_buy(
+                    intent, plan, remaining
+                )
                 if reason:
                     skipped.append(
                         {
