@@ -191,9 +191,7 @@ async def test_max_positions_caps_per_position_below_global_cap():
         },
         {
             **CONFIG,
-            "strategies": [
-                {"name": "a", "weight": 1, "max_weight": 1}
-            ],
+            "strategies": [{"name": "a", "weight": 1, "max_weight": 1}],
         },
         {**CONFIG, "strategies": ["a"]},
     ],
@@ -218,9 +216,7 @@ async def test_invalid_capital_and_owner_are_rejected():
 CFG_B = {
     "reserve_pct": 0.50,
     "per_position_max_pct": 0.05,
-    "strategies": [
-        {"name": "other", "weight": 1, "max_weight": 1.0, "enabled": True}
-    ],
+    "strategies": [{"name": "other", "weight": 1, "max_weight": 1.0, "enabled": True}],
 }
 
 
@@ -247,7 +243,7 @@ async def test_config_comes_from_owners_active_private_assets(monkeypatch):
     assert [s["name"] for s in other["strategies"]] == ["other"]
     assert called[0]["owner_id"] == OWNER
     assert called[0]["scope"] == service.POLICY_SCOPE
-    assert called[0]["as_of"] == datetime(2026, 3, 15, 23, 59, 59, tzinfo=UTC)
+    assert called[0]["as_of"] == datetime(2026, 3, 15, tzinfo=UTC)
     assert called[1]["owner_id"] == OTHER and called[1]["as_of"] is None
 
     with pytest.raises(service.AllocationConfigMissing, match="allocation"):
@@ -344,3 +340,35 @@ async def test_api_plan_and_config(api_app, monkeypatch):
             json={"total_capital": 100_000, "config": CONFIG},
         )
         assert refused.status_code == 403
+
+
+def test_regression_account_cash_and_strategy_occupancy():
+    plan = service.compute_plan(
+        OWNER,
+        100,
+        CONFIG,
+        account_id="paper",
+        currency="USD",
+        cash=40,
+        frozen=10,
+        invested={"core": 39, "sat": 21},
+    )
+    assert plan["available_cash"] == 10
+    assert sum(s["available_amount"] for s in plan["strategies"]) <= 10
+    assert plan["strategies"][0]["per_position_cap"] <= 1
+
+
+def test_frozen_pending_is_not_charged_twice_or_reused():
+    plan = service.compute_plan(
+        OWNER,
+        100,
+        CONFIG,
+        account_id="a",
+        currency="HKD",
+        cash=100,
+        frozen=15,
+        pending={"sat": 15},
+    )
+    assert plan["available_cash"] == 65
+    assert [s["available_amount"] for s in plan["strategies"]] == [40, 25, 0]
+    assert service.compute_plan(OWNER, 100, CONFIG)["available_cash"] is None

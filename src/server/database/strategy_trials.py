@@ -90,8 +90,7 @@ async def create_trial(
 async def get_trial(owner_id: str, trial_id: str) -> dict[str, Any] | None:
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
-            f"SELECT {_TRIAL_COLS} FROM strategy_trial "
-            "WHERE owner_id = %s AND id = %s",
+            f"SELECT {_TRIAL_COLS} FROM strategy_trial WHERE owner_id = %s AND id = %s",
             (owner_id, trial_id),
         )
         return await cur.fetchone()
@@ -119,17 +118,6 @@ async def list_trials(
         return list(await cur.fetchall())
 
 
-async def set_trial_state(
-    owner_id: str, trial_id: str, state: str, *, at: datetime
-) -> None:
-    async with get_db_connection() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "UPDATE strategy_trial SET state = %s, updated_at = %s "
-            "WHERE owner_id = %s AND id = %s",
-            (state, at, owner_id, trial_id),
-        )
-
-
 async def list_runs(owner_id: str, trial_id: str) -> list[dict[str, Any]]:
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
@@ -141,7 +129,24 @@ async def list_runs(owner_id: str, trial_id: str) -> list[dict[str, Any]]:
 
 
 async def start_run(owner_id: str, trial_id: str) -> dict[str, Any]:
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+    async with (
+        get_db_connection() as conn,
+        conn.transaction(),
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
+        # Serialize run numbers on the parent without holding the lock during computation.
+        await cur.execute(
+            "SELECT state FROM strategy_trial WHERE owner_id=%s AND id=%s FOR UPDATE",
+            (owner_id, trial_id),
+        )
+        trial = await cur.fetchone()
+        if not trial:
+            raise ValueError("trial not found")
+        if trial["state"] in ("draft", "validated"):
+            await cur.execute(
+                "UPDATE strategy_trial SET state='backtesting', updated_at=now() WHERE owner_id=%s AND id=%s",
+                (owner_id, trial_id),
+            )
         await cur.execute(
             f"""
             INSERT INTO strategy_trial_run (trial_id, owner_id, run_no)
@@ -165,13 +170,22 @@ async def finish_run(
     error: str | None,
     finished_at: datetime,
 ) -> dict[str, Any]:
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+    async with (
+        get_db_connection() as conn,
+        conn.transaction(),
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
+        await cur.execute(
+            """SELECT t.id FROM strategy_trial t JOIN strategy_trial_run r ON t.id=r.trial_id
+                             WHERE t.owner_id=%s AND r.owner_id=%s AND r.id=%s FOR UPDATE OF t""",
+            (owner_id, owner_id, run_id),
+        )
         await cur.execute(
             f"""
             UPDATE strategy_trial_run
             SET status = %s, metrics = %s, layers = %s, verdict = %s,
                 error = %s, finished_at = %s
-            WHERE owner_id = %s AND id = %s
+            WHERE owner_id = %s AND id = %s AND status='running'
             RETURNING {_RUN_COLS}
             """,
             (
@@ -185,23 +199,37 @@ async def finish_run(
                 run_id,
             ),
         )
-        return await cur.fetchone()
+        row = await cur.fetchone()
+        if not row:
+            raise ValueError("run missing or already settled")
+        if status == "completed" and verdict.get("passed"):
+            await cur.execute(
+                """UPDATE strategy_trial SET state='validated', updated_at=%s
+                WHERE owner_id=%s AND id=%s AND state='backtesting' AND NOT EXISTS
+                (SELECT 1 FROM strategy_trial_run WHERE trial_id=%s AND run_no>%s)""",
+                (
+                    finished_at,
+                    owner_id,
+                    row["trial_id"],
+                    row["trial_id"],
+                    row["run_no"],
+                ),
+            )
+        return row
 
 
-async def list_family_series(family_id: str) -> list[list[float]]:
-    """Completed family runs' per-trade return series, successes and failures alike."""
+async def list_family_series(
+    family_id: str, *, as_of: datetime
+) -> list[dict[str, Any]]:
+    """Dated net series only. Legacy trade arrays cannot establish common days."""
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
-            """
-            SELECT r.metrics->'strategy_returns' AS series
-            FROM strategy_trial_run r
-            JOIN strategy_trial t ON t.id = r.trial_id
-            WHERE t.family_id = %s
-              AND r.status = 'completed'
-              AND jsonb_typeof(r.metrics->'strategy_returns') = 'array'
-            ORDER BY r.created_at, r.run_no
-            """,
-            (family_id,),
+            """SELECT r.metrics->>'version' AS version, r.metrics->'daily_returns' AS daily
+            FROM strategy_trial_run r JOIN strategy_trial t ON t.id=r.trial_id AND t.owner_id=r.owner_id
+            WHERE t.family_id=%s AND r.status='completed'
+            AND (r.metrics->>'decision_time')::timestamptz <= %s
+            AND jsonb_typeof(r.metrics->'daily_returns')='object'
+            ORDER BY r.created_at, r.run_no""",
+            (family_id, as_of),
         )
-        rows = await cur.fetchall()
-        return [list(row["series"]) for row in rows if row["series"]]
+        return list(await cur.fetchall())

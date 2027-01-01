@@ -83,6 +83,7 @@ BREAKOUT_PARAMS = {
 
 def run(bars, template, params=None, **kwargs):
     """Explicit fixture params/capital/costs for the engine's required args."""
+    kwargs.setdefault("code", "TEST.HK")
     kwargs.setdefault("initial_capital", 100_000.0)
     kwargs.setdefault("slippage_bps", 0.0)
     kwargs.setdefault("impact_bps", 0.0)
@@ -286,16 +287,28 @@ def test_candidate_runs_through_validation_gates() -> None:
         bars,
         "trend",
         code="TEST.HK",
-        benchmark_return=0.0,
+        available_depth=1_000_000,
         trials=trials,
         strategy_returns=trials[0],
         paper=make_paper(),
         data={
+            "adjusted_prices": True,
+            "calendar_consistent": True,
             "source_time": "2026-01-02T00:00:00Z",
             "decision_time": "2026-01-02T00:00:00Z",
         },
     )
-    layers = evaluate_layers(result["candidate"], {"L1": {"min_risk_groups": 1}})
+    for trade in result["trades"]:
+        trade["benchmark_return"] = 0.0
+    layers = evaluate_layers(
+        result["candidate"],
+        {
+            "L1": {"min_risk_groups": 1},
+            "L2": {"pbo_max": 0.5},
+            "L3": {"require_positive_net": True},
+            "L4": {"min_closed_trades": 1},
+        },
+    )
     for name in ("L0", "L1", "L2", "L3", "L4"):
         assert layers[name]["passed"], (name, layers[name]["reasons"])
     assert layers["passed"] is True
@@ -303,11 +316,11 @@ def test_candidate_runs_through_validation_gates() -> None:
     # Without caller-supplied family / paper the gates report gaps, not errors.
     bare = run(bars, "trend", code="TEST.HK")["candidate"]
     verdict = evaluate_layers(bare, {"L1": {"min_risk_groups": 1}})
-    assert verdict["L0"]["passed"]
+    assert not verdict["L0"]["passed"]
     # No benchmark supplied: L1 reports it missing instead of assuming 0.
     assert "benchmark_missing" in verdict["L1"]["gaps"]
     assert verdict["L1"]["passed"] is False
-    assert verdict["L3"]["passed"]
+    assert "missing_depth" in verdict["L3"]["gaps"]
     assert "trials_missing" in verdict["L2"]["gaps"]
     assert "paper_missing" in verdict["L4"]["gaps"]
 
@@ -342,3 +355,21 @@ def test_params_and_cost_assumptions_are_required() -> None:
         )
     with pytest.raises(TypeError):
         run_backtest(bars, "trend", TREND_PARAMS)
+
+
+def test_regression_entry_does_not_depend_on_future_length():
+    bars = make_bars([10, 11, 12, 13])
+    args = {"ma_window": 2, "lookback": 1}
+    short = run(bars[:3], "trend", args, code="US.AAPL", settle_at_end=False)
+    long = run(bars, "trend", args, code="US.AAPL", settle_at_end=False)
+    assert (
+        short["open_position"]["entry_time"]
+        == long["open_position"]["entry_time"]
+        == bars[2]["time_key"]
+    )
+    assert (
+        short["equity_curve"][bars[2]["time_key"]]
+        == long["equity_curve"][bars[2]["time_key"]]
+    )
+    with pytest.raises(ValueError, match="market"):
+        run(bars, "trend", args, code="AAPL")

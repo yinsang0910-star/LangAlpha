@@ -24,7 +24,7 @@ import json
 import sys
 from collections import Counter
 from collections.abc import Sequence
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -78,13 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--as-of",
         required=True,
         type=_iso_date,
-        help="as_of date YYYY-MM-DD; that day's daily bar is not used",
+        help="as_of date YYYY-MM-DD; requires snapshots captured on the decision date",
     )
     parser.add_argument(
         "--days",
         type=int,
-        default=90,
-        help="calendar days of daily bars before as_of (default: 90)",
+        help="calendar days of daily bars (default: derive from configured factor windows)",
     )
     parser.add_argument(
         "--current",
@@ -144,7 +143,10 @@ def _print_run(run: dict[str, Any]) -> None:
     counts = Counter(item["action"] for item in items)
     print(
         "actions: "
-        + " ".join(f"{name}={counts.get(name, 0)}" for name in ("enter", "hold", "exit", "watch"))
+        + " ".join(
+            f"{name}={counts.get(name, 0)}"
+            for name in ("enter", "hold", "exit", "watch")
+        )
     )
 
 
@@ -153,33 +155,47 @@ async def run(args: argparse.Namespace, adapter: Any | None = None) -> int:
     from src.server.services import rotation as service
 
     if args.as_of != date.today():
-        print(
-            f"warning: snapshots are current market data, not as of {args.as_of.isoformat()}",
-            file=sys.stderr,
+        raise ValueError(
+            f"{args.as_of}: historical snapshot unavailable, not comparable with current quotes"
         )
     config = _load_config(args.config) if args.config else None
     api = adapter or FutuOpenD(OpenDConfig.from_env())
-    start = args.as_of - timedelta(days=args.days)
     snapshots = await asyncio.to_thread(fetch_snapshots, args.symbols, api)
-    bars = await asyncio.to_thread(
-        fetch_daily_bars,
-        args.symbols,
-        None,
-        api,
-        start=start,
-        end=args.as_of,
-        as_of=args.as_of,
-    )
+    at = datetime.now(UTC)
     app_pool = db_pool.get_or_create_pool()
     await app_pool.open()
     try:
+        cfg = (
+            service.validate_config(config)
+            if config is not None
+            else await service.load_rotation_config(args.owner_id, as_of=at)
+        )
+        if args.days is not None:
+            start = args.as_of - timedelta(days=args.days)
+        else:
+            start = args.as_of
+            window = max(factor["window"] for factor in cfg["factors"].values())
+            for market in cfg["universe"]["markets"]:
+                calendar, day = service.latest_closed(market, at)
+                for _ in range(window):
+                    day = calendar.previous_session(day)
+                start = min(start, day)
+        bars = await asyncio.to_thread(
+            fetch_daily_bars,
+            args.symbols,
+            None,
+            api,
+            start=start,
+            end=args.as_of,
+            as_of=at,
+        )
         row = await service.run_rotation(
             args.owner_id,
             args.current,
             snapshots,
             bars,
-            args.as_of,
-            config=config,
+            at,
+            config=cfg,
             trigger=args.trigger,
         )
     finally:
@@ -191,7 +207,7 @@ async def run(args: argparse.Namespace, adapter: Any | None = None) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.days < 1:
+    if args.days is not None and args.days < 1:
         parser.error("--days must be at least 1")
     try:
         point_app_pool_at(args.dsn or build_db_uri())

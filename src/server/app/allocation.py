@@ -12,6 +12,7 @@ asset with scope ``{"allocation": "config"}`` answers 422 ``config_missing``.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -21,6 +22,7 @@ from src.server.models.allocation import (
     AllocationConfigOut,
     AllocationPlanIn,
     AllocationPlanOut,
+    StrategyAllocationOut,
 )
 from src.server.services import allocation as service
 from src.server.services.allocation import AllocationError
@@ -59,19 +61,46 @@ def _http_error(exc: AllocationError) -> HTTPException:
     )
 
 
-@router.post("/plan", response_model=AllocationPlanOut)
+class AccountPlanIn(AllocationPlanIn):
+    """One account/currency. Cash includes frozen funds. Pending orders are included in frozen."""
+
+    as_of: datetime | None = None
+    account_id: str | None = None
+    currency: str | None = None
+    cash: float | None = None
+    frozen: float = 0
+    invested: dict[str, float] | None = None
+    pending: dict[str, float] | None = None
+
+
+class StrategyBudget(StrategyAllocationOut):
+    invested: float
+    pending: float
+    available_amount: float | None
+
+
+class AccountPlanOut(AllocationPlanOut):
+    account_id: str | None
+    currency: str | None
+    cash: float | None
+    frozen: float
+    available_cash: float | None
+    strategies: list[StrategyBudget]
+
+
+@router.post("/plan", response_model=AccountPlanOut)
 @handle_api_exceptions("plan capital allocation", logger)
 async def plan_allocation(
-    principal: SessionOwner, body: AllocationPlanIn
-) -> AllocationPlanOut:
+    principal: SessionOwner, body: AccountPlanIn
+) -> AccountPlanOut:
     """Plan an allocation from the supplied config or the owner's active policy."""
     try:
         plan = await service.plan_allocation(
-            principal.user_id, body.total_capital, config=body.config
+            principal.user_id, **body.model_dump(exclude_unset=True)
         )
     except AllocationError as exc:
         raise _http_error(exc) from None
-    return AllocationPlanOut.model_validate(plan)
+    return AccountPlanOut.model_validate(plan)
 
 
 @router.get("/config", response_model=AllocationConfigOut)

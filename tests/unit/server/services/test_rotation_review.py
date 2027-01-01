@@ -312,3 +312,37 @@ async def test_compare_api_returns_result_and_rejects_bad_action():
         response = await client.post("/api/v1/rotation/compare", json=bad)
         assert response.status_code == 422
         assert response.json()["detail"]["type"] == "invalid"
+
+
+def test_regression_lot_multiplier_and_gross_label():
+    result = compare_rotation(
+        {},
+        _actions(("A.US", "enter")),
+        {"A.US": 2},
+        {"A.US": 3},
+        1100,
+        lot_sizes={"A.US": 2},
+        multipliers={"A.US": 100},
+    )
+    assert result["trades"][0]["qty"] == 4
+    assert result["diff"] == 400
+    assert result["return_basis"] == "gross"
+
+
+def test_hk_round_lots_leave_odd_shares_and_do_not_mix_usd():
+    p = {"HK.00700": 40}
+    result = compare_rotation(
+        {"HK.00700": 150},
+        _actions(("HK.00700", "exit")),
+        p,
+        p,
+        lot_sizes={"HK.00700": 100},
+        cost_bps=5,
+    )
+    assert result["positions_a_end"] == {"HK.00700": 50}
+    assert result["gross_diff"] == 0 and result["net_diff"] == -2
+    prices = {**p, "US.AAPL": 40}
+    with pytest.raises(RotationInvalid, match="mixed currencies"):
+        compare_rotation(
+            {"HK.00700": 100}, _actions(("US.AAPL", "enter")), prices, prices
+        )

@@ -14,8 +14,8 @@
   富途费率表）。
 - 预算 / Budget: ``budget`` 为数字时是每个 enter 的现金预算；为 ``{code: weight}``
   映射时是该标的占期初净值的权重；为 ``None`` 时把卖出后的可用现金在 enter 标的
-  间均分。不内置任何阈值，均由调用方传入。买入按整股向下取整，余钱留在现金。
-- 币种：所有标的视为同一计价币种，不换汇。
+  间均分。不内置任何阈值，均由调用方传入。按整手向下取整并保留余股，余钱留在现金。
+- 币种：单次复盘只接受同币种，无费率时只报告毛收益。
 - 缺价 / Missing prices: 估值需要而缺失的价格（初始持仓与 enter 标的的
   ``prices_start`` / ``prices_end``）直接抛 ``RotationComparePriceMissing``，绝不
   瞎填；无仓可卖的 exit、预算不足一股的 enter 等跳过并记入 ``skipped``。
@@ -29,7 +29,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from src.server.services.rotation import RotationInvalid
+from src.server.services.rotation import RotationInvalid, _code_market
 
 ACTIONS = ("enter", "hold", "exit", "watch")
 
@@ -140,7 +140,9 @@ def compare_rotation(
     cash_start: float = 0.0,
     *,
     budget: float | Mapping[str, float] | None = None,
-    cost_bps: float = 0.0,
+    cost_bps: float | None = None,
+    lot_sizes: Mapping[str, int] | None = None,
+    multipliers: Mapping[str, float] | None = None,
     fee_fn: Callable[[str, str, float, float], float] | None = None,
 ) -> dict[str, Any]:
     """Compare executing ``actions`` at t0 against holding t0 unchanged to t1.
@@ -153,7 +155,8 @@ def compare_rotation(
     p0 = _prices(prices_start, "prices_start")
     p1 = _prices(prices_end, "prices_end")
     cash0 = _non_negative(cash_start, "cash_start")
-    bps = _non_negative(cost_bps, "cost_bps")
+    bps = _non_negative(cost_bps, "cost_bps") if cost_bps is not None else 0
+    basis = "net" if fee_fn is not None or bps else "gross"
     if fee_fn is not None and not callable(fee_fn):
         raise RotationInvalid("fee_fn must be callable")
 
@@ -167,11 +170,34 @@ def compare_rotation(
     if missing_start or missing_end:
         raise RotationComparePriceMissing(missing_start, missing_end)
 
-    initial_equity = cash0 + sum(qty * p0[code] for code, qty in holdings.items())
+    markets = {_code_market(code, {}) for code in needed}
+    if len(markets) > 1:
+        raise RotationInvalid(
+            "mixed currencies not comparable without FX; compare each market separately"
+        )
+    if "HK" in markets and any(
+        code not in (lot_sizes or {})
+        for code in needed
+        if code in enters or code in by_action["exit"]
+    ):
+        raise RotationInvalid("Hong Kong orders require explicit lot_sizes")
+    units = {
+        code: _positive((multipliers or {}).get(code, 1), f"multipliers.{code}")
+        for code in needed
+    }
+    lots = {
+        code: _positive((lot_sizes or {}).get(code, 1), f"lot_sizes.{code}")
+        for code in needed
+    }
+    if any(not lot.is_integer() for lot in lots.values()):
+        raise RotationInvalid("lot_sizes must be positive integers")
+    initial_equity = cash0 + sum(
+        qty * p0[code] * units[code] for code, qty in holdings.items()
+    )
 
     def fee_for(code: str, side: str, price: float, qty: float) -> float:
         if fee_fn is None:
-            return price * qty * bps / 1e4
+            return price * qty * units[code] * bps / 1e4
         value = float(fee_fn(code, side, price, qty))
         if not math.isfinite(value) or value < 0:
             raise RotationInvalid(f"fee_fn returned {value!r} for {code} {side}")
@@ -190,12 +216,20 @@ def compare_rotation(
                 {"code": code, "action": "exit", "reason": "不在初始持仓中，无仓可卖"}
             )
             continue
+        qty = math.floor(qty / lots[code]) * lots[code]
+        if not qty:
+            skipped.append(
+                {"code": code, "action": "exit", "reason": "不足一手，保留原持仓"}
+            )
+            continue
         price = p0[code]
-        gross = qty * price
+        gross = qty * price * units[code]
         fee = fee_for(code, "sell", price, qty)
         cash += gross - fee
         fees_paid += fee
-        del positions[code]
+        positions[code] -= qty
+        if positions[code] == 0:
+            del positions[code]
         trades.append(
             {
                 "side": "sell",
@@ -215,25 +249,27 @@ def compare_rotation(
         amount = amount_for(code)
         cap = equal_split if amount is None else amount
         cap = min(cap, cash)
-        qty = math.floor(cap / price) if cap > 0 else 0
+        lot = lots[code]
+        unit_price = price * units[code]
+        qty = math.floor(cap / unit_price / lot) * lot
         fee = 0.0
         # Back off whole shares until the buy plus its fee fits available cash.
         while qty > 0:
             fee = fee_for(code, "buy", price, qty)
-            if qty * price + fee <= cash + 1e-9:
+            if qty * unit_price + fee <= cap:
                 break
-            affordable = math.floor((cash - fee) / price) if cash > fee else 0
-            qty = min(qty - 1, affordable)
+            affordable = math.floor(max(0, cap - fee) / unit_price / lot) * lot
+            qty = min(qty - lot, affordable)
         if qty <= 0:
             skipped.append(
                 {
                     "code": code,
                     "action": "enter",
-                    "reason": "预算或可用现金不足买入 1 股",
+                    "reason": "预算或可用现金不足买入一手",
                 }
             )
             continue
-        gross = qty * price
+        gross = qty * price * units[code]
         cash -= gross + fee
         fees_paid += fee
         positions[code] = positions.get(code, 0.0) + qty
@@ -249,8 +285,8 @@ def compare_rotation(
             }
         )
 
-    end_a = cash + sum(qty * p1[code] for code, qty in positions.items())
-    end_b = cash0 + sum(qty * p1[code] for code, qty in holdings.items())
+    end_a = cash + sum(qty * p1[code] * units[code] for code, qty in positions.items())
+    end_b = cash0 + sum(qty * p1[code] * units[code] for code, qty in holdings.items())
     pnl_a = end_a - initial_equity
     pnl_b = end_b - initial_equity
     diff = end_a - end_b
@@ -259,12 +295,18 @@ def compare_rotation(
     if negative:
         under = f"，跑输 {-diff / end_b:.2%}" if end_b > 0 else ""
         reason = (
-            f"调仓后净收益 {pnl_a:+.2f}（盈利），但期末净值 {end_a:.2f} 低于"
+            f"调仓后{'净' if basis == 'net' else '毛'}收益 {pnl_a:+.2f}（盈利），但期末净值 {end_a:.2f} 低于"
             f"持有不动 {end_b:.2f}（差额 {diff:+.2f}{under}），记为负贡献："
             "本次调仓不如原持仓不动，不应自动当作成功经验"
         )
 
     return {
+        "return_basis": basis,
+        "fee_source": "estimated" if basis == "net" else "unavailable",
+        "gross_diff": diff + fees_paid,
+        "net_diff": diff if basis == "net" else None,
+        "lot_sizes": lots,
+        "multipliers": units,
         "initial_equity": initial_equity,
         "cash_start": cash0,
         "end_value_a": end_a,

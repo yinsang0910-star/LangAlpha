@@ -31,10 +31,10 @@ Rules / 规则:
   The caps must be able to hold 100% (their sum must be >= 1); otherwise the
   config is invalid.
 - A strategy's ``allocated_amount = deployable_amount * normalized_weight``.
-  Its ``per_position_cap`` is
-  ``min(per_position_max_pct * total_capital,
-       allocated_amount / max_positions)`` when ``max_positions`` is set, else
-  the global ``per_position_max_amount``.
+  Per-position caps cannot exceed the strategy allocation, its configured split
+  or its share of free cash. Each call covers one account and currency. Cash
+  includes frozen funds, pending orders are part of frozen funds. Without cash
+  facts, available amounts stay unknown and the result is a plan only.
 - Disabled strategies remain in the output with zero weight/allocation/cap and
   do not take part in normalization; their ``max_weight`` is only checked to be
   a finite number >= 0 (it has no ``(0, 1]`` bound when disabled).
@@ -46,15 +46,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from datetime import UTC, date, datetime, time
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
 POLICY_SCOPE = {"allocation": "config"}
 _CONFIG_KEYS = frozenset({"reserve_pct", "per_position_max_pct", "strategies"})
-_STRATEGY_KEYS = frozenset(
-    {"name", "weight", "max_weight", "enabled", "max_positions"}
-)
+_STRATEGY_KEYS = frozenset({"name", "weight", "max_weight", "enabled", "max_positions"})
 _REQUIRED_STRATEGY_KEYS = ("name", "weight", "max_weight", "enabled")
 _ONE = Decimal("1")
 
@@ -103,7 +101,9 @@ def _number(
     return dec
 
 
-def _reject_unknown(values: Mapping[str, Any], known: frozenset[str], field: str) -> None:
+def _reject_unknown(
+    values: Mapping[str, Any], known: frozenset[str], field: str
+) -> None:
     unknown = sorted(set(values) - known)
     if unknown:
         raise AllocationInvalid(f"unknown {field} keys: {unknown}")
@@ -215,9 +215,7 @@ def _normalized_weights(enabled: list[dict[str, Any]]) -> dict[str, Decimal]:
         raw_total = sum(weights[name] for name in open_names)
         if raw_total <= 0:
             raise AllocationInvalid("enabled strategy weights must sum to > 0")
-        proposed = {
-            name: remaining * weights[name] / raw_total for name in open_names
-        }
+        proposed = {name: remaining * weights[name] / raw_total for name in open_names}
         capped = [name for name in open_names if proposed[name] > caps[name]]
         if not capped:
             normalized.update(proposed)
@@ -245,11 +243,22 @@ def _validate_owner(owner_id: Any) -> str:
 
 
 def compute_plan(
-    owner_id: str, total_capital: Any, config: Mapping[str, Any]
+    owner_id: str,
+    total_capital: Any,
+    config: Mapping[str, Any],
+    *,
+    account_id: str | None = None,
+    currency: str | None = None,
+    cash: float | None = None,
+    frozen: float = 0,
+    invested: Mapping[str, float] | None = None,
+    pending: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Pure allocation plan for an already-supplied config."""
     owner = _validate_owner(owner_id)
-    total = _number(total_capital, "total_capital", minimum=Decimal("0"), minimum_exclusive=True)
+    total = _number(
+        total_capital, "total_capital", minimum=Decimal("0"), minimum_exclusive=True
+    )
     cfg = validate_config(config)
     reserve_pct = Decimal(str(cfg["reserve_pct"]))
     per_position_max_pct = Decimal(str(cfg["per_position_max_pct"]))
@@ -259,6 +268,42 @@ def compute_plan(
     strategies = cfg["strategies"]
     enabled = [s for s in strategies if s["enabled"]]
     weights = _normalized_weights(enabled)
+    # One account and settlement currency per call. Pending orders are part of frozen cash.
+    if cash is not None or account_id or currency or invested or pending or frozen:
+        if not account_id or not currency or cash is None:
+            raise AllocationInvalid("account_id, currency and cash required together")
+    locked = _number(frozen, "frozen", minimum=Decimal(0))
+    free = (
+        None
+        if cash is None
+        else max(
+            Decimal(0),
+            _number(cash, "cash", minimum=Decimal(0)) - locked - reserve_amount,
+        )
+    )
+    invested, pending = invested or {}, pending or {}
+    names = {s["name"] for s in strategies}
+    if (set(invested) | set(pending)) - names:
+        raise AllocationInvalid("unknown strategy in invested or pending")
+    used = {
+        name: _number(invested.get(name, 0), "invested", minimum=Decimal(0))
+        for name in names
+    }
+    orders = {
+        name: _number(pending.get(name, 0), "pending", minimum=Decimal(0))
+        for name in names
+    }
+    if sum(orders.values()) > locked:
+        raise AllocationInvalid("pending amounts exceed frozen cash")
+    remaining = {
+        name: max(Decimal(0), deployable * weight - used[name] - orders[name])
+        for name, weight in weights.items()
+    }
+    demand = sum(remaining.values())
+    if free is not None:
+        free = min(
+            free, max(Decimal(0), deployable - sum(used.values()) - locked), demand
+        )
     rows: list[dict[str, Any]] = []
     allocated_total = Decimal("0")
     for strategy in strategies:
@@ -272,6 +317,9 @@ def compute_plan(
                     "max_weight": strategy["max_weight"],
                     "normalized_weight": 0.0,
                     "max_positions": strategy["max_positions"],
+                    "invested": float(used[name]),
+                    "pending": float(orders[name]),
+                    "available_amount": 0.0,
                     "allocated_amount": 0.0,
                     "per_position_cap": 0.0,
                 }
@@ -279,7 +327,14 @@ def compute_plan(
             continue
         weight = weights[name]
         allocated = deployable * weight
-        cap = per_position_max_amount
+        available = (
+            None
+            if free is None
+            else (free * remaining[name] / demand if demand else Decimal(0))
+        )
+        cap = min(
+            per_position_max_amount, allocated if available is None else available
+        )
         if strategy["max_positions"] is not None:
             cap = min(cap, allocated / Decimal(strategy["max_positions"]))
         allocated_total += allocated
@@ -291,12 +346,20 @@ def compute_plan(
                 "max_weight": strategy["max_weight"],
                 "normalized_weight": float(weight),
                 "max_positions": strategy["max_positions"],
+                "invested": float(used[name]),
+                "pending": float(orders[name]),
+                "available_amount": float(available) if available is not None else None,
                 "allocated_amount": float(allocated),
                 "per_position_cap": float(cap),
             }
         )
     total_with_reserve = allocated_total + reserve_amount
     return {
+        "account_id": account_id,
+        "currency": currency,
+        "cash": cash,
+        "frozen": float(locked),
+        "available_cash": float(free) if free is not None else None,
         "owner_id": owner,
         "total_capital": float(total),
         "reserve_pct": cfg["reserve_pct"],
@@ -314,11 +377,12 @@ def compute_plan(
 def _effective_as_of(as_of: date | datetime | None) -> datetime | None:
     if as_of is None:
         return None
-    if isinstance(as_of, datetime):
-        return as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
-    if isinstance(as_of, date):
-        return datetime.combine(as_of, time(23, 59, 59), tzinfo=UTC)
-    raise AllocationInvalid("as_of must be a date or datetime")
+    from src.server.services.rotation import decision_time, RotationInvalid
+
+    try:
+        return decision_time(as_of)
+    except RotationInvalid as exc:
+        raise AllocationInvalid(str(exc)) from exc
 
 
 async def load_allocation_config(
@@ -355,6 +419,12 @@ async def plan_allocation(
     *,
     config: Mapping[str, Any] | None = None,
     as_of: date | datetime | None = None,
+    account_id: str | None = None,
+    currency: str | None = None,
+    cash: float | None = None,
+    frozen: float = 0,
+    invested: Mapping[str, float] | None = None,
+    pending: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Plan an allocation; config is explicit or read from the owner's assets."""
     owner = _validate_owner(owner_id)
@@ -367,4 +437,14 @@ async def plan_allocation(
         if config is not None
         else await load_allocation_config(owner, as_of=as_of)
     )
-    return compute_plan(owner, total_capital, cfg)
+    return compute_plan(
+        owner,
+        total_capital,
+        cfg,
+        account_id=account_id,
+        currency=currency,
+        cash=cash,
+        frozen=frozen,
+        invested=invested,
+        pending=pending,
+    )

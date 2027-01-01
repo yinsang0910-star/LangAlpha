@@ -13,15 +13,18 @@ from tests.unit.mcp_servers.test_futu_opend import FakeDF, client, make_fake_fut
 
 
 def _d(days_ago: int) -> str:
-    return (date.today() - timedelta(days=days_ago)).isoformat()
+    return (date(2026, 2, 14) - timedelta(days=days_ago)).isoformat()
 
 
 def _bars(code: str, *days: str) -> list[dict]:
-    return [{"code": code, "time_key": f"{d} 00:00:00", "close": 1.0} for d in days]
+    return [
+        {"code": code, "time_key": f"{d} 00:00:00", "open": 1.0, "close": 1.0}
+        for d in days
+    ]
 
 
 def test_load_bars_caches_dedupes_and_never_refetches(tmp_path):
-    day1, day2 = _d(40), _d(39)
+    day1, day2 = "2026-01-05", "2026-01-06"
     calls: list[dict] = []
 
     def request(kwargs):
@@ -30,21 +33,17 @@ def test_load_bars_caches_dedupes_and_never_refetches(tmp_path):
 
     fake, _, _ = make_fake_futu({"request_history_kline": request})
     api, _ = client(fake)
-    first = history_store.load_bars(
-        "HK.00700", _d(40), _d(35), client=api, root=tmp_path
-    )
+    first = history_store.load_bars("HK.00700", day1, day2, client=api, root=tmp_path)
     assert [r["time_key"] for r in first] == [
         f"{day1} 00:00:00",
         f"{day2} 00:00:00",
     ]
     assert len(calls) == 1
-    second = history_store.load_bars(
-        "HK.00700", _d(40), _d(35), client=api, root=tmp_path
-    )
+    second = history_store.load_bars("HK.00700", day1, day2, client=api, root=tmp_path)
     assert second == first
     assert len(calls) == 1
-    assert (tmp_path / "HK.00700_K_DAY_qfq.jsonl").exists()
-    assert (tmp_path / "HK.00700_K_DAY_qfq.coverage.json").exists()
+    assert len(list(tmp_path.glob("HK.00700_K_DAY_qfq_*.jsonl"))) == 1
+    assert not list(tmp_path.glob("*.coverage.json"))
     assert not list(tmp_path.glob("*.tmp"))
 
 
@@ -57,11 +56,18 @@ def test_load_bars_fetches_only_uncovered_gaps(tmp_path):
 
     fake, _, _ = make_fake_futu({"request_history_kline": request})
     api, _ = client(fake)
-    history_store.load_bars("US.AAPL", _d(40), _d(36), client=api, root=tmp_path)
-    assert calls == [(_d(40), _d(36))]
-    rows = history_store.load_bars("US.AAPL", _d(43), _d(33), client=api, root=tmp_path)
-    assert calls[1:] == [(_d(43), _d(41)), (_d(35), _d(33))]
-    assert [r["time_key"][:10] for r in rows] == [_d(43), _d(40), _d(35)]
+    history_store.load_bars(
+        "US.AAPL", "2026-01-06", "2026-01-06", client=api, root=tmp_path
+    )
+    rows = history_store.load_bars(
+        "US.AAPL", "2026-01-05", "2026-01-07", client=api, root=tmp_path
+    )
+    assert calls == [(d, d) for d in ["2026-01-06", "2026-01-05", "2026-01-07"]]
+    assert [x["time_key"][:10] for x in rows] == [
+        "2026-01-05",
+        "2026-01-06",
+        "2026-01-07",
+    ]
 
 
 def test_load_bars_rebuilds_damaged_cache(tmp_path):
@@ -82,27 +88,52 @@ def test_load_bars_rebuilds_damaged_cache(tmp_path):
     )
     assert len(rows) == 1
     assert len(calls) == 1
-    assert bars.read_text(encoding="utf-8").startswith("{")
-    assert bars.read_text(encoding="utf-8").count("\n") == 1
-    assert stale.read_text(encoding="utf-8").startswith("[[")
+    current = next(tmp_path.glob("*qfq_*.jsonl"))
+    current.write_text("{broken", encoding="utf-8")
+    assert (
+        history_store.load_bars("HK.00700", _d(40), _d(38), client=api, root=tmp_path)
+        == rows
+    )
+    assert len(calls) == 2
+    assert current.read_text(encoding="utf8").count("\n") == 1
 
 
-def test_load_bars_does_not_cover_today_future_or_empty_results(tmp_path):
+def test_load_bars_does_not_cover_today_future_or_empty_results(tmp_path, monkeypatch):
     calls: list[tuple[str, str]] = []
 
     def request(kwargs):
         calls.append((kwargs["start"], kwargs["end"]))
-        return 0, FakeDF(_bars("HK.00700", kwargs["start"])), None
+        return 0, FakeDF(_bars("US.AAPL", kwargs["start"])), None
 
     fake, _, _ = make_fake_futu({"request_history_kline": request})
     api, _ = client(fake)
-    today = date.today().isoformat()
-    history_store.load_bars("HK.00700", today, today, client=api, root=tmp_path)
-    history_store.load_bars("HK.00700", today, today, client=api, root=tmp_path)
-    future = (date.today() + timedelta(days=3)).isoformat()
-    history_store.load_bars("HK.00700", future, future, client=api, root=tmp_path)
-    history_store.load_bars("HK.00700", future, future, client=api, root=tmp_path)
-    assert calls == [(today, today), (today, today), (future, future), (future, future)]
+    from datetime import UTC, datetime
+
+    class Clock(datetime):
+        instant = datetime(2026, 12, 30, 17, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz):
+            return cls.instant.astimezone(tz)
+
+    monkeypatch.setattr(history_store, "datetime", Clock)
+    today = "2026-12-30"
+    assert not history_store.load_bars(
+        "US.AAPL", today, "2026-12-31", client=api, root=tmp_path
+    )
+    assert not calls
+    Clock.instant = datetime(2026, 12, 30, 21, tzinfo=UTC)
+    for _ in range(2):
+        assert history_store.load_bars(
+            "US.AAPL", today, today, client=api, root=tmp_path
+        )
+    assert calls == [(today, today)]
+    Clock.instant = datetime(2026, 12, 31, 16, tzinfo=UTC)
+    changed = history_store.load_bars(
+        "US.AAPL", today, today, client=api, root=tmp_path
+    )
+    assert changed[0]["adjustment_version"] == "2026-12-31"
+    assert len(calls) == 2
 
 
 def test_load_bars_does_not_cover_empty_answers(tmp_path):
@@ -172,10 +203,22 @@ def test_load_bars_normalizes_case_into_one_cache_entry(tmp_path):
     fake, _, _ = make_fake_futu({"request_history_kline": request})
     api, _ = client(fake)
     upper = history_store.load_bars(
-        "HK.00700", _d(40), _d(38), "K_DAY", "QFQ", client=api, root=tmp_path
+        "HK.00700",
+        "2026-01-05",
+        "2026-01-05",
+        "K_DAY",
+        "QFQ",
+        client=api,
+        root=tmp_path,
     )
     lower = history_store.load_bars(
-        "hk.00700", _d(40), _d(38), "k_day", "qfq", client=api, root=tmp_path
+        "hk.00700",
+        "2026-01-05",
+        "2026-01-05",
+        "k_day",
+        "qfq",
+        client=api,
+        root=tmp_path,
     )
     assert upper == lower
     assert len(calls) == 1
@@ -196,9 +239,9 @@ def test_load_bars_evicts_oldest_series_over_limit(tmp_path, monkeypatch):
     history_store.load_bars("US.AAPL", _d(40), _d(38), client=api, root=tmp_path)
     monkeypatch.setenv("FUTU_HISTORY_MAX_BYTES", "1")
     history_store.load_bars("US.TSLA", _d(40), _d(38), client=api, root=tmp_path)
-    names = sorted(p.name for p in tmp_path.iterdir())
+    names = sorted(p.name for p in tmp_path.glob("*.jsonl"))
     assert all(name.startswith("US.TSLA_") for name in names)
-    assert len(names) == 2
+    assert len(names) == 1
 
 
 def test_quota_status_reports_used_and_remain():
@@ -209,3 +252,46 @@ def test_quota_status_reports_used_and_remain():
         "remain": 68,
         "detail": [],
     }
+
+
+def test_regression_partial_coverage_retries_unreturned_session(tmp_path):
+    calls = []
+
+    def request(kwargs):
+        calls.append(kwargs["start"])
+        return 0, FakeDF(_bars("US.AAPL", kwargs["start"])), None
+
+    fake, _, _ = make_fake_futu({"request_history_kline": request})
+    api, _ = client(fake)
+    for _ in range(2):
+        history_store.load_bars(
+            "US.AAPL", "2026-01-05", "2026-01-06", client=api, root=tmp_path
+        )
+    assert calls == ["2026-01-05", "2026-01-06"]
+
+
+def test_concurrent_disjoint_writes_are_merged(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start_together = Barrier(2)
+
+    class Feed:
+        calls = []
+
+        def history_kline(self, code, start, end, **kwargs):
+            self.calls.append(start)
+            return _bars(code, start)
+
+    api = Feed()
+
+    def fetch(day):
+        start_together.wait()
+        return history_store.load_bars("HK.00700", day, day, client=api, root=tmp_path)
+
+    days = ["2026-01-05", "2026-01-06"]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert all(executor.map(fetch, days))
+    rows = history_store.load_bars("HK.00700", *days, client=api, root=tmp_path)
+    assert [row["time_key"][:10] for row in rows] == days
+    assert sorted(api.calls) == days

@@ -153,3 +153,19 @@ def test_dsr_skew_kurtosis_and_trial_sharpes_used() -> None:
     assert wide.probability < narrow.probability
     with pytest.raises(ValueError):
         deflated_sharpe_ratio([0.01, 0.02], n_trials=1)
+
+
+def test_regression_equivalent_trials_are_one_column():
+    matrix = np.arange(10.0)[:, None] * np.ones((1, 2))
+    with pytest.raises(ValueError, match="distinct"):
+        pbo_cscv(matrix)
+    x = np.array([[1, 1, 2], [2, 2, 0], [0, 1, 2], [1, 2, 3]])
+    assert (
+        pbo_cscv(x, n_train_blocks=1).pbo == pbo_cscv(x[:, ::-1], n_train_blocks=1).pbo
+    )
+
+
+def test_champion_at_odd_median_receives_half_credit():
+    # The first and second columns exchange first and second place across halves.
+    matrix = [[2, 1, -1], [3, 2, 0], [1, 2, -1], [2, 3, 0]]
+    assert pbo_cscv(matrix, n_train_blocks=1).pbo == 0.5

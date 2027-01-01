@@ -167,9 +167,8 @@ def pbo_cscv(
     family, successful and failed trials included. The timeline is cut into
     2N contiguous blocks; each subset of N blocks trains, the complement
     tests. For every split the training champion's test rank is recorded
-    (1 = best); PBO is the share of splits where that rank is below the median
-    (worse than the median trial out of sample). PBO range is 0..0.5+; a
-    threshold above 0.5 is not meaningful.
+    (1 = best); PBO is the share of splits where that rank is below the median (half credit at the median)
+    (worse than the median trial out of sample). PBO ranges from zero to one.
     """
     matrix = np.asarray(trial_returns, dtype=float)
     if matrix.ndim != 2:
@@ -186,9 +185,13 @@ def pbo_cscv(
         )
     if not np.all(np.isfinite(matrix)):
         raise ValueError("trial_returns must be finite")
+    matrix = np.unique(matrix, axis=1)
+    n_trials = matrix.shape[1]
+    if n_trials < 2:
+        raise ValueError("need at least 2 distinct trial series")
     bounds = [int(round(i * n_periods / n_splits)) for i in range(n_splits + 1)]
     blocks = [matrix[bounds[i] : bounds[i + 1]] for i in range(n_splits)]
-    half = n_trials / 2.0
+    median = (n_trials + 1) / 2.0
     below_median = 0
     total = 0
     for train_idx in itertools.combinations(range(n_splits), n_train_blocks):
@@ -199,12 +202,18 @@ def pbo_cscv(
         )
         train_perf = _column_sharpe(train_rows)
         test_perf = _column_sharpe(test_rows)
-        champion = int(np.argmax(train_perf))
-        champion_test = test_perf[champion]
-        # 1 = best; ties count as better than the champion (conservative rank).
-        rank = 1 + int(np.sum(test_perf > champion_test))
-        if rank > half:
-            below_median += 1
+        champions = np.flatnonzero(train_perf == train_perf.max())
+        # Split training ties equally. Exact out-of-sample medians are neutral.
+        for champion in champions:
+            score = test_perf[champion]
+            rank = (
+                1
+                + np.count_nonzero(test_perf > score)
+                + (np.count_nonzero(test_perf == score) - 1) / 2
+            )
+            below_median += (
+                1.0 if rank > median else 0.5 if rank == median else 0.0
+            ) / len(champions)
         total += 1
     return PboResult(
         pbo=below_median / total if total else 0.0,

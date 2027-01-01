@@ -6,10 +6,10 @@
 Execution model / 执行口径（无未来数据）:
 - Every decision is taken on the close of bar ``t`` using bars ``0..t`` only.
 - Orders fill at the **open of bar ``t+1``** (T+1 / next-bar fill); an open
-  position at the last bar is liquidated at that bar's close with
+  position in fixed-window mode (settle_at_end=True) at the last bar is liquidated at that bar's close with
   ``exit_reason="end_of_data"``.
 - ``min_holding_bars`` is the minimum number of bars between the
-  entry fill and the exit fill; an entry is skipped when fewer bars remain.
+  entry fill and the exit fill; terminal settlement is separate from strategy exits.
 - ``time_key`` must be strictly increasing; bars are never sorted silently.
 
 Costs / 成本:
@@ -39,17 +39,8 @@ is refused, never filled with a developer-chosen threshold.
   ``take_profit`` (close return >= ``take_profit``), ``time_exit`` (held bars >=
   ``max_holding_days``).
 
-Candidate stubs / candidate 缺口（调用方补）:
-- ``data`` defaults to optimistic provenance (``adjusted_prices=True``,
-  ``calendar_consistent=True``, timestamps = last ``time_key`` when ISO/date);
-  pass ``data=...`` with the real provenance.
-- ``benchmark_return`` defaults to ``None`` (omitted from the candidate); pass
-  the real benchmark per group. L1 fails ``benchmark_missing`` without it.
-- ``trials`` (whole family, successes + failures) and ``strategy_returns`` feed
-  L2, ``paper`` feeds L4 — pass them when available; without them the gate
-  reports ``trials_missing`` / ``paper_missing`` rather than raising.
-- ``available_depth`` is the entry bar's ``volume`` (pass ``available_depth``
-  to override; missing volume leaves it ``None`` and L3 reports missing depth).
+The caller supplies provenance, matched per-trade benchmark returns, family and
+paper records. Depth is observed at the fill, never inferred from daily volume.
 """
 
 from __future__ import annotations
@@ -58,6 +49,8 @@ import math
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Any
+
+from market_protocol.symbology import from_instrument_key, market_home, market_of
 
 from src.packs.finance.validation.fees import (
     DEFAULT_FEE_SCHEDULE,
@@ -115,6 +108,15 @@ def _merge_params(template: str, params: Mapping[str, Any] | None) -> dict[str, 
     if missing:
         raise ValueError(f"missing params for template {template!r}: {missing}")
     merged = dict(params)
+    for key, value in merged.items():
+        if key == "band" and value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError(f"param {key!r} must be finite")
     for key in (
         "ma_window",
         "lookback",
@@ -125,7 +127,7 @@ def _merge_params(template: str, params: Mapping[str, Any] | None) -> dict[str, 
         "lot_size",
         "min_holding_bars",
     ):
-        if key in merged and int(merged[key]) < 1:
+        if key in merged and (int(merged[key]) != merged[key] or merged[key] < 1):
             raise ValueError(f"param {key!r} must be >= 1")
     return merged
 
@@ -138,6 +140,18 @@ def _validate_bars(bars: Sequence[Mapping[str, Any]], need_high: bool) -> None:
                 raise ValueError(f"bar {i} missing {key!r}")
         if need_high and ("high" not in bar or "volume" not in bar):
             raise ValueError(f"bar {i} missing 'high'/'volume' required by breakout")
+        for key in (
+            ("open", "close", "high", "volume") if need_high else ("open", "close")
+        ):
+            value = bar[key]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+                or (key != "volume" and value == 0)
+            ):
+                raise ValueError(f"bar {i} invalid {key}")
         if i and not bar["time_key"] > prev:
             raise ValueError(
                 f"time_key must be strictly increasing at bar {i}: "
@@ -147,16 +161,27 @@ def _validate_bars(bars: Sequence[Mapping[str, Any]], need_high: bool) -> None:
 
 
 def _resolve_market(code: str, market: str | None) -> str:
-    if market:
-        if market not in ("HK", "US"):
-            raise ValueError(f"market must be 'HK' or 'US', got {market!r}")
-        return market
-    upper = code.upper()
-    if upper.endswith(".US"):
-        return "US"
-    if upper.endswith(".HK"):
-        return "HK"
-    return "HK"
+    return market_of(instrument(code, market)).upper()
+
+
+def instrument(code: str, market: str | None = None):
+    """Normalize broker prefix/suffix codes and explicit protocol keys, never guess a venue."""
+    upper = code.strip().upper()
+    prefix, _, rest = upper.partition(".")
+    stem, _, suffix = upper.rpartition(".")
+    if prefix in ("HK", "US") and rest:
+        stem, suffix = rest, prefix
+    elif not stem:
+        stem, suffix = upper, market or ""
+    if not suffix:
+        raise ValueError(f"explicit market required for {code!r}")
+    if suffix in ("HK", "US"):
+        suffix = market_home(suffix.lower())[0]
+    ref = from_instrument_key(f"{stem}.{suffix}")
+    resolved = market_of(ref).upper()
+    if resolved not in ("HK", "US") or (market and resolved != market):
+        raise ValueError(f"unsupported or conflicting market for {code!r}: {market}")
+    return ref
 
 
 def _side_costs(
@@ -192,7 +217,7 @@ def _signal_trend(
     bars: Sequence[Mapping[str, Any]], t: int, p: Mapping[str, Any]
 ) -> bool:
     ma_w, lookback = int(p["ma_window"]), int(p["lookback"])
-    if t < max(ma_w, lookback):
+    if t < max(ma_w - 1, lookback):
         return False
     close = float(bars[t]["close"])
     sma = sum(float(bars[j]["close"]) for j in range(t - ma_w + 1, t + 1)) / ma_w
@@ -275,6 +300,7 @@ def run_backtest(
     code: str = "UNKNOWN",
     market: str | None = None,
     available_depth: float | None = None,
+    settle_at_end: bool = True,
     candidate_id: str | None = None,
     data: Mapping[str, Any] | None = None,
     benchmark_return: float | None = None,
@@ -289,6 +315,8 @@ def run_backtest(
     "metrics", "candidate"}``；``candidate`` 可直接交给
     ``gates.evaluate_layers(candidate, config)``。
     """
+    if not all(math.isfinite(x) for x in (initial_capital, slippage_bps, impact_bps)):
+        raise ValueError("capital and costs must be finite")
     if initial_capital <= 0:
         raise ValueError("initial_capital must be > 0")
     if slippage_bps < 0 or impact_bps < 0:
@@ -351,7 +379,13 @@ def run_backtest(
                 "cashflow": cashflow,
                 "order_size": qty,
                 "available_depth": depth,
-                "fill_tiers": [{"quantity": qty, "price": entry_price}],
+                "exit_depth": available_depth
+                if available_depth is not None
+                else bars[t].get(
+                    "close_depth" if reason == "end_of_data" else "open_depth"
+                ),
+                "entry_index": holding["entry_idx"],
+                "exit_index": t,
             }
         )
         holding = None
@@ -365,11 +399,11 @@ def run_backtest(
             close_position(t, open_, pending_exit)
             pending_exit = None
 
-        # 2) fill yesterday's entry at today's open, only if min hold fits
+        # 2) fill yesterday's entry at today's open
         if pending_entry:
             pending_entry = False
-            if holding is None and t + min_hold <= n - 1:
-                qty = int(math.floor(cash * target_weight / open_ / lot)) * lot
+            if holding is None:
+                qty = int(math.floor(cash * min(1, target_weight) / open_ / lot)) * lot
                 while qty > 0:
                     fee, slip, imp = _side_costs(
                         fee_schedule,
@@ -392,17 +426,13 @@ def run_backtest(
                             "fees": fee,
                             "slippage": slip,
                             "impact": imp,
-                            "depth": (
-                                float(bar["volume"])
-                                if bar.get("volume") is not None
-                                else None
-                            ),
+                            "depth": bar.get("open_depth"),
                         }
                         break
                     qty -= lot
 
         # 3) liquidate any open position on the last bar at its close
-        if holding is not None and t == n - 1:
+        if settle_at_end and holding is not None and t == n - 1:
             close_position(t, close, "end_of_data")
             pending_exit = None
 
@@ -429,7 +459,7 @@ def run_backtest(
                         held_bars,
                         p,
                     )
-        elif pending_exit is None and t + min_hold <= n - 1:
+        elif pending_exit is None:
             signal = (
                 _signal_trend(bars, t, p)
                 if template == "trend"
@@ -442,7 +472,12 @@ def run_backtest(
             cash + holding["qty"] * close if holding is not None else cash
         )
 
-    metrics = _metrics(equity_curve, trades, initial_capital, cash)
+    final_equity = next(reversed(equity_curve.values()), cash)
+    metrics = _metrics(equity_curve, trades, initial_capital, final_equity)
+    if holding:
+        metrics["total_net_pnl"] = final_equity - initial_capital
+        for cost in ("fees", "slippage", "impact"):
+            metrics["total_" + cost] += holding[cost]
     candidate = _candidate(
         bars,
         template,
@@ -456,7 +491,16 @@ def run_backtest(
         paper,
         code,
     )
+    prior = initial_capital
+    daily = []
+    for value in equity_curve.values():
+        daily.append(value / prior - 1)
+        prior = value
+    candidate["daily_returns"] = daily
     return {
+        "open_position": holding,
+        "pending_entry": pending_entry,
+        "pending_exit": pending_exit,
         "template": template,
         "params": p,
         "trades": trades,
@@ -514,8 +558,8 @@ def _candidate(
 ) -> dict[str, Any]:
     last = _iso_time(bars[-1]["time_key"]) if bars else None
     stub: dict[str, Any] = {
-        "adjusted_prices": True,
-        "calendar_consistent": True,
+        "adjusted_prices": False,
+        "calendar_consistent": False,
         "future_fields": [],
     }
     if last is not None:

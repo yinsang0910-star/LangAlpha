@@ -77,11 +77,11 @@ async def run_rotation(
     principal: SessionOwner, body: RotationRunIn
 ) -> RotationRunDetailOut:
     """Score the supplied universe and persist one rotation run."""
-    if body.symbols is not None and not body.bars_by_code:
+    if body.symbols is not None and not body.bars_by_code and not body.current_symbols:
         raise _data_required(
             "symbols 只指定标的范围；第一版不自动抓取行情，请同时提供 bars_by_code"
         )
-    if not body.snapshots:
+    if not body.snapshots and not body.current_symbols:
         raise _data_required("需要 snapshots（code、last_price、turnover）")
     snapshots = body.snapshots
     if body.symbols is not None:
@@ -117,6 +117,8 @@ async def compare_rotation(
             body.cash_start,
             budget=body.budget,
             cost_bps=body.cost_bps,
+            lot_sizes=body.lot_sizes,
+            multipliers=body.multipliers,
         )
     except RotationError as exc:
         raise _http_error(exc) from None

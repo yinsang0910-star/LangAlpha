@@ -46,7 +46,7 @@ CONFIG = {
 def make_bars(
     closes: list[float],
     volumes: list[float] | None = None,
-    start: date = date(2026, 1, 1),
+    start: date = date(2026, 1, 5),
 ) -> list[dict]:
     volumes = volumes or [1_000_000.0] * len(closes)
     return [
@@ -63,7 +63,12 @@ def make_bars(
 
 
 def snapshot(code: str, last_price: float = 10.0, turnover: float = 5000.0) -> dict:
-    return {"code": code, "last_price": last_price, "turnover": turnover}
+    return {
+        "code": code,
+        "last_price": last_price,
+        "turnover": turnover,
+        "as_of": "2026-01-09T21:00:00Z",
+    }
 
 
 def universe():
@@ -174,6 +179,7 @@ def test_filtering_marks_skips_with_reasons():
         {"code": "NOTURN.US", "last_price": 10.0},
         snapshot("TOKYO.T"),
     ]
+    bars["LOW.US"] = bars["HKD.US"] = bars["AAA.US"]
     result = service.score_universe(CONFIG, snaps, bars, AS_OF, extra_codes=["GONE.US"])
     assert [r["code"] for r in result["ranked"]] == ["AAA.US", "BBB.US", "CCC.US"]
     reasons = {s["code"]: s["reason"] for s in result["skipped"]}
@@ -239,9 +245,10 @@ def test_no_lookahead_future_bars_do_not_change_scores():
     assert after["ranked"] == baseline["ranked"]
     # as_of 2026-01-05 sees only the strictly earlier bars Jan 1-4 (the Jan 5
     # same-day bar is not closed yet), so it equals scoring those four bars.
-    earlier = service.score_universe(CONFIG, snaps, bars, date(2026, 1, 5))
+    earlier_snaps = [{**x, "as_of": "2026-01-08T21:00:00Z"} for x in snaps]
+    earlier = service.score_universe(CONFIG, earlier_snaps, bars, date(2026, 1, 9))
     trimmed = {code: rows[:4] for code, rows in bars.items()}
-    expected = service.score_universe(CONFIG, snaps, trimmed, AS_OF)
+    expected = service.score_universe(CONFIG, earlier_snaps, trimmed, date(2026, 1, 9))
     assert earlier["ranked"] == expected["ranked"]
     assert len(earlier["ranked"]) == 3
     # as_of 2026-01-04 keeps Jan 1-3 only: too few for momentum(3).
@@ -263,9 +270,7 @@ def test_select_closed_bars_drops_as_of_day_and_future_bars():
     # The legacy inclusive rule is opt-in only.
     assert [
         b["time_key"]
-        for b in service.select_closed_bars(
-            bars, "2026-01-03", closed_bars_only=False
-        )
+        for b in service.select_closed_bars(bars, "2026-01-03", closed_bars_only=False)
     ] == ["2026-01-01", "2026-01-02", "2026-01-03"]
     # An explicit closed flag overrides the date rule.
     flagged = [
@@ -274,13 +279,10 @@ def test_select_closed_bars_drops_as_of_day_and_future_bars():
         bars[2],
     ]
     assert [
-        b["time_key"]
-        for b in service.select_closed_bars(flagged, "2026-01-03")
+        b["time_key"] for b in service.select_closed_bars(flagged, "2026-01-03")
     ] == ["2026-01-01"]
     # closed=True on a future bar is still dropped.
-    assert service.select_closed_bars(
-        [{**bars[2], "closed": True}], "2026-01-02"
-    ) == []
+    assert service.select_closed_bars([{**bars[2], "closed": True}], "2026-01-02") == []
     with pytest.raises(ValueError):
         service.select_closed_bars("not-a-list", "2026-01-03")
     with pytest.raises(ValueError):
@@ -297,11 +299,11 @@ def test_same_day_as_of_bar_does_not_change_scores():
     }
     after = service.score_universe(CONFIG, snaps, with_same_day, AS_OF)
     assert after["ranked"] == baseline["ranked"]
-    # Explicitly opting into the same-day bar changes the result.
+    # An inclusive date flag cannot override the exchange close.
     inclusive = service.score_universe(
         CONFIG, snaps, with_same_day, AS_OF, closed_bars_only=False
     )
-    assert inclusive["ranked"] != baseline["ranked"]
+    assert inclusive["ranked"] == baseline["ranked"]
 
 
 def _ranked(*codes_scores):
@@ -331,10 +333,8 @@ def test_actions_hysteresis_slots_and_exits():
     assert actions["C.US"] == "hold"
     # D held rank 4 > exit_rank 3 -> exit.
     assert actions["D.US"] == "exit"
-    # E held but skipped -> exit.
-    assert actions["E.US"] == "exit"
-    # A rank 1 <= enter_rank 2 takes the one free slot.
-    assert actions["A.US"] == "enter"
+    assert actions["E.US"] == "hold"
+    assert actions["A.US"] == "watch"
     # B rank 2 qualifies but no slot left.
     assert actions["B.US"] == "watch"
     assert "no free slot" in next(i for i in items if i["code"] == "B.US")["reason"]
@@ -381,7 +381,8 @@ async def test_run_rotation_persists_and_uses_policy_config(monkeypatch):
     assert run["trigger"] == "api"
     assert run["universe_count"] == 3
     assert run["ranked_count"] == 3
-    assert run["config"] == service.validate_config(CONFIG)
+    assert run["config"]["decision_time"] == "2026-01-10T00:00:00+00:00"
+    assert run["config"]["universe"] == service.validate_config(CONFIG)["universe"]
     actions = {i["code"]: i["action"] for i in run["items"]}
     assert actions["AAA.US"] == "enter"  # rank 1, one free slot (CCC held)
     assert actions["CCC.US"] == "hold"  # rank 3 <= exit_rank 3, hysteresis
@@ -541,3 +542,61 @@ async def test_api_maps_config_missing_and_requires_session(monkeypatch):
             json={"as_of": AS_OF.isoformat(), "snapshots": snaps},
         )
         assert response.status_code == 403
+
+
+def test_regression_missing_snapshot_reserves_slot_and_prefix_market():
+    assert service._code_market("HK.00700", {}) == "HK"
+    snaps, bars = universe()
+    scored = service.score_universe(CONFIG, snaps, bars, AS_OF, extra_codes=["HELD.US"])
+    items = service.decide_actions(
+        scored["ranked"], scored["skipped"], ["HELD.US"], CONFIG["selection"]
+    )
+    assert next(i for i in items if i["code"] == "HELD.US")["action"] == "hold"
+    assert sum(i["action"] == "enter" for i in items) == 1
+
+
+def test_market_local_populations_and_explicit_elimination():
+    snaps, bars = universe()
+    bars["HK.00700"] = bars["AAA.US"]
+    snaps.append(snapshot("HK.00700", turnover=2000))
+    cfg = {
+        **CONFIG,
+        "universe": {
+            "markets": ["HK", "US"],
+            "min_price": {"US": 1, "HK": 1},
+            "min_turnover": {"US": 3000, "HK": 1000},
+        },
+    }
+    scored = service.score_universe(cfg, snaps, bars, AS_OF)
+    hk = next(x for x in scored["ranked"] if x["market"] == "HK")
+    assert (
+        hk["rank"] == 1
+        and hk["currency"] == "HKD"
+        and hk["score"] == pytest.approx(0.5)
+    )
+    assert scored["populations"]["HK"] == ["HK.00700"]
+    snaps[0]["turnover"] = 100
+    snaps[1]["suspension"] = True
+    snaps[2]["as_of"] = "2026-01-10T03:00:00Z"
+    result = service.score_universe(cfg, snaps, bars, AS_OF)
+    actions = _actions(
+        service.decide_actions(
+            result["ranked"], result["skipped"], list(bars)[:3], cfg["selection"]
+        )
+    )
+    assert actions == {
+        "AAA.US": "exit",
+        "BBB.US": "hold",
+        "CCC.US": "hold",
+        "HK.00700": "watch",
+    }
+
+
+def test_exchange_close_even_with_explicit_closed_flag():
+    bar = {"time_key": "2026-12-30", "closed": True}
+    at = datetime.fromisoformat("2026-12-31T01:00:00+08:00")
+    assert service.select_closed_bars([bar], at, market="US") == []
+    assert service.select_closed_bars([bar], at, market="HK") == [bar]
+    assert service.select_closed_bars(
+        [{"time_key": "2026-07-02"}], "2026-07-02T20:00:00Z", market="US"
+    )
