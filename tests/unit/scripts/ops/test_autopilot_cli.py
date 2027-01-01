@@ -14,6 +14,13 @@ def test_parser_parses_each_mode_and_defaults():
     parser = aodink_autopilot.build_parser()
     once = parser.parse_args(["--owner-id", "owner-1", "--once"])
     assert once.owner_id == "owner-1"
+    assert once.trigger == "cli"
+    assert (
+        parser.parse_args(
+            ["--owner-id", "owner-1", "--once", "--trigger", "scheduled"]
+        ).trigger
+        == "scheduled"
+    )
     assert once.once is True
     assert once.interval == 300
     assert once.dry_run is False
@@ -137,7 +144,7 @@ async def test_run_cycles_reconciles_once_then_runs_every_config(monkeypatch, ca
     cfg2 = {"enabled": True, "account_id": "90000002", "symbols": ["HK.00700"]}
     order = []
 
-    async def reconcile(owner_id, *, adapter=None, history_cache=None):
+    async def reconcile(owner_id, *, adapter=None, history_cache=None, **kwargs):
         order.append(("reconcile", owner_id))
         if history_cache is not None:
             history_cache[("90000001", "SIMULATE", "US")] = [{"order_id": "H-1"}]
@@ -148,7 +155,7 @@ async def test_run_cycles_reconciles_once_then_runs_every_config(monkeypatch, ca
         return [cfg1, cfg2], ["bad-asset: account_id must be an integer account id"]
 
     async def run_cycle(
-        owner_id, *, place, adapter=None, config=None, history_cache=None
+        owner_id, *, place, adapter=None, config=None, history_cache=None, **kwargs
     ):
         order.append(("cycle", config["account_id"]))
         if config is cfg1:
@@ -160,8 +167,8 @@ async def test_run_cycles_reconciles_once_then_runs_every_config(monkeypatch, ca
     monkeypatch.setattr(aodink_autopilot, "_run_cycle", run_cycle)
     results = await aodink_autopilot._run_cycles("owner", place=True, adapter=object())
     assert order == [
-        ("reconcile", "owner"),
         ("configs", "owner"),
+        ("reconcile", "owner"),
         ("cycle", "90000001"),
         ("cycle", "90000002"),
     ]
@@ -175,7 +182,7 @@ async def test_run_cycles_reconciles_once_then_runs_every_config(monkeypatch, ca
 async def test_run_cycles_continues_when_reconcile_fails(monkeypatch, capsys):
     cfg = {"enabled": True, "account_id": "90000001", "symbols": ["US.AAPL"]}
 
-    async def broken_reconcile(owner_id, *, adapter=None, history_cache=None):
+    async def broken_reconcile(owner_id, *, adapter=None, history_cache=None, **kwargs):
         raise OSError("OpenD offline")
 
     async def load_configs(owner_id):
@@ -215,12 +222,14 @@ async def test_run_cycles_reuses_history_cache_across_round(monkeypatch):
     cfg = {"enabled": True, "account_id": "90000001", "symbols": ["US.AAPL"]}
     cache_seen = {}
 
-    async def reconcile(owner_id, *, adapter=None, history_cache=None):
+    async def reconcile(owner_id, *, adapter=None, history_cache=None, **kwargs):
         cache_seen["reconcile"] = history_cache
         history_cache[("123", "SIMULATE", "US")] = [{"order_id": "H-1"}]
         return []
 
-    async def run_cycle(owner_id, *, place, adapter=None, config=None, history_cache=None):
+    async def run_cycle(
+        owner_id, *, place, adapter=None, config=None, history_cache=None, **kwargs
+    ):
         cache_seen["cycle"] = history_cache
         return {"run": {"status": "done"}, "summary": {}, "orders": []}
 
@@ -308,3 +317,39 @@ def test_print_result_prints_one_risk_line_with_notes(capsys):
     out = capsys.readouterr().out
     assert "risk status=active notes: risk: no equity data" in out
     assert len([line for line in out.splitlines() if line.startswith("risk ")]) == 1
+
+
+@pytest.mark.asyncio
+async def test_scheduled_round_keeps_option_contract_size_and_does_not_requery_orders(
+    monkeypatch,
+):
+    code = "US.AAPL270108C300000"
+    cfg = {
+        "enabled": True,
+        "account_id": "123",
+        "trd_env": "SIMULATE",
+        "symbols": [code],
+        "days": 10,
+    }
+    api = Mock()
+    api.positions.return_value = []
+    api.market_snapshot.return_value = [{"code": code, "option_contract_size": 50}]
+    monkeypatch.setattr(aodink_autopilot, "_with_pool", lambda fn: fn())
+    monkeypatch.setattr(aodink_autopilot, "fetch_daily_bars", Mock(return_value={}))
+    monkeypatch.setattr(
+        aodink_autopilot, "_load_configs", AsyncMock(return_value=([cfg], []))
+    )
+    monkeypatch.setattr(
+        aodink_autopilot, "_reconcile_open_orders", AsyncMock(return_value=[])
+    )
+    sync = AsyncMock(
+        return_value={"run": {"status": "done"}, "summary": {}, "orders": []}
+    )
+    monkeypatch.setattr(service, "sync_cycle", sync)
+    await aodink_autopilot._run_cycles(
+        "owner", place=True, adapter=api, trigger="scheduled"
+    )
+    assert sync.await_args.kwargs["trigger"] == "scheduled"
+    assert sync.await_args.kwargs["snapshots"][0]["option_contract_size"] == 50
+    api.orders.assert_not_called()
+    api.order_history.assert_not_called()

@@ -9,6 +9,7 @@ a mock that never reaches OpenD.
 from __future__ import annotations
 
 import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
@@ -68,6 +69,7 @@ CONFIG = {
     "total_capital": 1000.0,
     "lot_size": {"US": 10},
     "order_type": "NORMAL",
+    "days": 90,
     "rotation_config": ROTATION_CONFIG,
     "allocation_config": ALLOCATION_CONFIG,
 }
@@ -181,8 +183,10 @@ class FakeAutopilotDb:
         state: str,
         idempotency_key: str,
         created_at: datetime,
+        **fields,
     ) -> dict:
         row = {
+            **fields,
             "id": order_id,
             "owner_id": owner_id,
             "run_id": run_id,
@@ -222,32 +226,33 @@ class FakeAutopilotDb:
         return row["owner_id"] if row else None
 
     async def blocking_order(
-        self, owner_id: str, symbol: str, *, states, side=None
+        self, owner_id: str, symbol: str, *, states, account_id, trd_env, side=None
     ) -> dict | None:
         rows = [
             r
             for r in self.orders.values()
             if r["owner_id"] == owner_id
+            and r["account_id"] == account_id
+            and r["trd_env"] == trd_env
             and r["symbol"] == symbol
             and r["state"] in states
             and (side is None or r["side"] == side)
         ]
         return dict(rows[-1]) if rows else None
 
-    async def latest_filled_buy_times(self, owner_id: str) -> dict[str, datetime]:
+    async def latest_filled_buy_times(
+        self, owner_id: str, account_id, trd_env
+    ) -> dict[str, datetime]:
         out: dict[str, datetime] = {}
         for row in self.orders.values():
             if (
                 row["owner_id"] != owner_id
-                or row["state"] != "filled"
+                or row["account_id"] != account_id
+                or row["trd_env"] != trd_env
                 or row["side"] != "BUY"
             ):
                 continue
-            at = (
-                row.get("updated_at")
-                or row.get("submitted_at")
-                or row.get("created_at")
-            )
+            at = row.get("filled_at")
             if at is not None and (row["symbol"] not in out or at > out[row["symbol"]]):
                 out[row["symbol"]] = at
         return out
@@ -258,13 +263,28 @@ class FakeAutopilotDb:
             if row["owner_id"] == owner_id and row["state"] in states
         ]
 
+    async def reprice_orders(self, owner_id, account_id, trd_env):
+        return [
+            r.copy()
+            for r in self.orders.values()
+            if r["owner_id"] == owner_id
+            and r["account_id"] == account_id
+            and r["trd_env"] == trd_env
+            and r["side"] == "SELL"
+            and r.get("futu_order_id")
+            and (
+                r["state"] == "submitted"
+                or (r["state"] in ("cancelled", "filled") and r.get("reprice_pending"))
+            )
+        ]
+
     async def filled_orders_unrecorded(self, owner_id: str) -> list[dict]:
         return [
             dict(row)
             for row in self.orders.values()
             if row["owner_id"] == owner_id
-            and row["state"] == "filled"
-            and row.get("paper_recorded_at") is None
+            and row["trd_env"] == "SIMULATE"
+            and row.get("dealt_qty", 0) > row.get("paper_recorded_qty", 0)
             and row.get("paper_skipped_at") is None
         ]
 
@@ -279,8 +299,12 @@ class FakeAutopilotDb:
         rows.sort(key=lambda r: r["created_at"], reverse=True)
         return rows[:limit]
 
+    @asynccontextmanager
+    async def paper_transaction(self, owner_id, order):
+        yield None, await self.get_order(owner_id, order["id"])
+
     async def update_order(
-        self, owner_id: str, order_id: str, *, from_states, values
+        self, owner_id: str, order_id: str, *, from_states, values, conn=None
     ) -> dict | None:
         row = self.orders.get(order_id)
         if row is None or row["owner_id"] != owner_id:
@@ -306,7 +330,7 @@ class FakePaperLedger:
             return None
         return row
 
-    async def create_trial(self, owner_id: str, **fields) -> dict:
+    async def create_trial(self, owner_id: str, conn=None, **fields) -> dict:
         row = {
             "id": str(uuid.uuid4()),
             "owner_id": owner_id,
@@ -319,11 +343,11 @@ class FakePaperLedger:
         self.trials[row["id"]] = row
         return dict(row)
 
-    async def get_trial(self, owner_id: str, trial_id: str) -> dict | None:
+    async def get_trial(self, owner_id: str, trial_id: str, conn=None) -> dict | None:
         row = self._owned(owner_id, trial_id)
         return dict(row) if row else None
 
-    async def trial_owner(self, trial_id: str) -> str | None:
+    async def trial_owner(self, trial_id: str, conn=None) -> str | None:
         row = self.trials.get(trial_id)
         return row["owner_id"] if row else None
 
@@ -339,20 +363,27 @@ class FakePaperLedger:
         return rows[:limit]
 
     async def latest_trial_by_template(
-        self, owner_id: str, template: str, *, state: str | None = None
+        self,
+        owner_id: str,
+        template: str,
+        *,
+        state: str | None = None,
+        account_id=None,
+        conn=None,
     ) -> dict | None:
         rows = [
             dict(r)
             for r in self.trials.values()
             if r["owner_id"] == owner_id
             and r.get("template") == template
+            and (account_id is None or r.get("account_id") == account_id)
             and (state is None or r["state"] == state)
         ]
         rows.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
         return rows[0] if rows else None
 
     async def create_position(
-        self, owner_id: str, trial_id: str, **fields
+        self, owner_id: str, trial_id: str, conn=None, **fields
     ) -> dict | None:
         if self._owned(owner_id, trial_id) is None:
             return None
@@ -371,7 +402,7 @@ class FakePaperLedger:
         return dict(row)
 
     async def get_position(
-        self, owner_id: str, trial_id: str, position_id: str
+        self, owner_id: str, trial_id: str, position_id: str, conn=None
     ) -> dict | None:
         row = self.positions.get(position_id)
         if row is None or row["paper_trial_id"] != trial_id:
@@ -381,7 +412,7 @@ class FakePaperLedger:
         return dict(row)
 
     async def list_positions(
-        self, owner_id: str, trial_id: str, *, status: str | None = None
+        self, owner_id: str, trial_id: str, *, status: str | None = None, conn=None
     ) -> list[dict]:
         if self._owned(owner_id, trial_id) is None:
             return []
@@ -410,20 +441,25 @@ class FakePaperLedger:
         if self._owned(owner_id, trial_id) is None or position["status"] != "open":
             return None
         at = fields.pop("at")
-        position.update(
-            status="closed",
-            exit_price=fields["exit_price"],
-            exit_time=fields["exit_time"],
-            net_return=fields["net_return"],
-            updated_at=at,
-        )
+        qty = float(fields.pop("qty"))
+        if qty < position["qty"]:
+            position["fees"] *= 1 - qty / position["qty"]
+            position["qty"] -= qty
+        else:
+            position.update(
+                status="closed",
+                exit_price=fields["exit_price"],
+                exit_time=fields["exit_time"],
+                net_return=fields["net_return"],
+                updated_at=at,
+            )
         trade = {
             "id": str(uuid.uuid4()),
             "paper_trial_id": trial_id,
             "symbol": position["symbol"],
             "market": position["market"],
             "side": position["side"],
-            "qty": position["qty"],
+            "qty": qty,
             "entry_price": position["entry_price"],
             **fields,
         }
@@ -453,6 +489,9 @@ class FakeAdapter:
         self.history_calls: list[dict] = []
         self.history_errors: dict[tuple[str, str], Exception] = {}
         self.place_errors: list[Exception] = []
+
+    def list_accounts(self):
+        return [{"acc_id": i, "trd_env": "SIMULATE"} for i in (90000001, 90000002)]
 
     def place_order(self, **kwargs) -> dict:
         self.calls.append(kwargs)
@@ -518,6 +557,7 @@ def env(monkeypatch):
         return []
 
     monkeypatch.setattr(policy_evaluator, "_load_policies", fake_policies)
+    monkeypatch.setattr(private_assets, "record_usage", AsyncMock())
     # No risk limits asset unless a test provides one.
     monkeypatch.setattr(private_assets, "active_policies", no_risk_assets)
     return {
@@ -538,7 +578,7 @@ def test_validate_config_normalizes_and_rejects_bad_shapes():
     assert cfg["days"] == 90
     assert cfg["holdings"] == {}
 
-    for required in ("trd_env", "order_type"):
+    for required in ("trd_env", "order_type", "days"):
         without = {k: v for k, v in CONFIG.items() if k != required}
         with pytest.raises(service.AutopilotInvalid, match=required):
             service.validate_config(without)
@@ -820,7 +860,7 @@ async def test_deduped_adapter_result_marks_deduped(env):
 
 
 @pytest.mark.asyncio
-async def test_real_requires_unlock_env_and_then_submits(env, monkeypatch):
+async def test_real_is_read_only_even_with_unlock(env, monkeypatch):
     monkeypatch.delenv("FUTU_TRADE_UNLOCK_PASSWORD_MD5", raising=False)
     snaps, bars = universe()
     adapter = FakeAdapter()
@@ -830,18 +870,16 @@ async def test_real_requires_unlock_env_and_then_submits(env, monkeypatch):
     )
     order = result["orders"][0]
     assert order["state"] == "failed"
-    assert "FUTU_TRADE_UNLOCK_PASSWORD_MD5" in order["error"]
+    assert "SIMULATE" in order["error"]
     assert adapter.calls == []
 
-    # The failed REAL order does not block; with the env var set a new cycle
-    # creates and submits a REAL order.
     monkeypatch.setenv("FUTU_TRADE_UNLOCK_PASSWORD_MD5", "a" * 32)
     submitted = await service.sync_cycle(
         OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF,
         config=real_config, adapter=adapter,
     )
-    assert submitted["orders"][0]["state"] == "submitted"
-    assert adapter.calls[0]["trd_env"] == "REAL"
+    assert submitted["orders"][0]["state"] == "failed"
+    assert not adapter.calls
 
 
 @pytest.mark.asyncio
@@ -879,6 +917,8 @@ async def test_exit_uses_holdings_capped_by_lot_and_enter_without_snapshot_is_sk
         ({}, True, None, True),
         ({"price": 6.155}, True, None, False),
         ({"side": "BUY"}, True, None, False),
+        ({"account_id": "90000002"}, True, None, False),
+        ({"trd_env": "REAL"}, True, None, False),
         ({"state": "deduped"}, True, None, False),
         ({"futu_order_id": None}, True, None, False),
         ({"symbol": "MISSING.US"}, True, None, False),
@@ -886,7 +926,10 @@ async def test_exit_uses_holdings_capped_by_lot_and_enter_without_snapshot_is_sk
         ({}, False, None, False),
     ],
 )
-async def test_reprice_resting_exit(env, overrides, place, cancel_error, should_cancel):
+async def test_reprice_resting_exit(
+    env, overrides, place, cancel_error, should_cancel, monkeypatch
+):
+    monkeypatch.setattr(service, "_now", lambda: datetime(2026, 12, 30, 16, tzinfo=UTC))
     snaps, bars = universe()
     snaps.append({**snapshot("ZZZ.US", last_price=6.16), "bid_price": 6.155})
     bars["ZZZ.US"] = []
@@ -917,15 +960,12 @@ async def test_reprice_resting_exit(env, overrides, place, cancel_error, should_
         adapter.cancel_order.assert_not_called()
     sells = [call for call in adapter.calls if call["trd_side"] == "SELL"]
     if should_cancel and not cancel_error:
-        assert old["state"] == "cancelled"
-        assert "repriced" in old["error"]
-        assert [(call["code"], call["price"], call["qty"]) for call in sells] == [
-            ("ZZZ.US", 6.155, 18000)
-        ]
+        assert old["state"] == "cancelling" and not sells
+        assert old["state"] in service.BLOCKING_STATES
+    elif cancel_error:
+        assert "cancel failed" in old["error"] and not sells
     else:
         assert old == before
-        if cancel_error:
-            assert not sells
 
 
 @pytest.mark.asyncio
@@ -1350,10 +1390,12 @@ async def test_outcome_unknown_blocks_new_orders_and_reconciles(env):
     assert reconcile_adapter.order_queries[0]["trd_env"] == "SIMULATE"
     assert reconcile_adapter.order_queries[0]["market"] == "US"
     assert reconcile_adapter.order_queries[0]["refresh_cache"] is True
-    assert reconcile_adapter.order_queries[0]["end"] == date.today().isoformat()
-    assert reconcile_adapter.order_queries[0]["start"] == (
-        date.today() - timedelta(days=service.RECONCILE_LOOKBACK_DAYS)
-    ).isoformat()
+    today = service.autopilot_risk._date(datetime.now(UTC), "US")
+    assert reconcile_adapter.order_queries[0]["end"] == today.isoformat()
+    assert (
+        reconcile_adapter.order_queries[0]["start"]
+        == (today - timedelta(days=service.RECONCILE_LOOKBACK_DAYS)).isoformat()
+    )
 
 
 @pytest.mark.asyncio
@@ -1395,7 +1437,7 @@ async def test_real_rejects_malformed_unlock_md5_without_leaking(env, monkeypatc
     )
     order = result["orders"][0]
     assert order["state"] == "failed"
-    assert "32-character hex MD5" in order["error"]
+    assert "SIMULATE" in order["error"]
     assert secret not in order["error"]
     assert adapter.calls == []
 
@@ -1452,16 +1494,29 @@ async def test_receipts_match_once_by_remark_and_leave_unresolved_orders_alone(e
         ("other", OTHER, "submitted"),
         ("lost", OWNER, "outcome_unknown"),
     ]:
-        db.orders[oid] = {**order, "owner_id": owner, "state": state, "id": oid}
+        db.orders[oid] = {
+            **order,
+            "owner_id": owner,
+            "state": state,
+            "id": oid,
+            "idempotency_key": oid,
+        }
     db.update_order = AsyncMock(wraps=db.update_order)
     rows = [{"remark": "key", "order_status": word} for word in (None, "", "UNKNOWN")]
     rows.append({"order_status": "FILLED_ALL"})
     assert await service.sync_broker_orders(OWNER, rows) == []
-    db.update_order.assert_not_awaited()
+    assert (
+        db.orders["lost"]["reconciled_at"] and "not found" in db.orders["lost"]["error"]
+    )
     rows.extend(
         [
             {"remark": "key", "order_status": "FILLED_PART", "dealt_qty": 2},
-            {"remark": order["id"], "order_status": "FILLED_ALL", "dealt_qty": "20"},
+            {
+                "remark": order["id"],
+                "order_status": "FILLED_ALL",
+                "dealt_qty": "20",
+                "dealt_avg_price": 10,
+            },
             {"remark": "key", "order_status": "SUBMITTED"},
         ]
     )
@@ -1471,8 +1526,8 @@ async def test_receipts_match_once_by_remark_and_leave_unresolved_orders_alone(e
     ]
     assert env["paper_db"].trials != {}
     assert await service.sync_broker_orders(OWNER, rows) == []
-    # fill transition + paper_recorded_at marker
-    assert db.update_order.await_count == 2
+    assert db.orders["lost"]["state"] == "outcome_unknown"
+    assert db.orders[order["id"]]["paper_recorded_at"]
     assert len(env["paper_db"].positions) == 1
 
 
@@ -1831,7 +1886,7 @@ async def test_filled_buy_records_new_risk_from_stop_pct_config(env):
 
 
 @pytest.mark.asyncio
-async def test_partial_fill_is_not_written_until_filled(env):
+async def test_partial_fill_is_written_once_per_delta(env):
     snaps, bars = universe()
     adapter = FakeAdapter()
     await service.sync_cycle(
@@ -1839,13 +1894,19 @@ async def test_partial_fill_is_not_written_until_filled(env):
         config=CONFIG, adapter=adapter,
     )
     await service.sync_broker_orders(OWNER, [_fill_row("FUTU-1", "FILLED_PART", 5, 10.0)])
-    assert env["paper_db"].trials == {}
-    assert env["paper_db"].positions == {}
-
-    await service.sync_broker_orders(OWNER, [_fill_row("FUTU-1", "FILLED_ALL", 20, 10.0)])
+    assert [p["qty"] for p in env["paper_db"].positions.values()] == [5]
+    await service.sync_broker_orders(
+        OWNER, [_fill_row("FUTU-1", "FILLED_PART", 1, 9.0)]
+    )
+    await service.sync_broker_orders(
+        OWNER, [_fill_row("FUTU-1", "FILLED_ALL", 20, 11.5)]
+    )
     trial = next(iter(env["paper_db"].trials.values()))
     positions = await env["paper_db"].list_positions(OWNER, trial["id"])
-    assert [(p["qty"], p["entry_price"]) for p in positions] == [(20.0, 10.0)]
+    assert sorted((p["qty"], p["entry_price"]) for p in positions) == [
+        (5, 10),
+        (15, 12),
+    ]
 
 
 @pytest.mark.asyncio
@@ -2006,7 +2067,9 @@ async def test_api_config_skips_invalid_first_config(api_app, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_reconcile_open_orders_groups_by_account_env_market_and_ignores_errors(env):
+async def test_reconcile_open_orders_groups_by_account_env_market_and_records_errors(
+    env,
+):
     db = env["db"]
     a = _order_row(
         id="ord-a",
@@ -2062,6 +2125,10 @@ async def test_reconcile_open_orders_groups_by_account_env_market_and_ignores_er
     )
     assert db.orders["ord-a"]["state"] == "filled"
     assert db.orders["ord-b"]["state"] == "deduped"
+    assert (
+        "OpenD offline" in db.orders["ord-b"]["error"]
+        and db.orders["ord-b"]["reconciled_at"]
+    )
     assert db.orders["ord-c"]["state"] == "outcome_unknown"
     assert db.orders["ord-a"]["paper_recorded_at"] is not None
 
@@ -2114,7 +2181,7 @@ async def test_outcome_unknown_is_not_retried_as_rate_limit(env, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_second_config_same_symbol_skips_instead_of_index_conflict(env):
+async def test_second_account_can_use_same_symbol(env):
     snaps, bars = universe()
     adapter = FakeAdapter()
     first = await service.sync_cycle(
@@ -2126,12 +2193,8 @@ async def test_second_config_same_symbol_skips_instead_of_index_conflict(env):
         config={**CONFIG, "account_id": "90000002"}, adapter=adapter,
     )
     assert first["orders"][0]["state"] == "submitted"
-    assert second["orders"] == []
-    assert any(
-        "existing order" in item["reason"]
-        for item in second["summary"]["skipped_intents"]
-    )
-    assert len(adapter.calls) == 1
+    assert second["orders"][0]["state"] == "submitted"
+    assert len(adapter.calls) == 2
 
 
 @pytest.mark.asyncio
@@ -2187,3 +2250,266 @@ async def test_filled_legacy_sell_without_paper_position_is_skipped_once(env):
     assert env["paper_db"].trades == {}
     assert await service.sync_broker_orders(OWNER, broker_rows) == []
     assert db.orders[sell_id]["state"] == "filled"
+
+
+@pytest.mark.asyncio
+async def test_dry_run_approval_never_blocks(env):
+    env["policies"].append(policy_asset("require_approval"))
+    snaps, bars = universe()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config=CONFIG,
+        adapter=FakeAdapter(),
+        place=False,
+    )
+    order = result["orders"][0]
+    assert order["state"] == "dry_run"
+    assert order["policy_verdict"]["verdict"] == "require_approval"
+
+
+@pytest.mark.asyncio
+async def test_unknown_partial_cancel_uses_actual_fee_and_broker_time(env):
+    db = env["db"]
+    order = _order_row(owner_id=OWNER, state="outcome_unknown", dealt_qty=0)
+    db.orders[order["id"]] = order
+    adapter = FakeAdapter(
+        broker_orders=[
+            dict(
+                _fill_row("B", "FILLED_PART", 3, 10),
+                remark=order["id"],
+                updated_time="2026-12-30 11:00:00",
+            )
+        ]
+    )
+    adapter.history_rows = [
+        dict(
+            _fill_row("B", "CANCELLED_PART", 1, 9),
+            remark=order["id"],
+            updated_time="2026-12-30 11:01:00",
+        )
+    ]
+    adapter.order_fees = Mock(return_value=[{"order_id": "B", "fee_amount": 0.75}])
+    await service.reconcile_open_orders(OWNER, adapter=adapter)
+    assert (order["state"], order["futu_order_id"], order["dealt_qty"]) == (
+        "cancelled",
+        "B",
+        3,
+    )
+    (pos,) = env["paper_db"].positions.values()
+    assert (pos["qty"], pos["entry_price"], pos["fees"], pos["fee_source"]) == (
+        3,
+        10,
+        0.75,
+        "actual",
+    )
+    adapter.order_fees.assert_called_once_with(90000001, "SIMULATE", "US", ["B"])
+    assert pos["entry_time"] == datetime(2026, 12, 30, 16, tzinfo=UTC)
+    assert not adapter.calls
+
+
+@pytest.mark.asyncio
+async def test_reprice_waits_for_terminal_and_caps_by_sellable_and_remaining(
+    env, monkeypatch
+):
+    monkeypatch.setattr(
+        rotation_service,
+        "run_rotation",
+        AsyncMock(return_value={"items": [{"code": "HK.03988", "action": "exit"}]}),
+    )
+    cfg = {**CONFIG, "symbols": ["HK.03988"], "lot_size": {"HK": 1}}
+    old = _order_row(
+        owner_id=OWNER,
+        symbol="HK.03988",
+        market="HK",
+        side="SELL",
+        action="exit",
+        state="submitted",
+        qty=100,
+        price=6.16,
+        futu_order_id="B",
+        dealt_qty=0,
+    )
+    env["db"].orders[old["id"]] = old
+    api = FakeAdapter()
+    api.cancel_order = Mock()
+    args = dict(
+        snapshots=[{"code": "HK.03988", "market": "HK", "bid_price": 6.155}],
+        bars_by_code={},
+        config=cfg,
+        adapter=api,
+        as_of=AS_OF,
+        positions=[{"code": "HK.03988", "qty": 100, "can_sell_qty": 90}],
+    )
+    monkeypatch.setattr(service, "_now", lambda: datetime(2026, 12, 30, 11, tzinfo=UTC))
+    await service.sync_cycle(OWNER, **args)
+    api.cancel_order.assert_not_called()
+    monkeypatch.setattr(service, "_now", lambda: datetime(2026, 12, 31, 2, tzinfo=UTC))
+    await service.sync_cycle(OWNER, **args)
+    assert old["state"] == "cancelling" and not api.calls
+    await service.sync_cycle(
+        OWNER, **args, broker_orders=[_fill_row("B", "FILLED_PART", 30, 6.16)]
+    )
+    assert old["state"] == "cancelling" and not api.calls
+    await service.sync_cycle(
+        OWNER, **args, broker_orders=[_fill_row("B", "CANCELLED_PART", 40, 6.16)]
+    )
+    assert [(c["qty"], c["price"]) for c in api.calls] == [(60, 6.155)]
+    api.cancel_order.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_is_scoped_and_loads_trial_risk_once(env, monkeypatch):
+    cfg = {**CONFIG, "risk": {"stop_pct": 0.05}}
+    trial = await paper_service.create_trial(
+        OWNER,
+        {
+            "name": "mine",
+            "template": "manual",
+            "account_id": cfg["account_id"],
+            "symbols": ["AAA.US"],
+        },
+    )
+    cfg["paper_trial_id"] = trial["id"]
+    loader = AsyncMock(return_value=([cfg], []))
+    monkeypatch.setattr(service, "load_configs", loader)
+    rows = env["db"].orders
+    for account in ("90000001", "90000002"):
+        rows[account] = _order_row(
+            id=account,
+            owner_id=OWNER,
+            account_id=account,
+            state="submitted",
+            futu_order_id="same",
+            dealt_qty=0,
+        )
+    api = FakeAdapter()
+    api.history_rows = {("90000001", "US"): [_fill_row("same", "FILLED_ALL", 20, 10)]}
+    api.history_errors[("90000002", "US")] = OSError("unavailable")
+    summary = []
+    await service.reconcile_open_orders(OWNER, adapter=api, summary=summary)
+    loader.assert_awaited_once()
+    assert rows["90000001"]["paper_trial_id"] == trial["id"]
+    (pos,) = env["paper_db"].positions.values()
+    assert pos["new_risk"] == pytest.approx(0.01) and pos["stop_price"] == 9.5
+    assert (
+        rows["90000002"]["state"] == "submitted"
+        and "unavailable" in rows["90000002"]["error"]
+    )
+    assert any(
+        r["checked_at"] and r["error"] and "unavailable" in r["error"] for r in summary
+    )
+
+
+@pytest.mark.asyncio
+async def test_option_budget_rounding_and_risk_use_broker_multiplier(env, monkeypatch):
+    code = "US.AAPL270108C300000"
+    cfg = {
+        **CONFIG,
+        "symbols": [code],
+        "lot_size": {"US": 1},
+        "risk": {"stop_pct": 0.04},
+    }
+    monkeypatch.setattr(
+        rotation_service,
+        "run_rotation",
+        AsyncMock(return_value={"items": [{"code": code, "action": "enter"}]}),
+    )
+    api = FakeAdapter()
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=[
+            {"code": code, "last_price": 2.004, "option_contract_multiplier": 50}
+        ],
+        bars_by_code={},
+        as_of=AS_OF,
+        config=cfg,
+        adapter=api,
+        risk_config={"stop_loss_pct": 0.1},
+    )
+    (order,) = result["orders"]
+    assert (order["qty"], order["price"]) == (2, 2)
+    await service.sync_broker_orders(OWNER, [_fill_row("FUTU-1", "FILLED_ALL", 2, 2)])
+    (pos,) = env["paper_db"].positions.values()
+    assert (pos["multiplier"], pos["stop_price"], pos["new_risk"]) == (50, 1.8, 0.02)
+
+
+@pytest.mark.asyncio
+async def test_no_unverified_or_ambiguous_cross_account_fill(env):
+    snaps, bars = universe()
+    api = FakeAdapter()
+    api.list_accounts = lambda: [{"acc_id": 90000001, "trd_env": "REAL"}]
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=snaps,
+        bars_by_code=bars,
+        as_of=AS_OF,
+        config=CONFIG,
+        adapter=api,
+    )
+    assert result["orders"][0]["state"] == "failed" and not api.calls
+    db = env["db"]
+    for account in ("90000001", "90000002"):
+        db.orders[account] = _order_row(
+            id=account,
+            owner_id=OWNER,
+            account_id=account,
+            state="submitted",
+            futu_order_id="same",
+            dealt_qty=0,
+        )
+    assert not await service.sync_broker_orders(
+        OWNER, [_fill_row("same", "FILLED_ALL", 20, 10)]
+    )
+    assert not env["paper_db"].positions
+
+
+@pytest.mark.asyncio
+async def test_cancel_fill_all_cannot_reprice_from_stale_holdings(env, monkeypatch):
+    code = "US.AAPL"
+    monkeypatch.setattr(
+        rotation_service,
+        "run_rotation",
+        AsyncMock(return_value={"items": [{"code": code, "action": "exit"}]}),
+    )
+    old = _order_row(
+        owner_id=OWNER,
+        symbol=code,
+        side="SELL",
+        action="exit",
+        state="cancelling",
+        reprice_pending=True,
+        qty=20,
+        futu_order_id="B",
+        dealt_qty=0,
+    )
+    env["db"].orders[old["id"]] = old
+    api = FakeAdapter()
+    api.cancel_order = Mock()
+    await service.sync_cycle(
+        OWNER,
+        snapshots=[{"code": code, "last_price": 10}],
+        bars_by_code={},
+        as_of=AS_OF,
+        config=CONFIG,
+        adapter=api,
+        positions=[{"code": code, "qty": 20, "can_sell_qty": 20}],
+        broker_orders=[_fill_row("B", "FILLED_ALL", 20, 10)],
+    )
+    assert old["state"] == "filled" and not api.calls
+
+
+@pytest.mark.asyncio
+async def test_missing_fill_price_is_requeried_without_inventing_limit(env):
+    row = _order_row(
+        owner_id=OWNER, state="submitted", dealt_qty=0, futu_order_id="B", price=50
+    )
+    env["db"].orders[row["id"]] = row
+    await service.sync_broker_orders(OWNER, [_fill_row("B", "FILLED_ALL", 20)])
+    assert not env["paper_db"].positions and row["state"] == "filled"
+    api = FakeAdapter(broker_orders=[_fill_row("B", "FILLED_ALL", 20, 48)])
+    await service.reconcile_open_orders(OWNER, adapter=api)
+    (pos,) = env["paper_db"].positions.values()
+    assert pos["entry_price"] == 48 and row["paper_recorded_at"]

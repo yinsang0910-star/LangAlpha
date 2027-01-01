@@ -189,7 +189,7 @@ async def account_belongs_to_other_owner(
 
 
 async def snapshot_equity_series(
-    owner_id: str, acc_id: int, trd_env: str | None = None, *, limit: int = 500
+    owner_id: str, acc_id: int, trd_env: str | None = None, *, limit: int | None = None
 ) -> list[dict[str, Any]]:
     """Recorded ``total_assets`` points (oldest first) for drawdown tracking."""
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -329,15 +329,27 @@ async def record_account_sync(
                             order_type = EXCLUDED.order_type,
                             qty = EXCLUDED.qty,
                             price = EXCLUDED.price,
-                            status = EXCLUDED.status,
-                            filled_qty = EXCLUDED.filled_qty,
-                            avg_price = EXCLUDED.avg_price,
-                            created_at = EXCLUDED.created_at,
-                            updated_at = EXCLUDED.updated_at,
-                            remark = EXCLUDED.remark,
-                            idempotency_key = EXCLUDED.idempotency_key,
+                            status = CASE WHEN broker_order.status IN
+                                ('FILLED_ALL','CANCELLED_ALL','CANCELLED_PART','FAILED','DELETED','DISABLED','TIMEOUT')
+                                AND (COALESCE(EXCLUDED.status,'') NOT IN
+                                    ('FILLED_ALL','CANCELLED_ALL','CANCELLED_PART','FAILED','DELETED','DISABLED','TIMEOUT')
+                                    OR broker_order.updated_at > EXCLUDED.updated_at
+                                    OR broker_order.status = 'FILLED_ALL')
+                                THEN broker_order.status ELSE EXCLUDED.status END,
+                            filled_qty = GREATEST(broker_order.filled_qty, EXCLUDED.filled_qty),
+                            avg_price = CASE WHEN broker_order.filled_qty > COALESCE(EXCLUDED.filled_qty,0)
+                                THEN broker_order.avg_price ELSE COALESCE(EXCLUDED.avg_price, broker_order.avg_price) END,
+                            created_at = COALESCE(EXCLUDED.created_at, broker_order.created_at),
+                            updated_at = GREATEST(broker_order.updated_at, EXCLUDED.updated_at),
+                            remark = COALESCE(EXCLUDED.remark, broker_order.remark),
+                            idempotency_key = COALESCE(EXCLUDED.idempotency_key, broker_order.idempotency_key),
                             raw = EXCLUDED.raw,
                             last_seen_at = EXCLUDED.last_seen_at
+                        WHERE broker_order.updated_at IS NULL OR EXCLUDED.updated_at >= broker_order.updated_at
+                            OR EXCLUDED.filled_qty > COALESCE(broker_order.filled_qty,0)
+                            OR (EXCLUDED.status IN ('FILLED_ALL','CANCELLED_ALL','CANCELLED_PART','FAILED','DELETED','DISABLED','TIMEOUT')
+                                AND COALESCE(broker_order.status,'') NOT IN
+                                ('FILLED_ALL','CANCELLED_ALL','CANCELLED_PART','FAILED','DELETED','DISABLED','TIMEOUT'))
                         """,
                         (
                             owner_id,

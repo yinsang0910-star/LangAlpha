@@ -29,8 +29,7 @@ Rules
   ``deny`` > ``require_approval`` > ``allow``. ``notify`` rules are recorded
   in ``matched``/``reasons`` but never change the verdict. No match means
   ``allow``.
-- Fail closed: a read failure or a malformed policy asset raises
-  :class:`PolicyEvaluationError` instead of evaluating an empty set.
+- Read failures raise PolicyEvaluationError. Malformed rules are logged and skipped.
 
 ``input_digest`` is the SHA-256 of the canonical JSON form of ``context``
 (sorted keys, datetimes as ISO strings), stable across equal inputs.
@@ -40,6 +39,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from enum import Enum
@@ -214,7 +214,7 @@ async def _load_policies(owner_id: str, as_of: datetime | None) -> list[dict[str
 
 def _parse_policy(asset: dict[str, Any]) -> PolicySpec:
     version = asset.get("version") or {}
-    structured = version.get("structured") or {}
+    structured = version.get("structured") if isinstance(version, Mapping) else None
     try:
         return PolicySpec.model_validate(structured)
     except ValidationError as exc:
@@ -223,11 +223,26 @@ def _parse_policy(asset: dict[str, Any]) -> PolicySpec:
         ) from exc
 
 
+async def record_asset_use(owner_id, asset, used_by, seen):
+    version = asset.get("version") or {}
+    key = (asset.get("asset_id"), version.get("version_no"))
+    if not all(key) or key in seen:
+        return
+    seen.add(key)
+    try:
+        await assets.record_usage(owner_id, key[0], version_no=key[1], used_by=used_by)
+    except Exception:
+        logging.getLogger(__name__).exception("Failed to record asset usage %s", key)
+
+
 async def evaluate(
     action: str,
     context: Mapping[str, Any] | None = None,
     as_of: datetime | None = None,
     owner_id: str | None = None,
+    *,
+    used_by: str | None = None,
+    used_assets: set | None = None,
 ) -> PolicyEvaluation:
     """Evaluate the owner's active constraint assets for one action.
 
@@ -246,8 +261,7 @@ async def evaluate(
         and ``input_digest``.
 
     Raises:
-        PolicyEvaluationError: the policies could not be read or one is
-            malformed; callers must treat this as a refusal, never as allow.
+        PolicyEvaluationError: the policies could not be read.
     """
     if not owner_id:
         raise PolicyEvaluationError("owner_id is required")
@@ -265,10 +279,22 @@ async def evaluate(
     facts["action"] = action
     digest = input_digest(context)
     matched: list[MatchedPolicy] = []
+    seen = used_assets if used_assets is not None else set()
     for asset in rows:
-        spec = _parse_policy(asset)
-        if not scope_matches(asset.get("scope") or {}, facts):
+        scope = asset.get("scope") or {}
+        if not isinstance(scope, Mapping):
+            logging.getLogger(__name__).warning(
+                "invalid scope on policy %s", asset.get("asset_id")
+            )
             continue
+        if not scope_matches(scope, facts):
+            continue
+        try:
+            spec = _parse_policy(asset)
+        except PolicyEvaluationError as exc:
+            logging.getLogger(__name__).warning("%s", exc)
+            continue
+        await record_asset_use(owner_id, asset, used_by or f"policy:{action}", seen)
         if not evaluate_condition(spec.when, facts):
             continue
         version = asset.get("version") or {}

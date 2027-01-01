@@ -97,6 +97,25 @@ class _RequireBearer:
         )
 
 
+def _simulation_only(tool):
+    from functools import wraps
+    from inspect import signature
+
+    from mcp_servers.futu_opend.adapter import FutuAdapterError
+    from src.server.services.brokerage_orders.futu import FutuOrderAdapter
+
+    @wraps(tool)
+    def checked(*args, **kwargs):
+        data = signature(tool).bind(*args, **kwargs).arguments
+        try:
+            FutuOrderAdapter.check_write(data["account_id"], data["trd_env"])
+        except FutuAdapterError as exc:
+            return {"ok": False, "error": exc.as_dict()}
+        return tool(*args, **kwargs)
+
+    return checked
+
+
 def _server(*, order_tools: bool) -> MCPServer:
     # Imported here so the tool module's lazy SDK load stays lazy: a missing
     # ``futu-api`` still serves discovery and answers tools with sdk_missing.
@@ -107,7 +126,9 @@ def _server(*, order_tools: bool) -> MCPServer:
     server = MCPServer("futu_opend")
     for name in names:
         server.add_tool(
-            getattr(futu, name),
+            _simulation_only(getattr(futu, name))
+            if name in ORDER_TOOLS
+            else getattr(futu, name),
             annotations=READ_ONLY if name in READ_TOOLS else None,
         )
     return server

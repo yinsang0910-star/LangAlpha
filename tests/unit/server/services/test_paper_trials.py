@@ -55,7 +55,7 @@ class FakePaperDb:
     async def strategy_trial_owner(self, strategy_trial_id: str) -> str | None:
         return self.strategy_trial_owners.get(strategy_trial_id)
 
-    async def create_trial(self, owner_id: str, **fields) -> dict:
+    async def create_trial(self, owner_id: str, conn=None, **fields) -> dict:
         row = {
             "id": str(uuid.uuid4()),
             "owner_id": owner_id,
@@ -68,11 +68,11 @@ class FakePaperDb:
         self.trials[row["id"]] = row
         return dict(row)
 
-    async def get_trial(self, owner_id: str, trial_id: str) -> dict | None:
+    async def get_trial(self, owner_id: str, trial_id: str, conn=None) -> dict | None:
         row = self._owned(owner_id, trial_id)
         return dict(row) if row else None
 
-    async def trial_owner(self, trial_id: str) -> str | None:
+    async def trial_owner(self, trial_id: str, conn=None) -> str | None:
         row = self.trials.get(trial_id)
         return row["owner_id"] if row else None
 
@@ -97,7 +97,7 @@ class FakePaperDb:
         return dict(row)
 
     async def create_position(
-        self, owner_id: str, trial_id: str, **fields
+        self, owner_id: str, trial_id: str, conn=None, **fields
     ) -> dict | None:
         if self._owned(owner_id, trial_id) is None:
             return None
@@ -116,7 +116,7 @@ class FakePaperDb:
         return dict(row)
 
     async def get_position(
-        self, owner_id: str, trial_id: str, position_id: str
+        self, owner_id: str, trial_id: str, position_id: str, conn=None
     ) -> dict | None:
         row = self.positions.get(position_id)
         if row is None or row["paper_trial_id"] != trial_id:
@@ -126,7 +126,7 @@ class FakePaperDb:
         return dict(row)
 
     async def list_positions(
-        self, owner_id: str, trial_id: str, *, status: str | None = None
+        self, owner_id: str, trial_id: str, *, status: str | None = None, conn=None
     ) -> list[dict]:
         if self._owned(owner_id, trial_id) is None:
             return []
@@ -159,6 +159,10 @@ class FakePaperDb:
         holding_days,
         note,
         fee_source=None,
+        qty,
+        expected_qty,
+        multiplier,
+        conn=None,
         at,
     ) -> dict | None:
         position = self.positions.get(position_id)
@@ -166,20 +170,25 @@ class FakePaperDb:
             return None
         if self._owned(owner_id, trial_id) is None or position["status"] != "open":
             return None
-        position.update(
-            status="closed",
-            exit_price=exit_price,
-            exit_time=exit_time,
-            net_return=net_return,
-            updated_at=at,
-        )
+        if qty < expected_qty:
+            position["qty"] -= float(qty)
+            position["fees"] *= float(1 - qty / expected_qty)
+        else:
+            position.update(
+                status="closed",
+                exit_price=exit_price,
+                exit_time=exit_time,
+                net_return=net_return,
+                updated_at=at,
+            )
         trade = {
             "id": str(uuid.uuid4()),
             "paper_trial_id": trial_id,
             "symbol": position["symbol"],
             "market": position["market"],
             "side": position["side"],
-            "qty": position["qty"],
+            "qty": float(qty),
+            "multiplier": multiplier,
             "entry_price": position["entry_price"],
             "exit_price": exit_price,
             "entry_time": position["entry_time"],
@@ -348,7 +357,7 @@ async def test_fee_source_recorded_and_mixed_round_trip(db):
             OWNER, tid, open_in(fees=5.0, fee_source=None), db_module=db
         )
     pos2 = await service.record_open(
-        OWNER, tid, open_in(fees=0.0, fee_source=None), db_module=db
+        OWNER, tid, open_in(fees=0.0, fee_source="actual"), db_module=db
     )
     with pytest.raises(service.PaperTrialInvalid):
         await service.record_close(
@@ -582,7 +591,7 @@ class FakeStrategyDb:
         self.trials[row["id"]] = row
         return dict(row)
 
-    async def get_trial(self, owner_id: str, trial_id: str) -> dict | None:
+    async def get_trial(self, owner_id: str, trial_id: str, conn=None) -> dict | None:
         row = self.trials.get(trial_id)
         if row is None or row["owner_id"] != owner_id:
             return None
@@ -892,6 +901,8 @@ async def test_api_routes_owner_scope_and_session(api_app, db):
                 "entry_price": 100,
                 "entry_time": T0.isoformat(),
                 "stop_price": 98,
+                "fees": 0,
+                "fee_source": "paper",
             },
         )
         assert opened.status_code == 200, opened.text
@@ -958,3 +969,37 @@ async def test_api_routes_owner_scope_and_session(api_app, db):
             json={"name": "x", "template": "trend", "symbols": ["TEST.HK"]},
         )
         assert refused.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_partial_option_close_allocates_fees_and_keeps_remainder(db):
+    tid = (await service.create_trial(OWNER, trial_in(), db_module=db))["id"]
+    pos = await service.record_open(
+        OWNER,
+        tid,
+        open_in(
+            symbol="US.TLN270108C445000", market="US", qty=3, entry_price=2, fees=3
+        ),
+        db_module=db,
+    )
+    trade = await service.record_close(
+        OWNER,
+        tid,
+        pos["id"],
+        {"qty": 1, "exit_price": 3, "fees": 1, "fee_source": "actual"},
+        db_module=db,
+    )
+    assert (trade["qty"], trade["fees"], trade["net_return"]) == (1, 2, 0.49)
+    remaining = await db.get_position(OWNER, tid, pos["id"])
+    assert (remaining["qty"], remaining["status"], remaining["fees"]) == (2, "open", 2)
+
+
+@pytest.mark.asyncio
+async def test_missing_and_unsourced_zero_fee_are_invalid(db):
+    tid = (await service.create_trial(OWNER, trial_in(), db_module=db))["id"]
+    for data in (
+        open_in(fees=0, fee_source=None),
+        {k: v for k, v in open_in().items() if k != "fees"},
+    ):
+        with pytest.raises(service.PaperTrialInvalid):
+            await service.record_open(OWNER, tid, data, db_module=db)

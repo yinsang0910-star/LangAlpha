@@ -10,6 +10,7 @@ order id.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
@@ -26,7 +27,10 @@ _ORDER_COLS = """
     id::text AS id, owner_id, run_id::text AS run_id, symbol, market, side,
     qty, dealt_qty, price, order_type, trd_env, account_id, action, state,
     policy_verdict, futu_order_id, error, idempotency_key, created_at,
-    updated_at, decided_at, submitted_at, paper_recorded_at, paper_skipped_at
+    updated_at, decided_at, submitted_at, paper_recorded_at, paper_skipped_at,
+    filled_at, reconciled_at, broker_updated_at, dealt_avg_price, actual_fee,
+    paper_trial_id::text AS paper_trial_id, paper_recorded_qty, paper_recorded_value,
+    paper_recorded_fees, multiplier, risk_basis, reprice_pending
 """
 _UPDATABLE = frozenset(
     {
@@ -39,6 +43,18 @@ _UPDATABLE = frozenset(
         "dealt_qty",
         "paper_recorded_at",
         "paper_skipped_at",
+        "price",
+        "filled_at",
+        "reconciled_at",
+        "broker_updated_at",
+        "dealt_avg_price",
+        "actual_fee",
+        "paper_trial_id",
+        "paper_recorded_qty",
+        "paper_recorded_value",
+        "paper_recorded_fees",
+        "reprice_pending",
+        "multiplier",
     }
 )
 _JSON_COLS = frozenset({"policy_verdict"})
@@ -106,6 +122,9 @@ async def create_order(
     state: str,
     idempotency_key: str,
     created_at: datetime,
+    paper_trial_id: str | None = None,
+    multiplier: float = 1,
+    risk_basis: dict | None = None,
 ) -> dict[str, Any]:
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
@@ -113,9 +132,9 @@ async def create_order(
             INSERT INTO autopilot_order (
                 id, owner_id, run_id, symbol, market, side, qty, price,
                 order_type, trd_env, account_id, action, state,
-                idempotency_key, created_at, updated_at
+                idempotency_key, created_at, updated_at, paper_trial_id, multiplier, risk_basis
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING {_ORDER_COLS}
             """,
             (
@@ -135,6 +154,9 @@ async def create_order(
                 idempotency_key,
                 created_at,
                 created_at,
+                paper_trial_id,
+                multiplier,
+                Json(risk_basis),
             ),
         )
         return await cur.fetchone()
@@ -164,16 +186,18 @@ async def blocking_order(
     symbol: str,
     *,
     states: Sequence[str],
+    account_id: str,
+    trd_env: str,
     side: str | None = None,
 ) -> dict[str, Any] | None:
     """Newest order for this owner+symbol in ``states`` (optionally one side)."""
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             f"SELECT {_ORDER_COLS} FROM autopilot_order "
-            "WHERE owner_id = %s AND symbol = %s AND state = ANY(%s::text[]) "
+            "WHERE owner_id = %s AND account_id = %s AND trd_env = %s AND symbol = %s AND state = ANY(%s::text[]) "
             "AND (%s::text IS NULL OR side = %s::text) "
             "ORDER BY created_at DESC, id DESC LIMIT 1",
-            (owner_id, symbol, list(states), side, side),
+            (owner_id, account_id, trd_env, symbol, list(states), side, side),
         )
         return await cur.fetchone()
 
@@ -190,14 +214,25 @@ async def orders_in_states(
         return list(await cur.fetchall())
 
 
+async def reprice_orders(owner_id, account_id, trd_env):
+    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            f"""SELECT {_ORDER_COLS} FROM autopilot_order
+            WHERE owner_id=%s AND account_id=%s AND trd_env=%s AND side='SELL'
+              AND futu_order_id IS NOT NULL AND (state='submitted' OR (state IN ('cancelled','filled') AND reprice_pending))
+            ORDER BY created_at, id""",
+            (owner_id, account_id, trd_env),
+        )
+        return await cur.fetchall()
+
+
 async def filled_orders_unrecorded(owner_id: str) -> list[dict[str, Any]]:
-    """Filled orders whose paper-trial write has not happened (or was skipped)."""
+    """Retry only persisted, unmirrored cumulative fill increments."""
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             f"SELECT {_ORDER_COLS} FROM autopilot_order "
-            "WHERE owner_id = %s AND state = 'filled' "
-            "AND paper_recorded_at IS NULL AND paper_skipped_at IS NULL "
-            "ORDER BY updated_at, id",
+            "WHERE owner_id = %s AND trd_env = 'SIMULATE' AND dealt_qty > paper_recorded_qty "
+            "AND paper_skipped_at IS NULL ORDER BY filled_at, created_at, id",
             (owner_id,),
         )
         return list(await cur.fetchall())
@@ -216,20 +251,19 @@ async def list_orders(
         return list(await cur.fetchall())
 
 
-async def latest_filled_buy_times(owner_id: str) -> dict[str, datetime]:
+async def latest_filled_buy_times(
+    owner_id: str, account_id: str, trd_env: str
+) -> dict[str, datetime]:
     """Per symbol, the latest filled BUY order's timestamp for the owner."""
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
-            SELECT DISTINCT ON (symbol) symbol,
-                   COALESCE(updated_at, submitted_at, decided_at, created_at) AS filled_at
-            FROM autopilot_order
-            WHERE owner_id = %s AND state = 'filled' AND side = 'BUY'
-            ORDER BY symbol,
-                     COALESCE(updated_at, submitted_at, decided_at, created_at) DESC,
-                     id DESC
+            SELECT symbol, MAX(filled_at) AS filled_at FROM autopilot_order
+            WHERE owner_id = %s AND account_id = %s AND trd_env = %s
+              AND side = 'BUY' AND dealt_qty > 0 AND filled_at IS NOT NULL
+            GROUP BY symbol
             """,
-            (owner_id,),
+            (owner_id, account_id, trd_env),
         )
         return {
             str(row["symbol"]): row["filled_at"]
@@ -244,6 +278,7 @@ async def update_order(
     *,
     from_states: Sequence[str],
     values: Mapping[str, Any],
+    conn=None,
 ) -> dict[str, Any] | None:
     """Guarded transition: update only while the row is in ``from_states``.
 
@@ -261,14 +296,47 @@ async def update_order(
         assignments.append(f"{column} = %s")
         params.append(Json(values[column]) if column in _JSON_COLS else values[column])
     params.extend([owner_id, order_id, list(from_states)])
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+    guard = ""
+    if "dealt_qty" in values:
+        guard = " AND dealt_qty <= %s AND (broker_updated_at IS NULL OR broker_updated_at <= %s OR dealt_qty < %s OR %s)"
+        params.extend(
+            [
+                values["dealt_qty"],
+                values.get("broker_updated_at"),
+                values["dealt_qty"],
+                values.get("state") in ("filled", "cancelled", "failed"),
+            ]
+        )
+    async with (
+        get_db_connection(conn) as conn,
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
         await cur.execute(
             f"""
             UPDATE autopilot_order
             SET {", ".join(assignments)}, updated_at = NOW()
-            WHERE owner_id = %s AND id = %s AND state = ANY(%s::text[])
+            WHERE owner_id = %s AND id = %s AND state = ANY(%s::text[]){guard}
             RETURNING {_ORDER_COLS}
             """,
             params,
         )
         return await cur.fetchone()
+
+
+@asynccontextmanager
+async def paper_transaction(owner_id, order):
+    async with (
+        get_db_connection() as conn,
+        conn.transaction(),
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
+        # Serialize FIFO allocation and find-or-create of the account's trial across workers.
+        await cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"paper:{owner_id}:{order['account_id']}",),
+        )
+        await cur.execute(
+            f"SELECT {_ORDER_COLS} FROM autopilot_order WHERE owner_id = %s AND id = %s FOR UPDATE",
+            (owner_id, order["id"]),
+        )
+        yield conn, await cur.fetchone()

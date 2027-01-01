@@ -28,6 +28,9 @@ import math
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from zoneinfo import ZoneInfo
+
+from market_protocol.symbology import market_home
 
 # Which private-asset scope and structured fields configure ledger reconciliation.
 RECON_POLICY_SCOPE = {"ledger": "recon"}
@@ -84,12 +87,13 @@ async def load_recon_policy(
     effective assets override older ones (``active_policies`` lists newest
     first). Malformed values are ignored rather than defaulted.
     """
-    from src.server.services import private_assets
+    from src.server.services import policy_evaluator, private_assets
 
     assets = await private_assets.active_policies(
         owner_id, as_of=as_of, scope=RECON_POLICY_SCOPE
     )
     policy: dict[str, Decimal] = {}
+    used = set()
     for asset in reversed(assets):
         structured = asset.get("structured")
         if not isinstance(structured, dict):
@@ -104,6 +108,9 @@ async def load_recon_policy(
                 continue
             if parsed.is_finite():
                 policy[key] = parsed
+                await policy_evaluator.record_asset_use(
+                    owner_id, asset, "ledger:recon", used
+                )
     return policy
 
 
@@ -139,23 +146,86 @@ def _text(value: Any) -> str | None:
     return None if text in ("", "N/A", "None") else text
 
 
-def _dt(value: Any) -> datetime | None:
-    """Parse an OpenD timestamp for storage.
+def exchange_zone(market: str):
+    home = market_home(market.lower())
+    return ZoneInfo(home[1]) if home else UTC
 
-    OpenD returns exchange-local naive timestamps. They are stored UTC-marked
-    for ordering only and are never compared against sync time in
-    reconciliation (order deltas come from previously stored filled quantities),
-    so the market's timezone cannot turn into a false finding.
-    """
-    if value is None or value == "N/A" or value == "":
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+def order_market(row, fallback=""):
+    parts = str(row.get("code") or "").upper().split(".")
+    return next(
+        (part for part in (parts[0], parts[-1]) if part in ("US", "HK")),
+        str(row.get("market") or fallback),
+    )
+
+
+def _dt(value: Any, market: str = "") -> datetime | None:
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    if not parsed.tzinfo:
+        parsed = parsed.replace(tzinfo=exchange_zone(market))
+    return parsed.astimezone(UTC)
+
+
+def receipt_time(row, market=""):
+    return _dt(
+        row.get("updated_time") or row.get("update_time"), order_market(row, market)
+    )
+
+
+def merge_receipts(rows, market=""):
+    """Status is terminal once confirmed. Average price belongs to the largest cumulative fill."""
+
+    def rank(row):
+        status = row.get("order_status")
+        terminal = status in (
+            "FILLED_ALL",
+            "CANCELLED_PART",
+            "CANCELLED_ALL",
+            "DELETED",
+            "DISABLED",
+            "FAILED",
+            "TIMEOUT",
+        )
+        at = receipt_time(row, market) or _dt(
+            row.get("create_time"), order_market(row, market)
+        )
+        return (
+            terminal,
+            at or datetime.min.replace(tzinfo=UTC),
+            _dec(row.get("dealt_qty")) or 0,
+            status == "FILLED_ALL",
+        )
+
+    latest = max(rows, key=rank)
+    fill = max(
+        rows,
+        key=lambda row: (
+            _dec(row.get("dealt_qty")) or 0,
+            bool(row.get("dealt_avg_price")),
+            rank(row),
+        ),
+    )
+    merged = dict(latest)
+    if fill is not latest:
+        if (_dec(fill.get("dealt_qty")) or 0) > (_dec(latest.get("dealt_qty")) or 0):
+            merged.pop("dealt_avg_price", None)
+        for key in (
+            "dealt_qty",
+            "dealt_avg_price",
+            "fee_amount",
+            "total_fee",
+            "dealt_fee",
+            "fees",
+            "fee",
+        ):
+            if key in fill:
+                merged[key] = fill[key]
+        if receipt_time(fill, market):
+            merged["fill_time"] = receipt_time(fill, market).isoformat()
+    return merged
 
 
 def normalize_account(row: dict[str, Any]) -> dict[str, Any]:
@@ -195,7 +265,7 @@ def normalize_position(row: dict[str, Any], as_of: datetime) -> dict[str, Any]:
 
 
 def normalize_order(
-    acc_id: int, trd_env: str, row: dict[str, Any], seen_at: datetime
+    acc_id: int, trd_env: str, row: dict[str, Any], seen_at: datetime, market: str = ""
 ) -> dict[str, Any]:
     remark = _text(row.get("remark"))
     return {
@@ -208,8 +278,8 @@ def normalize_order(
         "status": _text(row.get("order_status")),
         "filled_qty": _dec(row.get("dealt_qty")),
         "avg_price": _dec(row.get("dealt_avg_price")),
-        "created_at": _dt(row.get("create_time")),
-        "updated_at": _dt(row.get("update_time")),
+        "created_at": _dt(row.get("create_time"), order_market(row, market)),
+        "updated_at": receipt_time(row, market),
         "remark": remark,
         # The adapter writes the caller's idempotency key to OpenD's remark.
         "idempotency_key": remark,
@@ -264,6 +334,12 @@ def reconcile_account(
     cross_currency = snapshot_currency is not None and any(
         c != snapshot_currency for c in position_currencies
     )
+    coverage = (funds.get("raw") or {}).get("market_coverage", {})
+    failed_markets = {
+        market
+        for market, scopes in coverage.items()
+        if scopes.get("positions") == "failed"
+    }
     if cross_currency:
         # No FX conversion here: summing mixed-currency position values against
         # the snapshot's market value would be a false mismatch.
@@ -278,7 +354,12 @@ def reconcile_account(
                 },
             )
         )
-    elif abs_tol is not None and rel_tol is not None and reported_mv is not None:
+    elif (
+        not failed_markets
+        and abs_tol is not None
+        and rel_tol is not None
+        and reported_mv is not None
+    ):
         diff = positions_mv - reported_mv
         limit = abs_tol + rel_tol * abs(reported_mv)
         if abs(diff) > limit:
@@ -404,7 +485,11 @@ def reconcile_account(
                 else:
                     continue
                 code = order.get("code")
-                if not code:
+                if (
+                    not code
+                    or NO_MARKET_FILTER in failed_markets
+                    or order_market(order) in failed_markets
+                ):
                     continue
                 order_id = str(order.get("order_id") or "")
                 prev_filled = _dec(stored_fills.get(order_id)) or Decimal("0")
@@ -514,12 +599,14 @@ async def _sync_account(
             "markets": reported_markets,
         }
 
-    start = (seen_at - timedelta(days=history_days)).strftime("%Y-%m-%d")
-    end = seen_at.strftime("%Y-%m-%d")
     positions_by_code: dict[str, dict[str, Any]] = {}
-    today_orders: dict[str, dict[str, Any]] = {}
-    history_orders: dict[str, dict[str, Any]] = {}
+    receipts: dict[str, list] = {}
+    venues = {}
+    coverage = {market: {} for market in markets}
     for market in markets:
+        today = seen_at.astimezone(exchange_zone(market)).date()
+        start = (today - timedelta(days=history_days)).isoformat()
+        end = today.isoformat()
         calls = (
             (
                 "positions",
@@ -541,7 +628,9 @@ async def _sync_account(
         for scope, call in calls:
             try:
                 rows = await asyncio.to_thread(call)
+                coverage[market][scope] = "ok"
             except Exception as exc:  # noqa: BLE001 - classified into run errors
+                coverage[market][scope] = "failed"
                 label = scope if market == NO_MARKET_FILTER else f"{scope}:{market}"
                 errors.append(_error(acc, label, exc))
                 continue
@@ -554,14 +643,17 @@ async def _sync_account(
                     order_id = row.get("order_id")
                     if order_id is None or str(order_id) == "":
                         continue
-                    target = today_orders if scope == "orders" else history_orders
-                    target[str(order_id)] = row
+                    receipts.setdefault(str(order_id), []).append(row)
+                    venues[str(order_id)] = market
 
-    merged_orders = {**history_orders, **today_orders}
     funds = normalize_funds(funds_raw)
+    funds["raw"] = {**funds_raw, "market_coverage": coverage}
     positions = [normalize_position(row, seen_at) for row in positions_by_code.values()]
     orders = [
-        normalize_order(acc_id, trd_env, row, seen_at) for row in merged_orders.values()
+        normalize_order(
+            acc_id, trd_env, merge_receipts(rows, venues[key]), seen_at, venues[key]
+        )
+        for key, rows in receipts.items()
     ]
 
     previous = await db.latest_snapshot(owner_id, acc_id, trd_env)
@@ -570,6 +662,14 @@ async def _sync_account(
         if previous is not None
         else []
     )
+    failed = {m for m in markets if coverage[m]["positions"] == "failed"}
+    if failed:
+        positions.extend(
+            {k: v for k, v in p.items() if k not in ("position_id", "snapshot_id")}
+            for p in previous_positions
+            if p["code"] not in positions_by_code
+            and (NO_MARKET_FILTER in failed or order_market(p, markets[0]) in failed)
+        )
     previous_filled = (
         await db.previous_order_fills(owner_id, acc_id, trd_env)
         if previous is not None
@@ -606,6 +706,7 @@ async def _sync_account(
         "trd_env": trd_env,
         "status": "partial" if len(errors) > error_start else "ok",
         "markets": reported_markets,
+        "market_coverage": coverage,
         "snapshot_id": recorded.get("snapshot_id"),
         "positions": len(positions),
         "orders": len(orders),
@@ -781,7 +882,7 @@ async def equity_series(
     acc_id: int,
     trd_env: str | None = None,
     *,
-    limit: int = 500,
+    limit: int | None = None,
     db_module: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Recorded account equity points (oldest first), for drawdown limits."""

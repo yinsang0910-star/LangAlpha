@@ -169,7 +169,7 @@ async def test_no_match_allows_and_digest_is_stable(fake):
 
 
 @pytest.mark.asyncio
-async def test_read_failure_and_malformed_policy_raise_not_allow(fake, monkeypatch):
+async def test_read_failure_raises_but_malformed_policy_is_skipped(fake, monkeypatch):
     async def broken(**_):
         raise RuntimeError("db down")
 
@@ -193,9 +193,9 @@ async def test_read_failure_and_malformed_policy_raise_not_allow(fake, monkeypat
         "record_usage",
     ):
         monkeypatch.setattr(service.db, name, getattr(store, name))
-    bad = await _policy({"effect": "block"}, scope={"symbol": "X"})
-    with pytest.raises(PolicyEvaluationError, match=bad):
-        await evaluate("a", {"symbol": "X"}, None, USER)
+    await _policy({"effect": "block"}, scope={"symbol": "X"})
+    assert (await evaluate("a", {"symbol": "Y"}, None, USER)).verdict == "allow"
+    assert (await evaluate("a", {"symbol": "X"}, None, USER)).verdict == "allow"
     with pytest.raises(PolicyEvaluationError, match="owner_id"):
         await evaluate("a", {}, None, "")
 
@@ -364,3 +364,27 @@ async def test_action_argument_feeds_action_scope_and_auth_pattern_alpha(fake):
         USER,
     )
     assert wrong_action.verdict == "require_approval"
+
+
+@pytest.mark.asyncio
+async def test_policy_usage_once_per_version_per_run(fake, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    asset_id = await _policy({"effect": "notify"}, scope={"account": "A"})
+    used = AsyncMock()
+    monkeypatch.setattr(service, "record_usage", used)
+    seen = set()
+    for account in ("B", "A", "A"):
+        await evaluate(
+            "order.place",
+            {"account": account},
+            None,
+            USER,
+            used_by="autopilot:run",
+            used_assets=seen,
+        )
+    used.assert_awaited_once()
+    assert (
+        used.await_args.args == (USER, asset_id)
+        and used.await_args.kwargs["version_no"] > 0
+    )

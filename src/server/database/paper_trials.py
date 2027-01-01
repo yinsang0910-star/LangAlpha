@@ -9,6 +9,7 @@ keeps its opening fees; the trade's ``fees`` is the opening + closing total.
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -23,23 +24,23 @@ _TRIAL_COLS = """
 """
 _POSITION_COLS = """
     id::text AS id, paper_trial_id::text AS paper_trial_id, symbol, market,
-    side, qty, entry_price, entry_time, stop_price, new_risk, status,
+    side, qty, multiplier, entry_price, entry_time, stop_price, new_risk, status,
     exit_price, exit_time, fees, fee_source, net_return, updated_at
 """
 _TRADE_COLS = """
     id::text AS id, paper_trial_id::text AS paper_trial_id, symbol, market,
-    side, qty, entry_price, exit_price, entry_time, exit_time, fees,
+    side, qty, multiplier, entry_price, exit_price, entry_time, exit_time, fees,
     net_return, holding_days, note, fee_source
 """
 _POSITION_COLS_P = """
     p.id::text AS id, p.paper_trial_id::text AS paper_trial_id, p.symbol,
-    p.market, p.side, p.qty, p.entry_price, p.entry_time, p.stop_price,
+    p.market, p.side, p.qty, p.multiplier, p.entry_price, p.entry_time, p.stop_price,
     p.new_risk, p.status, p.exit_price, p.exit_time, p.fees, p.fee_source,
     p.net_return, p.updated_at
 """
 _TRADE_COLS_P = """
     p.id::text AS id, p.paper_trial_id::text AS paper_trial_id, p.symbol,
-    p.market, p.side, p.qty, p.entry_price, p.exit_price, p.entry_time,
+    p.market, p.side, p.qty, p.multiplier, p.entry_price, p.exit_price, p.entry_time,
     p.exit_time, p.fees, p.fee_source, p.net_return, p.holding_days, p.note
 """
 
@@ -54,8 +55,12 @@ async def create_trial(
     account_id: str | None,
     strategy_trial_id: str | None,
     started_at: datetime,
+    conn=None,
 ) -> dict[str, Any]:
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+    async with (
+        get_db_connection(conn) as conn,
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
         await cur.execute(
             f"""
             INSERT INTO paper_trial (
@@ -81,8 +86,11 @@ async def create_trial(
         return await cur.fetchone()
 
 
-async def get_trial(owner_id: str, trial_id: str) -> dict[str, Any] | None:
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+async def get_trial(owner_id: str, trial_id: str, conn=None) -> dict[str, Any] | None:
+    async with (
+        get_db_connection(conn) as conn,
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
         await cur.execute(
             f"SELECT {_TRIAL_COLS} FROM paper_trial "
             "WHERE owner_id = %s AND id = %s",
@@ -91,8 +99,11 @@ async def get_trial(owner_id: str, trial_id: str) -> dict[str, Any] | None:
         return await cur.fetchone()
 
 
-async def trial_owner(trial_id: str) -> str | None:
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+async def trial_owner(trial_id: str, conn=None) -> str | None:
+    async with (
+        get_db_connection(conn) as conn,
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
         await cur.execute(
             "SELECT owner_id FROM paper_trial WHERE id = %s", (trial_id,)
         )
@@ -114,15 +125,23 @@ async def list_trials(
 
 
 async def latest_trial_by_template(
-    owner_id: str, template: str, *, state: str | None = None
+    owner_id: str,
+    template: str,
+    *,
+    state: str | None = None,
+    account_id: str | None = None,
+    conn=None,
 ) -> dict[str, Any] | None:
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+    async with (
+        get_db_connection(conn) as conn,
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
         await cur.execute(
             f"SELECT {_TRIAL_COLS} FROM paper_trial "
-            "WHERE owner_id = %s AND template = %s "
+            "WHERE owner_id = %s AND template = %s AND (%s::text IS NULL OR account_id = %s) "
             "AND (%s::text IS NULL OR state = %s::text) "
             "ORDER BY created_at DESC, id DESC LIMIT 1",
-            (owner_id, template, state, state),
+            (owner_id, template, account_id, account_id, state, state),
         )
         return await cur.fetchone()
 
@@ -166,6 +185,7 @@ async def create_position(
     market: str,
     side: str,
     qty: float,
+    multiplier: float,
     entry_price: float,
     entry_time: datetime,
     stop_price: float | None,
@@ -173,15 +193,19 @@ async def create_position(
     fees: float,
     fee_source: str | None = None,
     at: datetime,
+    conn=None,
 ) -> dict[str, Any] | None:
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+    async with (
+        get_db_connection(conn) as conn,
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
         await cur.execute(
             f"""
             INSERT INTO paper_position (
-                paper_trial_id, symbol, market, side, qty, entry_price,
+                paper_trial_id, symbol, market, side, qty, multiplier, entry_price,
                 entry_time, stop_price, new_risk, fees, fee_source, updated_at
             )
-            SELECT t.id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            SELECT t.id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
             FROM paper_trial t
             WHERE t.id = %s AND t.owner_id = %s
             RETURNING {_POSITION_COLS}
@@ -191,6 +215,7 @@ async def create_position(
                 market,
                 side,
                 qty,
+                multiplier,
                 entry_price,
                 entry_time,
                 stop_price,
@@ -206,9 +231,15 @@ async def create_position(
 
 
 async def get_position(
-    owner_id: str, trial_id: str, position_id: str
+    owner_id: str,
+    trial_id: str,
+    position_id: str,
+    conn=None,
 ) -> dict[str, Any] | None:
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+    async with (
+        get_db_connection(conn) as conn,
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
         await cur.execute(
             f"""
             SELECT {_POSITION_COLS_P}
@@ -222,9 +253,16 @@ async def get_position(
 
 
 async def list_positions(
-    owner_id: str, trial_id: str, *, status: str | None = None
+    owner_id: str,
+    trial_id: str,
+    *,
+    status: str | None = None,
+    conn=None,
 ) -> list[dict[str, Any]]:
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+    async with (
+        get_db_connection(conn) as conn,
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
         await cur.execute(
             f"SELECT {_POSITION_COLS_P} FROM paper_position p "
             "JOIN paper_trial t ON t.id = p.paper_trial_id "
@@ -255,6 +293,9 @@ async def close_position(
     trial_id: str,
     position_id: str,
     *,
+    qty: Decimal,
+    expected_qty: Decimal,
+    multiplier: Decimal,
     exit_price: float,
     exit_time: datetime,
     fees: float,
@@ -263,32 +304,31 @@ async def close_position(
     holding_days: float,
     note: str,
     at: datetime,
+    conn=None,
 ) -> dict[str, Any] | None:
     """Close one open position and append its trade; None when not open."""
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+    async with (
+        get_db_connection(conn) as conn,
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
         async with conn.transaction():
+            if qty == expected_qty:
+                changes = "status='closed', exit_price=%s, exit_time=%s, net_return=%s"
+                params = (exit_price, exit_time, net_return)
+            else:
+                changes = (
+                    "qty=qty-%s, fees=fees*(qty-%s)/qty, new_risk=new_risk*(qty-%s)/qty"
+                )
+                params = (qty, qty, qty)
             await cur.execute(
                 f"""
-                UPDATE paper_position
-                SET status = 'closed', exit_price = %s, exit_time = %s,
-                    net_return = %s, updated_at = %s
-                WHERE paper_trial_id = %s AND id = %s AND status = 'open'
-                  AND EXISTS (
-                      SELECT 1 FROM paper_trial t
-                      WHERE t.id = paper_position.paper_trial_id
-                        AND t.owner_id = %s
-                  )
+                UPDATE paper_position SET {changes}, updated_at = %s
+                WHERE paper_trial_id = %s AND id = %s AND status = 'open' AND qty = %s
+                  AND EXISTS (SELECT 1 FROM paper_trial t WHERE t.id = paper_position.paper_trial_id
+                              AND t.owner_id = %s AND t.state = 'running')
                 RETURNING {_POSITION_COLS}
                 """,
-                (
-                    exit_price,
-                    exit_time,
-                    net_return,
-                    at,
-                    trial_id,
-                    position_id,
-                    owner_id,
-                ),
+                (*params, at, trial_id, position_id, expected_qty, owner_id),
             )
             position = await cur.fetchone()
             if position is None:
@@ -296,11 +336,11 @@ async def close_position(
             await cur.execute(
                 f"""
                 INSERT INTO paper_trade (
-                    paper_trial_id, symbol, market, side, qty, entry_price,
+                    paper_trial_id, symbol, market, side, qty, multiplier, entry_price,
                     exit_price, entry_time, exit_time, fees, fee_source,
                     net_return, holding_days, note
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING {_TRADE_COLS}
                 """,
                 (
@@ -308,7 +348,8 @@ async def close_position(
                     position["symbol"],
                     position["market"],
                     position["side"],
-                    position["qty"],
+                    qty,
+                    multiplier,
                     position["entry_price"],
                     exit_price,
                     position["entry_time"],
