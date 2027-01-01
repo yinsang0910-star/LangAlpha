@@ -30,8 +30,6 @@ from src.server.services.persistence.transfer import SYNC_MARKER_NAME
 from src.server.services.workspace_move import MoveNoRoom, move_error, move_from_row
 from tests.unit.restored_overlay import archive, python3_on_path
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="runs POSIX sh move scripts")
-
 _MOVE = "src.server.services.computer_manager._move"
 MOVE_ID = "66666666-6666-4666-8666-666666666666"
 SOURCE = "77777777-7777-4777-8777-777777777777"
@@ -320,6 +318,7 @@ class _LocalShell:
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a POSIX sh overlay executor")
 async def test_a_put_back_finishes_the_delete_a_copy_aside_left(tmp_path, monkeypatch):
     """The folder was copied aside and its delete where it is cut short: both
     paths exist. The copy is whole and the folder is not, so what is left of
@@ -363,6 +362,7 @@ async def test_a_put_back_finishes_the_delete_a_copy_aside_left(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a POSIX sh overlay executor")
 async def test_a_folder_with_no_room_for_its_copy_is_deleted_after_its_backup(
     tmp_path, monkeypatch
 ):
@@ -411,6 +411,7 @@ async def test_a_folder_with_no_room_for_its_copy_is_deleted_after_its_backup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a POSIX sh overlay executor")
 async def test_a_folder_with_no_room_on_its_owners_machine_stays_and_fails_the_move(
     tmp_path, monkeypatch
 ):
@@ -464,6 +465,7 @@ async def test_a_folder_with_no_room_on_its_owners_machine_stays_and_fails_the_m
         ("ssh", {"state": "moving_workspaces", "move_id": MOVE_ID}, False),
     ],
 )
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a POSIX sh overlay executor")
 async def test_a_sandbox_about_to_be_removed_is_backed_up_again_under_the_hold(
     tmp_path, kind, removal, again
 ):

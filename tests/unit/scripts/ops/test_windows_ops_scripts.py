@@ -76,6 +76,9 @@ def test_stop_is_reverse_order_and_guards_pid_files():
     # identify it as Aodink's.
     assert "Test-AodinkProcess" in text and "CommandLine" in text and "$proc.Name" in text
     assert "Win32_Process" in text and "refusing to stop" in text
+    assert "Test-PathMention" in text and "ExecutablePath" in text
+    assert "Test-AodinkProcess $procId 'redis'" in text
+    assert "VerifyPid" in text
 
 
 def test_autopilot_wrapper_prechecks_calendar_and_logs_failures():
@@ -127,6 +130,42 @@ def test_cmd_and_vbs_files_use_crlf_line_endings():
     ):
         raw = (WINDOWS / name).read_bytes()
         assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b""), name
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell and process command lines are Windows-only")
+def test_stop_ownership_filter_requires_this_repo_and_matching_role(tmp_path):
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    assert powershell, "PowerShell is required on Windows"
+    script = WINDOWS / "stop-aodink.ps1"
+
+    def verify(proc, role):
+        done = subprocess.run(
+            [
+                powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                "-Repo", str(ROOT), "-Root", str(tmp_path / "native"),
+                "-VerifyPid", str(proc.pid), "-VerifyRole", role,
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        return done.returncode, done.stdout.strip(), done.stderr.strip()
+
+    foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", r"C:\OtherProject\server.py"])
+    try:
+        rc, out, err = verify(foreign, "backend")
+        assert rc == 1 and "NOT_AODINK_PROCESS" in out, (rc, out, err)
+    finally:
+        foreign.kill()
+        foreign.wait(timeout=10)
+
+    owned = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", str(ROOT / "server.py")])
+    try:
+        rc, out, err = verify(owned, "backend")
+        assert rc == 0 and "AODINK_PROCESS" in out, (rc, out, err)
+        rc, out, err = verify(owned, "web")
+        assert rc == 1 and "NOT_AODINK_PROCESS" in out, (rc, out, err)
+    finally:
+        owned.kill()
+        owned.wait(timeout=10)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell parser is available on Windows")

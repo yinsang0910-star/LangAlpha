@@ -466,7 +466,20 @@ async def test_strategy_trial_state_check_rejects_unknown(test_db_pool):
             await conn.execute(
                 "UPDATE strategy_trial SET state = 'weird' WHERE id = %s", (trial["id"],)
             )
-    await st_db.set_trial_state(owner, trial["id"], "validated", at=_now())
+    # The real write paths: start_run moves draft -> backtesting; a completed
+    # passing run on the latest run moves backtesting -> validated.
+    run = await st_db.start_run(owner, trial["id"])
+    assert (await st_db.get_trial(owner, trial["id"]))["state"] == "backtesting"
+    decided = _now()
+    await st_db.finish_run(
+        owner, run["id"], status="completed",
+        metrics={
+            "version": "1",
+            "daily_returns": {"2027-01-04": 0.01},
+            "decision_time": decided.isoformat(),
+        },
+        layers={}, verdict={"passed": True}, error=None, finished_at=decided,
+    )
     assert (await st_db.get_trial(owner, trial["id"]))["state"] == "validated"
 
 
@@ -508,14 +521,35 @@ async def test_strategy_trial_run_cascades_and_jsonb_series_query(test_db_pool):
     owner = _owner("series")
     trial = await _make_trial(owner)
     run = await st_db.start_run(owner, trial["id"])
+    decided = _now()
+    daily = {"2027-01-04": 0.01, "2027-01-05": -0.02}
     finished = await st_db.finish_run(
         owner, run["id"], status="completed",
-        metrics={"strategy_returns": [0.01, -0.02]},
-        layers={"L1": {"pass": True}}, verdict={"pass": False}, error=None, finished_at=_now(),
+        metrics={
+            "version": "1",
+            "daily_returns": daily,
+            "decision_time": decided.isoformat(),
+        },
+        layers={"L1": {"pass": True}}, verdict={"passed": False}, error=None,
+        finished_at=decided,
     )
-    assert finished["metrics"]["strategy_returns"] == [0.01, -0.02]
-    series = await st_db.list_family_series(trial["family_id"])
-    assert len(series) == 1 and series[0] == pytest.approx([0.01, -0.02])
+    assert finished["metrics"]["version"] == "1"
+    assert finished["metrics"]["daily_returns"]["2027-01-04"] == pytest.approx(0.01)
+    # list_family_series is point-in-time: only runs decided by as_of, dated daily.
+    assert await st_db.list_family_series(trial["family_id"], as_of=decided - timedelta(days=1)) == []
+    series = await st_db.list_family_series(trial["family_id"], as_of=decided + timedelta(seconds=1))
+    assert len(series) == 1
+    assert series[0]["version"] == "1"
+    assert series[0]["daily"]["2027-01-04"] == pytest.approx(0.01)
+    assert series[0]["daily"]["2027-01-05"] == pytest.approx(-0.02)
+    # A legacy undated returns array is rejected by the dated-series contract.
+    legacy = await st_db.start_run(owner, trial["id"])
+    await st_db.finish_run(
+        owner, legacy["id"], status="completed",
+        metrics={"strategy_returns": [0.03], "decision_time": decided.isoformat()},
+        layers={}, verdict={"passed": False}, error=None, finished_at=decided,
+    )
+    assert len(await st_db.list_family_series(trial["family_id"], as_of=decided + timedelta(seconds=1))) == 1
     async with test_db_pool.connection() as conn:
         await conn.execute("DELETE FROM strategy_trial WHERE id = %s", (trial["id"],))
         left = await (

@@ -13,7 +13,11 @@ param(
     [int]$BackendPort = 8000,
     [int]$FrontendPort = 5173,
     [string]$DbUser = 'postgres',
-    [string]$DbName = 'aodink'
+    [string]$DbName = 'aodink',
+    # Diagnostic used by the ops tests: check one PID's ownership and exit
+    # without stopping anything.
+    [int]$VerifyPid = 0,
+    [string]$VerifyRole = ''
 )
 $script:failed = $false
 $Logs = Join-Path $Root 'logs'
@@ -84,22 +88,43 @@ function Get-ListenerPids([int]$Port) {
     return @($pids | Sort-Object -Unique)
 }
 
-function Test-AodinkProcess([int]$ProcessId) {
-    # Only a process that is recognisably Aodink's is stopped: a listener on
-    # one of these ports by any other program is refused, never killed.
+function Test-PathMention([string]$Text, [string]$Path) {
+    if (-not $Text -or -not $Path) { return $false }
+    $norm = $Path.TrimEnd('\', '/')
+    $pattern = '(?i)(?<![A-Za-z0-9_.-])' + [regex]::Escape($norm) + '(?![A-Za-z0-9_.-])'
+    return $Text -match $pattern
+}
+
+function Test-AodinkProcess([int]$ProcessId, [string]$Role) {
+    # Only a process that is recognisably this Aodink checkout's is stopped:
+    # the executable path or command line must name $Repo (or $Root for the
+    # bundled Redis), and the role's own command must match too. A listener
+    # from any other project is refused, never killed.
     $proc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
     if (-not $proc) { return $false }
     $name = [string]$proc.Name
     $cmd = [string]$proc.CommandLine
+    $exe = [string]$proc.ExecutablePath
     if (-not $cmd) { return $false }
     if ($name -notmatch '^(python|pythonw|node|cmd|pnpm|redis-server)(\.exe)?$') { return $false }
-    if ($cmd -match 'server\.py' -or $cmd -match 'vite' -or $cmd -match 'pnpm' -or $cmd -match 'redis-server') { return $true }
-    if ($Root -and $cmd.IndexOf($Root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
-    if ($Repo -and $cmd.IndexOf($Repo, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
-    return $false
+    switch ($Role) {
+        'web' {
+            $owned = (Test-PathMention $cmd $Repo) -or (Test-PathMention $exe $Repo)
+            return $owned -and ($cmd -match 'vite|pnpm')
+        }
+        'backend' {
+            $owned = (Test-PathMention $cmd $Repo) -or (Test-PathMention $exe $Repo)
+            return $owned -and ($cmd -match 'server\.py')
+        }
+        'redis' {
+            $owned = (Test-PathMention $cmd $Root) -or (Test-PathMention $exe $Root)
+            return $owned -and (($cmd -match 'redis-server') -or ($exe -match 'redis-server'))
+        }
+        default { return $false }
+    }
 }
 
-function Stop-Port([int]$Port, [string]$Name, [string]$PidFile) {
+function Stop-Port([int]$Port, [string]$Name, [string]$PidFile, [string]$Role) {
     $listeners = @(Get-ListenerPids $Port)
     $recorded = Read-PidFile $PidFile
     $targets = @()
@@ -118,7 +143,7 @@ function Stop-Port([int]$Port, [string]$Name, [string]$PidFile) {
     }
     $stopped = $false
     foreach ($procId in ($targets | Sort-Object -Unique)) {
-        if (-not (Test-AodinkProcess $procId)) {
+        if (-not (Test-AodinkProcess $procId $Role)) {
             Write-Host "[$Name] refusing to stop pid $procId on port ${Port}: not an Aodink process"
             continue
         }
@@ -130,7 +155,7 @@ function Stop-Port([int]$Port, [string]$Name, [string]$PidFile) {
     if (-not (Wait-Closed $Port 15)) {
         $left = @(Get-ListenerPids $Port)
         foreach ($procId in $left) {
-            if (-not (Test-AodinkProcess $procId)) {
+            if (-not (Test-AodinkProcess $procId $Role)) {
                 Write-Host "[$Name] refusing to stop pid $procId on port ${Port}: not an Aodink process"
                 continue
             }
@@ -143,25 +168,45 @@ function Stop-Port([int]$Port, [string]$Name, [string]$PidFile) {
     }
 }
 
+if ($VerifyPid -gt 0) {
+    if (Test-AodinkProcess $VerifyPid $VerifyRole) { Write-Output 'AODINK_PROCESS'; exit 0 }
+    Write-Output 'NOT_AODINK_PROCESS'
+    exit 1
+}
+
 # 4) Frontend
-Stop-Port $FrontendPort 'web' (Join-Path $Root 'frontend.pid')
+Stop-Port $FrontendPort 'web' (Join-Path $Root 'frontend.pid') 'web'
 
 # 3) Backend
-Stop-Port $BackendPort 'backend' (Join-Path $Root 'backend.pid')
+Stop-Port $BackendPort 'backend' (Join-Path $Root 'backend.pid') 'backend'
 
-# 2) Redis: graceful shutdown when the password is known, fallback to the listener
+# 2) Redis: confirm every listener on the port belongs to this Aodink install
+# before asking it to shut down; fall back to the guarded listener stop.
 if (Test-Listening $RedisPort) {
-    $redisCli = Join-Path $Root 'redis\redis-cli.exe'
-    $stopArgs = @('-h', '127.0.0.1', '-p', "$RedisPort")
-    if ($DotEnv.ContainsKey('REDIS_PASSWORD') -and $DotEnv['REDIS_PASSWORD']) {
-        $stopArgs += @('-a', $DotEnv['REDIS_PASSWORD'], '--no-auth-warning')
+    $redisPids = @(Get-ListenerPids $RedisPort)
+    $redisOwned = $redisPids.Count -gt 0
+    foreach ($procId in $redisPids) {
+        if (-not (Test-AodinkProcess $procId 'redis')) {
+            Write-Host "[redis] refusing to stop pid $procId on port ${RedisPort}: not an Aodink process"
+            $redisOwned = $false
+        }
     }
-    $stopArgs += @('shutdown', 'nosave')
-    & $redisCli @stopArgs 2>$null | Out-Null
-    if (Wait-Closed $RedisPort 10) {
-        Write-Host '[redis] stopped'
+    if (-not $redisOwned) {
+        Write-Host "[redis] FAILED: port $RedisPort is held by a process outside $Root"
+        $script:failed = $true
     } else {
-        Stop-Port $RedisPort 'redis' (Join-Path $Root 'redis.pid')
+        $redisCli = Join-Path $Root 'redis\redis-cli.exe'
+        $stopArgs = @('-h', '127.0.0.1', '-p', "$RedisPort")
+        if ($DotEnv.ContainsKey('REDIS_PASSWORD') -and $DotEnv['REDIS_PASSWORD']) {
+            $stopArgs += @('-a', $DotEnv['REDIS_PASSWORD'], '--no-auth-warning')
+        }
+        $stopArgs += @('shutdown', 'nosave')
+        & $redisCli @stopArgs 2>$null | Out-Null
+        if (Wait-Closed $RedisPort 10) {
+            Write-Host '[redis] stopped'
+        } else {
+            Stop-Port $RedisPort 'redis' (Join-Path $Root 'redis.pid') 'redis'
+        }
     }
 } else {
     Write-Host "[redis] not running on port $RedisPort"
