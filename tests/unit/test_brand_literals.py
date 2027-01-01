@@ -152,6 +152,10 @@ KEEPS: dict[str, tuple[tuple[str, ...], str]] = {
         ("LangAlpha",),
         "the default author where nothing told the script the product's name",
     ),
+    "src/packs/finance/plugins/futu_opend/plugin.json": (
+        ('"name": "LangAlpha",',),
+        "the Futu plugin's author, a fixed vendor string in its manifest",
+    ),
 }
 
 #: Literals not yet read from the product, each waiting on the owner: a plugin's

@@ -11,6 +11,7 @@ import itertools
 import os
 import shutil
 import socket
+import sys
 import stat
 import time
 from pathlib import Path
@@ -19,6 +20,11 @@ import pytest
 
 from harness.core.sandbox.livefs_runtime import tree_runtime
 from tests.unit import roomy_disk
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="tree copies pin POSIX statvfs and symlink/mode semantics",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -249,7 +255,7 @@ def test_a_file_the_deadline_cuts_off_after_its_last_chunk_is_finished(tmp_path,
     assert _tree(dst) == _tree(src)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root reads what its owner cannot")
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permission modes")
 def test_what_its_owner_shut_itself_out_of_is_copied_and_shut_again(tmp_path):
     """A rename reads nothing, so a file and a folder of mode 000 move; the
     copy lets its owner in for the read and puts the modes back."""

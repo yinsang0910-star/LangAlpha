@@ -58,8 +58,13 @@ from harness.core.sandbox.providers._image_recipe import Copy, Run, image_recipe
 from harness.core.sandbox.toolset_runtime import converge as toolset_converge
 from harness.core.sandbox.toolset_runtime import units as toolset_units
 
+# Windows has no uid; the runtime's tests model one POSIX machine.
+def _uid() -> int:
+    return os.getuid() if hasattr(os, "getuid") else 0
+
+
 _ROOT = Path(__file__).resolve().parents[4]
-_DOCKERFILE = (_ROOT / "Dockerfile.sandbox").read_text()
+_DOCKERFILE = (_ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
 _SANDBOX_SRC = _ROOT / "src"
 
 TOKEN = "s3cret-token"
@@ -242,7 +247,7 @@ def engine(tmp_path, monkeypatch):
     binary.write_text("#!/bin/sh\n")
     binary.chmod(0o755)
     _use_host(monkeypatch, engine=str(binary), chrome=_chrome_stub(tmp_path))
-    monkeypatch.setattr(wrapper.os, "getuid", lambda: 1000)
+    monkeypatch.setattr(wrapper.os, "getuid", lambda: 1000, raising=False)
     monkeypatch.setattr(wrapper, "_OOM_SCORE", tmp_path / "oom_score_adj")
     monkeypatch.setattr(gate, "check", _admits(_STANDARD))
     monkeypatch.setattr(launch, "current", lambda: None)
@@ -714,7 +719,7 @@ def test_a_gate_that_fails_otherwise_costs_the_view_not_the_command(engine, monk
 def test_the_wrapper_keeps_chrome_from_raising_its_threads_when_run_as_root(
     engine, monkeypatch, uid, can_drop, dropped
 ):
-    monkeypatch.setattr(wrapper.os, "getuid", lambda: uid)
+    monkeypatch.setattr(wrapper.os, "getuid", lambda: uid, raising=False)
     monkeypatch.setattr(wrapper, "_can_drop_nice", lambda: can_drop)
     assert _run("get", "url") is None
     expected = [host.current().engine, "get", "url"]
@@ -723,6 +728,7 @@ def test_the_wrapper_keeps_chrome_from_raising_its_threads_when_run_as_root(
     assert engine["argv"] == expected
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the POSIX sh wrapper and python3")
 def test_the_uploaded_wrapper_runs_the_uploaded_runtime(tmp_path):
     """The wrapper on PATH finds the runtime from its own place, so lay both out
     as the upload does and run them under the machine's isolated Python."""
@@ -861,6 +867,7 @@ def test_a_take_landing_while_the_agent_reads_is_not_marked_seen(state):
         _check("act")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="asserts POSIX file mode bits")
 def test_the_hold_is_one_document_written_whole(state):
     hold.control("a", "take")
     stored = json.loads(protocol.state_file(hold._FILE).read_text())
@@ -1078,7 +1085,7 @@ def test_one_reading_of_the_processes_carries_each_parent_owner_and_command(tmp_
     _read_proc(monkeypatch, tmp_path)
     _fake_proc(tmp_path, 7, 3, ["python3", "-I", "x"])
     (tmp_path / "self").mkdir()
-    assert care.look().processes == (system.Process(7, 3, os.getuid(), ["python3", "-I", "x", ""], "/bin/sh"),)
+    assert care.look().processes == (system.Process(7, 3, _uid(), ["python3", "-I", "x", ""], "/bin/sh"),)
 
 
 def test_a_process_that_has_ended_is_not_one_of_the_machine_s(tmp_path, monkeypatch):
@@ -1657,10 +1664,10 @@ def test_every_command_finds_the_one_daemon_whatever_folder_it_asks_for(monkeypa
     the viewer never see."""
     env = _STANDARD.engine_env({"AGENT_BROWSER_SOCKET_DIR": "/tmp/other", "HOME": "/tmp/elsewhere"}, Host())
     assert env["AGENT_BROWSER_SOCKET_DIR"] == os.path.join(
-        launch.pwd.getpwuid(os.getuid()).pw_dir, ".agent-browser"
+        launch.pwd.getpwuid(_uid()).pw_dir, ".agent-browser"
     )
-    monkeypatch.setattr(launch.os, "getuid", lambda: 2**31 - 7)
-    assert _STANDARD.engine_env({}, Host())["AGENT_BROWSER_SOCKET_DIR"].endswith("/agent-browser")
+    monkeypatch.setattr(launch.os, "getuid", lambda: 2**31 - 7, raising=False)
+    assert _STANDARD.engine_env({}, Host())["AGENT_BROWSER_SOCKET_DIR"].replace(os.sep, "/").endswith("/agent-browser")
 
 
 def test_a_page_the_engine_could_not_reach_is_a_failure_and_a_slow_one_is_not(engine_runs, monkeypatch):
@@ -1846,7 +1853,7 @@ def test_only_a_legacy_bridge_of_this_runtime_is_retired(monkeypatch):
 
     def service(pid, *args, root=package):
         # Linux cmdline has a trailing NUL.
-        return system.Process(pid, 1, os.getuid(), ["python", "-I", root, *args, ""])
+        return system.Process(pid, 1, _uid(), ["python", "-I", root, *args, ""])
 
     seen = care.Look(Host(), (
         service(1, "serve"),
@@ -1903,6 +1910,7 @@ def test_a_daemon_up_already_is_left_alone_and_one_down_is_waited_for(tmp_path, 
     assert (spawned, looks) == ([["proxy"]], [0.0, 3.0])
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="asserts POSIX file mode bits")
 def test_a_state_file_is_replaced_whole_and_kept_private(tmp_path, monkeypatch):
     monkeypatch.setattr(protocol, "_STATE_ROOT", tmp_path)
     protocol.write_state("token", "one")
@@ -1939,6 +1947,7 @@ def test_dockerfile_installs_the_toolset_as_the_recipe_does():
     assert "chrome_for_testing/policies" not in _DOCKERFILE
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the POSIX toolset runtime that imports fcntl")
 def test_the_toolset_step_carries_a_runtime_that_runs(tmp_path):
     """The image runs the folder by its name, as a package, from the files the
     step copies and nothing else."""
@@ -1963,7 +1972,7 @@ def test_the_toolset_step_carries_a_runtime_that_runs(tmp_path):
 @pytest.mark.parametrize("kind", ["docker", "ssh"])
 def test_every_machine_is_sent_the_browser(kind):
     """A machine of the person's own sets the browser up with what is sent."""
-    names = {str(rel) for _, rel in _internal_package_files(_SANDBOX_SRC, provider_class(kind))}
+    names = {str(rel).replace(os.sep, "/") for _, rel in _internal_package_files(_SANDBOX_SRC, provider_class(kind))}
     assert any(name.endswith("agent-browser") for name in names)
     assert f"{protocol.PACKAGE_NAME}/install.py" in names
     # The engine fails every command when the config it is pointed at is missing.
@@ -3074,6 +3083,7 @@ def test_a_folder_taken_over_from_another_computer_starts_from_this_one_s_choice
     assert choices.held() == protocol.Choices("sharp", False, True, _EARLIER, _EARLIER, "c-new")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="models a Linux executable and procfs process names")
 def test_an_engine_upgrade_ends_what_the_old_engine_runs_before_removing_it(state, monkeypatch):
     """On Linux a process whose binary is gone reads as that path marked
     deleted, which no reading would know as the engine's to end."""
@@ -3550,6 +3560,7 @@ def test_a_browser_on_a_screen_of_its_own_runs_headed_off_the_desktop(state, mon
     assert window_env["DISPLAY"] == ":0"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="runs POSIX env and the xdg-settings shell script")
 def test_a_browser_on_a_screen_of_its_own_drops_links_for_apps(state, monkeypatch):
     """Headed Chrome asks before handing an app's link to the desktop, in a
     dialog no one on a screen of its own sees that holds every click on the
@@ -4352,7 +4363,7 @@ def test_every_navigation_says_what_it_names_and_has_a_handler():
 def test_the_watch_finds_the_browser_s_devtools_in_its_profile(state, tmp_path, monkeypatch):
     profile = tmp_path / f"{protocol.ENGINE_PROFILE_PREFIX}1"
     profile.mkdir()
-    browser = system.Process(10, 2, os.getuid(), [protocol.CHROME_BIN, f"--user-data-dir={profile}"])
+    browser = system.Process(10, 2, _uid(), [protocol.CHROME_BIN, f"--user-data-dir={profile}"])
     monkeypatch.setattr(care.Look, "live", lambda self: True)
     monkeypatch.setattr(care.Look, "browsers", lambda self, kept_only=False: [browser])
     seen = care.look()
@@ -4667,7 +4678,7 @@ def test_the_app_hears_how_many_tabs_were_closed_to_make_room(desktop):
 def test_a_record_not_of_the_app_s_shape_names_no_gate(desktop, record):
     desktop.listening.add(_GATE_PORT)
     path = desktop.helper / "browser-host"
-    path.write_text(record)
+    path.write_text(record, encoding="utf-8")
     path.chmod(0o600)
     # Refused as read: what ``found`` probes next, the pid and the port, would
     # also say no for some of these.
@@ -4675,6 +4686,7 @@ def test_a_record_not_of_the_app_s_shape_names_no_gate(desktop, record):
     assert desktop_host.found() is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="asserts POSIX file mode bits")
 def test_a_record_another_could_have_written_names_no_gate(desktop):
     url = desktop.up()
     record = desktop.helper / "browser-host"
@@ -5639,6 +5651,7 @@ def test_skip_playwright_forwarder_and_use_real_cached_chromium(tmp_path, monkey
     monkeypatch.setattr(install.sys, "platform", "linux")
     monkeypatch.setattr(install, "BROWSERS", ())
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "managed"))
     fake = tmp_path / "managed/chromium-1248/chrome-linux64/chrome"
     fake.parent.mkdir(parents=True)
@@ -5656,6 +5669,7 @@ def test_local_browser_download_verified_before_use(state, tmp_path, monkeypatch
     from harness.core.sandbox.browser_runtime import install
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     digest = hashlib.sha256(b"binary").hexdigest()
     release = install.EngineRelease("1", "https://invalid.example", digest)
     path = tmp_path / ".langalpha/downloads" / (digest + ".bin")

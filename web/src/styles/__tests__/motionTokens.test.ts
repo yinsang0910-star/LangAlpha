@@ -90,7 +90,7 @@ describe('motion tokens', () => {
   it('keeps durations and curves in tokens.css', () => {
     const offenders: string[] = [];
     for (const file of walk(SRC)) {
-      const rel = relative(SRC, file);
+      const rel = relative(SRC, file).replaceAll('\\', '/');
       if (DEFINES.has(rel)) continue;
       for (const v of motionViolations(readFileSync(file, 'utf8'))) offenders.push(`${rel}:${v}`);
     }

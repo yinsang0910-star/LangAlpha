@@ -19,7 +19,8 @@ import pytest
 from harness.core.sandbox import skill_sync
 
 pytestmark = pytest.mark.skipif(
-    os.geteuid() == 0, reason="root reads whatever the permission bits say"
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX permission bits",
 )
 
 

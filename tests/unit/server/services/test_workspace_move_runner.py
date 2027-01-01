@@ -9,6 +9,7 @@ dependencies; until then the row stays staged and the sweep tries again.
 import asyncio
 import json
 import subprocess
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,6 +29,8 @@ from src.server.services.persistence.sync_result import BackupIncomplete
 from src.server.services.persistence.transfer import SYNC_MARKER_NAME
 from src.server.services.workspace_move import MoveNoRoom, move_error, move_from_row
 from tests.unit.restored_overlay import archive, python3_on_path
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="runs POSIX sh move scripts")
 
 _MOVE = "src.server.services.computer_manager._move"
 MOVE_ID = "66666666-6666-4666-8666-666666666666"

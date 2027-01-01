@@ -27,6 +27,7 @@ from src.server.database.drive import reads
 from src.server.database.drive import texts as rows
 from src.server.database.drive.records import Content, DriveError, Entry, Space, VersionText
 from src.server.database.drive.texts import Extract
+from src.server.services.async_process import spawn
 from src.server.services.drive import extract_child
 from src.server.services.drive.content_bytes import holding, read_range
 from src.server.services.drive.extract_child import STATUSES, Status
@@ -122,7 +123,7 @@ async def _run_child(kind: Kind, data: bytes) -> tuple[Status, str | None, bool]
     """``(status, text, truncated)`` of one file, read in a child process
     bounded in memory and time. A child killed at its deadline, or one that
     dies without an answer, is ``failed``, which is tried again later."""
-    proc = await asyncio.create_subprocess_exec(
+    proc = await spawn(
         sys.executable,
         "-P",
         _CHILD,

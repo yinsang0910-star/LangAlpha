@@ -11,6 +11,9 @@ import streamSource from './frameScripts/stream.js?raw';
  * with its arguments. Only what follows goes into the document.
  */
 function program(source: string, name: string): string {
+  // `?raw` keeps the checkout's line endings; a document is built with \n on
+  // every platform, and its locked fixture holds that form.
+  source = source.replaceAll('\r\n', '\n');
   const at = source.search(/^\(function/m);
   if (at < 0) throw new Error(`frameScripts/${name}.js has no program`);
   const code = source.slice(at).replace(/\n$/, '');

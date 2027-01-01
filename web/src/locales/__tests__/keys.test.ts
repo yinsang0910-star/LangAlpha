@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { packFolders, REPO_PACK_ROOTS } from '../../../scripts/vite-plugins/packRoots';
 import enUSMain from '../en-US.json';
 import i18n from '@/i18n';
@@ -340,7 +340,8 @@ function catalogFolders(): string[] {
 }
 
 /** A folder as the cases name it: under src/ without that prefix, otherwise from web/. */
-const shownFolder = (dir: string) => relative(dir.startsWith(`${SRC_DIR}/`) || dir === SRC_DIR ? SRC_DIR : REPO_ROOT, dir);
+const shownFolder = (dir: string) =>
+  relative(dir === SRC_DIR || dir.startsWith(`${SRC_DIR}${sep}`) ? SRC_DIR : REPO_ROOT, dir).replaceAll('\\', '/');
 
 describe('zh-CN covers en-US in every catalog file', () => {
   const folders = catalogFolders();

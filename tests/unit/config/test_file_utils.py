@@ -14,6 +14,7 @@ Covers:
 
 import logging
 import os
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -81,6 +82,7 @@ class TestGetDefaultConfigDir:
 
     def test_it_is_langalpha_in_the_home_config_folder(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
         assert get_default_config_dir() == tmp_path / ".config" / "langalpha"
 
@@ -90,6 +92,7 @@ class TestGetDefaultConfigDir:
 
     def test_a_relative_xdg_config_home_is_ignored(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
         assert get_default_config_dir() == tmp_path / ".config" / "langalpha"
 
@@ -122,6 +125,7 @@ class TestGetConfigSearchPaths:
     ):
         """``~/.ptc-agent`` is the folder of earlier releases, read after."""
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
         monkeypatch.delenv(CONFIG_FILE_ENV, raising=False)
         folders = {"config": tmp_path / ".config" / "langalpha", "ptc-agent": tmp_path / ".ptc-agent"}
@@ -187,7 +191,7 @@ class TestFindConfigFile:
             find_config_file(AGENT_CONFIG_FILE, [tmp_path], env_var=CONFIG_FILE_ENV)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root searches any folder")
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX folder permissions")
 def test_a_config_home_that_cannot_be_searched_is_left_out(monkeypatch, tmp_path):
     """On Python 3.13 a probe under it raises rather than finding nothing."""
     locked = tmp_path / "xdg"

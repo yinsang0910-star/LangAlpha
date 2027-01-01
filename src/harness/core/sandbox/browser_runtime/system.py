@@ -51,6 +51,11 @@ _KERN_ARGMAX = 8
 _KERN_PROCARGS2 = 49
 
 
+def _uid() -> int:
+    """This user's id; Windows has none, and files there carry st_uid 0."""
+    return os.getuid() if hasattr(os, "getuid") else 0
+
+
 @dataclass(frozen=True)
 class Process:
     """``exe`` is the file the process runs, read only for this user's own,
@@ -73,7 +78,7 @@ def processes(wanted: Callable[[str], bool] | None = None) -> list[Process]:
 
 def _linux_processes() -> list[Process]:
     found = []
-    me = os.getuid()
+    me = _uid()
     try:
         entries = [entry for entry in _PROC.iterdir() if entry.name.isdigit()]
     except OSError:
@@ -128,7 +133,7 @@ def _mac_processes(wanted: Callable[[str], bool] | None) -> list[Process]:
     # Room for processes that start between the two calls.
     pids = (ctypes.c_int * (count + 256))()
     count = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
-    me = os.getuid()
+    me = _uid()
     info = ctypes.create_string_buffer(_BSDINFO_SIZE)
     path = ctypes.create_string_buffer(_PATH_MAX)
     arguments = None

@@ -14,10 +14,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = REPO_ROOT / "src" / "harness"
+# The checkout's own source first: an editable install may point elsewhere.
+_SOURCE_PATH = os.pathsep.join([str(REPO_ROOT / "src"), str(REPO_ROOT)])
 
 
 def _run(script: str, cwd: Path = REPO_ROOT) -> dict:
-    env = {**os.environ, "PYTHON_DOTENV_DISABLED": "1", "PYTHONPATH": str(REPO_ROOT)}
+    env = {**os.environ, "PYTHON_DOTENV_DISABLED": "1", "PYTHONPATH": _SOURCE_PATH}
     done = subprocess.run(
         [sys.executable, "-W", "always::DeprecationWarning", "-c", script],
         cwd=cwd,
@@ -174,7 +176,7 @@ def test_a_module_runs_with_dash_m_under_the_old_name():
         "mounts": [],
         "denied": [],
     }
-    env = {**os.environ, "PYTHON_DOTENV_DISABLED": "1", "PYTHONPATH": str(REPO_ROOT)}
+    env = {**os.environ, "PYTHON_DOTENV_DISABLED": "1", "PYTHONPATH": _SOURCE_PATH}
     done = subprocess.run(
         [sys.executable, "-m", "ptc_agent.core.sandbox.glob_runtime", json.dumps(args)],
         cwd=REPO_ROOT,

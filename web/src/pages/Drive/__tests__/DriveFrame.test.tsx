@@ -75,7 +75,7 @@ describe('an HTML file\'s page in the Drive', () => {
 
   // jsdom applies no stylesheet, so the ground is pinned on the rules themselves.
   it('paints nothing until the page has loaded, then takes the bridged frame\'s ground, never paper of its own', () => {
-    const css = readFileSync(resolve(__dirname, '../Drive.css'), 'utf8');
+    const css = readFileSync(resolve(__dirname, '../Drive.css'), 'utf8').replaceAll('\r\n', '\n');
     const own = css.split('\n').filter((line) => line.includes('.drive-html-page'));
     expect(own).toContain('.drive-html-page:not(.is-shown) { background-color: transparent; }');
     // Paper under a page the bridge has set light text on for the dark theme reads as white on white.

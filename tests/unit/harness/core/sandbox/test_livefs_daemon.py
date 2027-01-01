@@ -47,6 +47,11 @@ from harness.core.sandbox.livefs_runtime.protocol import (
 from tests.unit import roomy_disk
 from tests.unit.restored_overlay import archive, refuse_here
 
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the livefs daemon is a POSIX FUSE/procfs service (root, statvfs, symlink modes)",
+)
+
 NOTES = "user/memory/notes.md"
 PREFS = "user/profile/prefs.json"
 
@@ -794,7 +799,7 @@ def test_a_folder_changed_where_the_delete_failed_is_set_aside_not_deleted(
     assert os.readlink(memory) == f"{box.mount}/workspaces/a/memory"
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root enters a folder shut to its owner as it is")
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permission modes")
 def test_a_delete_cut_short_in_a_folder_shut_to_its_owner_is_not_copied_again(
     box, monkeypatch
 ):

@@ -170,7 +170,7 @@ def _source_digest(parts: tuple[AgentPart, ...]) -> str:
 
 @functools.cache
 def _config() -> dict[str, Any]:
-    return yaml.safe_load((_PROMPTS / "config" / "prompts.yaml").read_text()) or {}
+    return yaml.safe_load((_PROMPTS / "config" / "prompts.yaml").read_text(encoding="utf-8")) or {}
 
 
 def prompt_version() -> int:

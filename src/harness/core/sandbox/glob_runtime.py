@@ -145,6 +145,10 @@ def find(
     globs each word a brace expands to, and a file several of them find is
     listed once. Their walks share each folder's listing.
     """
+    if os.sep != "/":
+        # The walk splits paths on "/", as glob patterns spell them; a
+        # Windows search root uses "\" and would hide every match.
+        search_path = search_path.replace(os.sep, "/").rstrip("/") or "/"
     patterns = list(dict.fromkeys(agent_glob_pattern(p) for p in expand_braces(pattern)))
     listings: dict[str, list[os.DirEntry]] | None = {} if len(patterns) > 1 else None
     # Two patterns can spell one file two ways, as `{a.md,./a.md}` does, so
@@ -155,7 +159,7 @@ def find(
             each, search_path, excluded_dirs, history_children, mounts, listings, denied
         ):
             files.setdefault(os.path.normpath(path), path)
-    return sorted(files.values(), key=_mtime, reverse=True)
+    return sorted((os.path.normpath(p) for p in files.values()), key=_mtime, reverse=True)
 
 
 def _mtime(path: str) -> float:
@@ -277,7 +281,11 @@ def _find(
         return True
 
     candidates: Iterable[str]
-    full = os.path.join(search_path, pattern)
+    full = (
+        f"{search_path.rstrip('/')}/{pattern}"
+        if os.sep != "/"
+        else os.path.join(search_path, pattern)
+    )
     segments = full.split("/")
     rooted = 0 if os.path.isabs(pattern) else len(search_path.rstrip("/").split("/"))
     first = next((i for i in range(rooted, len(segments)) if _magic(segments[i])), None)

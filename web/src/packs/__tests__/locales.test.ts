@@ -14,6 +14,8 @@ import { packs } from '../../../scripts/vite-plugins/packs';
  */
 
 const SRC = path.resolve(__dirname, '../..');
+/** The root as Vite spells module ids and watcher paths: forward slashes. */
+const VITE_SRC = vitePath(SRC);
 const MAIN = fs.realpathSync(path.join(SRC, 'locales/en-US.json'));
 const FINANCE = ['customDashboard', 'dashboard', 'marketView', 'orders'];
 const MOVED = ['dashboard', 'marketView'];
@@ -68,15 +70,15 @@ describe('a build with finance', () => {
   it('loads finance’s namespaces from its own folder', () => {
     const code = loadLocales(plugin);
     for (const ns of FINANCE) {
-      expect(code).toContain(`"${ns}": { "en-US": () => import("${SRC}/packs/finance/locales/${ns}/en-US.json")`);
+      expect(code).toContain(`"${ns}": { "en-US": () => import("${VITE_SRC}/packs/finance/locales/${ns}/en-US.json")`);
     }
   });
 
   it('adds finance’s keys after base’s, and watches the fragments', () => {
     const merged = transform(plugin, MAIN);
     expect(merged?.watched).toEqual([
-      path.join(SRC, 'packs/finance/locales/+translation/en-US.json'),
-      path.join(SRC, 'packs/finance/locales/=translation/en-US.json'),
+      vitePath(path.join(SRC, 'packs/finance/locales/+translation/en-US.json')),
+      vitePath(path.join(SRC, 'packs/finance/locales/=translation/en-US.json')),
     ]);
     const keys = Object.keys(sidebarOf(merged!.code));
     expect(keys.slice(-MOVED.length)).toEqual(MOVED);
@@ -90,7 +92,7 @@ describe('the strings finance rewords', () => {
     const palette = (code: string) => (JSON.parse(code) as { palette: Record<string, string> }).palette;
     const finance = transform(packs(SRC, ['finance']), PALETTE);
     expect(palette(finance!.code).placeholder).toBe('Search threads, files, tickers, settings, or ask anything');
-    expect(finance?.watched).toContain(path.join(SRC, 'packs/finance/locales/=commandPalette/en-US.json'));
+    expect(finance?.watched).toContain(vitePath(path.join(SRC, 'packs/finance/locales/=commandPalette/en-US.json')));
     expect(transform(packs(SRC, []), PALETTE)).toBeNull();
     expect(palette(fs.readFileSync(PALETTE, 'utf8')).placeholder).toBe('Search threads, files, settings, or ask anything');
   });

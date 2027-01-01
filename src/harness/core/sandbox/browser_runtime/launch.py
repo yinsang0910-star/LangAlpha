@@ -95,6 +95,11 @@ _ENGINE_ENV = {
 APP_LINKS = Path(__file__).with_name("app_links")
 
 
+def _uid() -> int:
+    """This user's id; Windows has none, and files there carry st_uid 0."""
+    return os.getuid() if hasattr(os, "getuid") else 0
+
+
 @dataclass(frozen=True)
 class Launch:
     """The user agent, empty for the engine's own, the live view's quality,
@@ -344,7 +349,7 @@ def daemon_dir(h: Host) -> str:
     if h.own:
         return _own_daemon_dir()
     try:
-        return os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".agent-browser")
+        return os.path.join(pwd.getpwuid(_uid()).pw_dir, ".agent-browser")
     except KeyError:
         return os.path.join(tempfile.gettempdir(), "agent-browser")
 
@@ -369,6 +374,8 @@ def _own_daemon_dir() -> str:
     # In a temporary folder others write to, only one that is this user's,
     # and a folder, is used.
     found = os.lstat(short)
-    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid() or found.st_mode & 0o077:
+    # Windows has no uid and no meaningful directory mode bits.
+    owned = not hasattr(os, "getuid") or (found.st_uid == _uid() and not found.st_mode & 0o077)
+    if not stat.S_ISDIR(found.st_mode) or not owned:
         raise OSError(f"{short} is not this user's own folder")
     return str(short)

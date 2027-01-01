@@ -12,6 +12,7 @@ Covers:
 """
 
 import os
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -403,7 +404,7 @@ class TestSkillsConfig:
         found = [d for d in dirs if (d / "memo" / "SKILL.md").exists()]
         assert found[-1] == folders[wins]
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root searches any folder")
+    @pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX folder permissions")
     def test_a_skills_folder_that_cannot_be_searched_is_left_out(self, tmp_path):
         """Skill sync probes every folder listed, and on Python 3.13 a probe
         under an unsearchable config home raises."""

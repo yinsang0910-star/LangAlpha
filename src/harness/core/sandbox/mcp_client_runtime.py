@@ -1132,21 +1132,33 @@ class _StartupTimeout(RuntimeError):
     """The server never started reading, so a restart would only wait again."""
 
 
+# Windows has no SIGKILL and no process groups to signal; a child there is
+# killed directly instead.
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+_SIGTERM = signal.SIGTERM
+
+
 def _signal_group(proc: subprocess.Popen, sig: int) -> None:
     """Signal the server's whole process group. The direct child is often a
     launcher (uv run, uvx, npx), and signalling only that orphans the real
     server, which then holds its memory until the computer stops."""
-    try:
-        os.killpg(proc.pid, sig)
-    except OSError:
+    if hasattr(os, "killpg"):
         try:
-            proc.send_signal(sig)
+            os.killpg(proc.pid, sig)
+            return
         except OSError:
             pass
+    try:
+        if sig == _SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
 
 
 def _kill_server(server_name: str, proc: subprocess.Popen) -> None:
-    _signal_group(proc, signal.SIGKILL)
+    _signal_group(proc, _SIGKILL)
     # EOF for anything that left the group: our write end is the only one left.
     try:
         proc.stdin.close()
@@ -1900,7 +1912,8 @@ def _close_data_client() -> None:
         held.pop("client").close()
 
 
-os.register_at_fork(after_in_child=_forget_data_client_after_fork)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_data_client_after_fork)
 atexit.register(_close_data_client)
 
 
@@ -3081,7 +3094,7 @@ def cleanup_mcp_servers():
     in-process fallback spawned.
     """
     for server_name, proc in list(_server_processes.items()):
-        _signal_group(proc, signal.SIGTERM)
+        _signal_group(proc, _SIGTERM)
         try:
             proc.wait(timeout=5)
         except (OSError, subprocess.SubprocessError) as e:
@@ -3090,7 +3103,7 @@ def cleanup_mcp_servers():
             print(f"Error cleaning up MCP server {server_name}: {e}", file=sys.stderr)  # noqa: T201
         # A launcher can exit on SIGTERM and leave what it started, so the
         # group gets SIGKILL either way.
-        _signal_group(proc, signal.SIGKILL)
+        _signal_group(proc, _SIGKILL)
     _server_processes.clear()
     _PROTO.clear()
 

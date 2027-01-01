@@ -18,12 +18,12 @@ ROOT = Path(__file__).resolve().parents[4]
 GUIDE = (
     ROOT / "plugins/langalpha_deliverables/skills/chart-layout/references/layouts.md"
 )
-EXAMPLE = json.loads(GUIDE.read_text().split("```json\n")[1].split("```")[0])
+EXAMPLE = json.loads(GUIDE.read_text(encoding="utf-8").split("```json\n")[1].split("```")[0])
 
 
 def test_agent_example_and_picker_presets_are_publishable():
     presets = ROOT / "web/src/packs/finance/marketLayouts"
-    for item in [EXAMPLE, *(json.loads(p.read_text()) for p in presets.glob("*.json"))]:
+    for item in [EXAMPLE, *(json.loads(p.read_text(encoding="utf-8")) for p in presets.glob("*.json"))]:
         assert layouts.Layout.model_validate(item).model_dump(exclude_none=True) == item
 
 

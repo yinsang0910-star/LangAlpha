@@ -8,9 +8,16 @@ Provides:
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import os
+import sys
 from unittest.mock import patch
+
+# psycopg's async mode refuses the ProactorEventLoop Windows picks by default;
+# the server and migrations/env.py choose the selector loop for the same reason.
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 import pytest
 import pytest_asyncio
