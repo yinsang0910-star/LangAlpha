@@ -7,8 +7,7 @@ bars and snapshots from the local Futu OpenD (``FUTU_OPEND_HOST``, default
 127.0.0.1), runs ``src.server.services.autopilot.sync_cycle`` and prints the
 run, order states and skipped intents. Orders are only sent when the policy
 assets allow them and ``--dry-run`` is not set; ``trd_env`` and ``order_type``
-come from the config (required, no default; REAL only when the config says so
-and ``FUTU_TRADE_UNLOCK_PASSWORD_MD5`` is set in the environment).
+come from the config. Only verified simulation accounts can receive orders.
 
 Every live (non ``--dry-run``) ``--once``/``--loop`` round first reconciles
 all non-terminal orders of the owner against broker order history
@@ -31,19 +30,16 @@ for per-order confirmation add a global ``require_approval`` policy asset
 Autopilot evaluates with action ``order.place`` and context keys ``account``
 and ``tool=place_order``.
 
-Every cycle (and every loop iteration) opens and closes its own DB pool and
-catches its own errors, so a transient database or OpenD outage never stops
-the loop.
+The process shares one pool and reports failures separately for each config.
 
 Windows scheduling / Windows 任务计划程序与开机自启:
 1. Task Scheduler (任务计划程序) preferred for ``--once``: create task
    "AodinkAutopilot", trigger "Daily" -> repeat every 5 minutes (or "At
    startup"), action "Start a program":
      Program:   C:\\path\\to\\repo\\.venv\\Scripts\\python.exe
-     Arguments: scripts\\ops\\aodink_autopilot.py --owner-id <user_id> --once
+     Arguments: scripts\\ops\\aodink_autopilot.py --owner-id <user_id> --once --trigger scheduled
      Start in:  C:\\path\\to\\repo
-   Put DB_* and FUTU_OPEND_HOST (and FUTU_TRADE_UNLOCK_PASSWORD_MD5 only for
-   REAL) in a wrapper .cmd (``set DB_HOST=... && python ...``) or in the
+   Put DB_* and FUTU_OPEND_HOST in a wrapper .cmd (``set DB_HOST=... && python ...``) or in the
    task's user environment; do not paste secrets into the task arguments.
    Enable "Run task as soon as possible after a scheduled start is missed" and
    "If the task fails, restart every 1 minute" in the task settings.
@@ -63,7 +59,7 @@ import argparse
 import asyncio
 import sys
 from collections.abc import Mapping, Sequence
-from datetime import date, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +68,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from mcp_servers.futu_opend.adapter import (  # noqa: E402
     FutuAdapterError,
+    is_option,
     FutuOpenD,
     OpenDConfig,
 )
@@ -98,6 +95,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--owner-id", required=True, help="owner user id (explicit for operators)"
+    )
+    parser.add_argument(
+        "--trigger", choices=("cli", "scheduled", "manual"), default="cli"
     )
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--once", action="store_true", help="run one cycle and exit")
@@ -185,57 +185,68 @@ async def _run_cycle(
     owner_id: str,
     *,
     place: bool,
+    trigger: str = "cli",
+    reconciliation=None,
     adapter: Any | None = None,
     config: dict[str, Any] | None = None,
     history_cache: dict[tuple[str, str, str], list[Any]] | None = None,
 ) -> dict[str, Any]:
-    from src.server.services import autopilot as service
+    from src.server.services import autopilot as service, ledger
 
     async def call() -> dict[str, Any]:
         cfg = config if config is not None else await service.load_config(owner_id)
-        as_of = date.today()
+        now = datetime.now(UTC)
         if not cfg["enabled"]:
             return await service.sync_cycle(
                 owner_id,
                 snapshots=[],
                 bars_by_code={},
-                as_of=as_of,
+                as_of=now,
                 config=cfg,
                 place=place,
-                trigger="cli",
+                trigger=trigger,
+                reconciliation=reconciliation,
             )
         api = adapter or FutuOpenD(OpenDConfig.from_env())
         symbols = list(cfg["symbols"])
+        zone = ledger.exchange_zone(ledger.order_market({"code": symbols[0]}))
+        as_of = now.astimezone(zone).date()
         account_data: dict[str, Any] = {}
         if place:
             account_id = int(cfg["account_id"])
-            markets = dict.fromkeys(code.split(".", 1)[0].upper() for code in symbols)
+            markets = dict.fromkeys(
+                ledger.order_market({"code": code}, code.split(".", 1)[0].upper())
+                for code in symbols
+            )
             order_history = getattr(api, "order_history", None)
-            lookback = (as_of - timedelta(days=service.RECONCILE_LOOKBACK_DAYS)).isoformat()
+            lookback = (
+                as_of - timedelta(days=service.RECONCILE_LOOKBACK_DAYS)
+            ).isoformat()
             broker_rows: list[Any] = []
             position_rows: list[Any] = []
             for market in markets:
-                broker_rows.extend(
-                    await asyncio.to_thread(
-                        api.orders,
-                        account_id,
-                        cfg["trd_env"],
-                        market,
-                        refresh_cache=True,
+                # A scheduled round already reconciled every open order, including other accounts.
+                if reconciliation is None:
+                    broker_rows.extend(
+                        await asyncio.to_thread(
+                            api.orders,
+                            account_id,
+                            cfg["trd_env"],
+                            market,
+                            refresh_cache=True,
+                        )
                     )
-                )
-                # order_list_query only covers the current trading day; after
-                # a day roll a recently submitted order must be read from
-                # order history so its terminal state can be applied.
-                if callable(order_history):
-                    key = (str(account_id), str(cfg["trd_env"]), str(market))
-                    rows = (
-                        history_cache.get(key)
-                        if history_cache is not None
-                        else None
-                    )
-                    if rows is None:
-                        try:
+                    # order_list_query only covers the current trading day; after
+                    # a day roll a recently submitted order must be read from
+                    # order history so its terminal state can be applied.
+                    if callable(order_history):
+                        key = (str(account_id), str(cfg["trd_env"]), str(market))
+                        rows = (
+                            history_cache.get(key)
+                            if history_cache is not None
+                            else None
+                        )
+                        if rows is None:
                             fetched = await asyncio.to_thread(
                                 order_history,
                                 account_id,
@@ -244,18 +255,16 @@ async def _run_cycle(
                                 start=lookback,
                                 end=as_of.isoformat(),
                             )
-                        except Exception:
-                            fetched = None
-                        rows = (
-                            [row for row in fetched if isinstance(row, Mapping)]
-                            if isinstance(fetched, (list, tuple))
-                            else []
-                        )
-                        if history_cache is not None and isinstance(
-                            fetched, (list, tuple)
-                        ):
-                            history_cache[key] = rows
-                    broker_rows.extend(rows)
+                            rows = (
+                                [row for row in fetched if isinstance(row, Mapping)]
+                                if isinstance(fetched, (list, tuple))
+                                else []
+                            )
+                            if history_cache is not None and isinstance(
+                                fetched, (list, tuple)
+                            ):
+                                history_cache[key] = rows
+                        broker_rows.extend(rows)
                 position_rows.extend(
                     await asyncio.to_thread(
                         api.positions,
@@ -265,14 +274,9 @@ async def _run_cycle(
                         refresh_cache=True,
                     )
                 )
-            merged: dict[str, Any] = {}
-            for row in broker_rows:
-                if isinstance(row, dict):
-                    merged[str(row.get("order_id") or id(row))] = row
-            account_data = {
-                "broker_orders": list(merged.values()),
-                "positions": position_rows,
-            }
+            account_data = {"positions": position_rows}
+            if reconciliation is None:
+                account_data["broker_orders"] = broker_rows
             # Account holdings may include codes outside config.symbols; include
             # them in market data so rotation can exit those positions too.
             for row in position_rows:
@@ -281,18 +285,39 @@ async def _run_cycle(
                 code = str(row.get("code") or "").strip().upper()
                 if code and code not in symbols:
                     symbols.append(code)
-        snapshots = await asyncio.to_thread(fetch_snapshots, symbols, api)
+        # The common stock projection drops broker contract sizes.
+        if any(is_option(code) for code in symbols):
+            raw = await asyncio.to_thread(api.market_snapshot, symbols)
+            received = datetime.now(UTC)
+            snapshots = []
+            for row in raw:
+                if not row.get("code"):
+                    continue
+                market = ledger.order_market(row)
+                stamp = row.get("as_of") or row.get("update_time")
+                observed = ledger._dt(stamp, market) if stamp else received
+                snapshots.append(
+                    {
+                        **row,
+                        "market": market,
+                        "as_of": observed.isoformat() if observed else None,
+                    }
+                )
+        else:
+            snapshots = await asyncio.to_thread(fetch_snapshots, symbols, api)
+        decision_at = datetime.now(zone)
         bars = await asyncio.to_thread(
-            fetch_daily_bars, symbols, cfg["days"], api, as_of=as_of
+            fetch_daily_bars, symbols, cfg["days"], api, as_of=decision_at
         )
         return await service.sync_cycle(
             owner_id,
             snapshots=snapshots,
             bars_by_code=bars,
-            as_of=as_of,
+            as_of=decision_at,
             config=cfg,
             place=place,
-            trigger="cli",
+            trigger=trigger,
+            reconciliation=reconciliation,
             adapter=api,
             **account_data,
         )
@@ -305,13 +330,19 @@ async def _reconcile_open_orders(
     *,
     adapter: Any | None = None,
     history_cache: dict[tuple[str, str, str], list[Any]] | None = None,
+    configs=None,
+    summary=None,
 ) -> list[dict[str, Any]]:
     from src.server.services import autopilot as service
 
     api = adapter or FutuOpenD(OpenDConfig.from_env())
     return await _with_pool(
         lambda: service.reconcile_open_orders(
-            owner_id, adapter=api, history_cache=history_cache
+            owner_id,
+            adapter=api,
+            history_cache=history_cache,
+            configs=configs,
+            summary=summary,
         )
     )
 
@@ -323,23 +354,34 @@ async def _load_configs(owner_id: str) -> tuple[list[dict[str, Any]], list[str]]
 
 
 async def _run_cycles(
-    owner_id: str, *, place: bool, adapter: Any | None = None
+    owner_id: str, *, place: bool, adapter: Any | None = None, trigger: str = "cli"
 ) -> list[dict[str, Any]]:
     """Reconcile open orders (live rounds only), then one cycle per valid config."""
     api = adapter or FutuOpenD(OpenDConfig.from_env())
     history_cache: dict[tuple[str, str, str], list[Any]] = {}
+    try:
+        configs, errors = await _load_configs(owner_id)
+    except AutopilotError:
+        if place:
+            await _reconcile_open_orders(owner_id, adapter=api, configs=[])
+        raise
+    summary = []
     if place:
         try:
             await _reconcile_open_orders(
-                owner_id, adapter=api, history_cache=history_cache
+                owner_id,
+                adapter=api,
+                history_cache=history_cache,
+                configs=configs,
+                summary=summary,
             )
         except Exception as exc:  # reconciliation must never block the cycles
+            summary = None
             print(
                 f"reconcile failed: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
                 flush=True,
             )
-    configs, errors = await _load_configs(owner_id)
     for error in errors:
         print(f"skipped invalid config: {error}", file=sys.stderr, flush=True)
     results: list[dict[str, Any]] = []
@@ -350,6 +392,15 @@ async def _run_cycles(
                 place=place,
                 adapter=api,
                 config=cfg,
+                trigger=trigger,
+                reconciliation=None
+                if summary is None
+                else [
+                    r
+                    for r in summary
+                    if r.get("account_id") == cfg["account_id"]
+                    and r.get("trd_env") == cfg.get("trd_env")
+                ],
                 history_cache=history_cache,
             )
         except Exception as exc:  # one failing config must not stop the others
@@ -399,14 +450,18 @@ async def run(args: argparse.Namespace, adapter: Any | None = None) -> int:
         return 0
     place = not args.dry_run
     if args.once:
-        results = await _run_cycles(args.owner_id, place=place, adapter=adapter)
+        results = await _run_cycles(
+            args.owner_id, place=place, adapter=adapter, trigger=args.trigger
+        )
         done = bool(results) and all(
             (result.get("run") or {}).get("status") == "done" for result in results
         )
         return 0 if done else 1
     while True:
         try:
-            await _run_cycles(args.owner_id, place=place, adapter=adapter)
+            await _run_cycles(
+                args.owner_id, place=place, adapter=adapter, trigger=args.trigger
+            )
         except Exception as exc:  # one bad cycle must not stop the loop
             print(
                 f"cycle failed: {type(exc).__name__}: {exc}",

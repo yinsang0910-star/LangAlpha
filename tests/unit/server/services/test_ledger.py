@@ -395,7 +395,12 @@ async def test_load_recon_policy_reads_active_private_assets(monkeypatch):
     active = AsyncMock(return_value=[newest, older])
     monkeypatch.setattr("src.server.services.private_assets.active_policies", active)
 
+    record = AsyncMock()
+    monkeypatch.setattr("src.server.services.private_assets.record_usage", record)
     policy = await service.load_recon_policy(OWNER, as_of=NOW)
+    record.assert_awaited_once_with(
+        OWNER, "a-new", version_no=2, used_by="ledger:recon"
+    )
 
     assert policy == {
         "snapshot_abs_tolerance": Decimal("2.5"),
@@ -680,8 +685,9 @@ async def test_sync_upserts_accounts_orders_and_is_idempotent():
     markets = {c[3] for c in adapter.calls if c[0] == "positions"}
     assert markets == {"US", "HK"}
     history_call = [c for c in adapter.calls if c[0] == "order_history"][0]
-    assert history_call[4] == "2026-11-30"
-    assert history_call[5] == "2026-12-30"
+    # 02:00 UTC is still the previous trading date in New York.
+    assert history_call[4] == "2026-11-29"
+    assert history_call[5] == "2026-12-29"
 
 
 @pytest.mark.asyncio
@@ -1003,7 +1009,7 @@ async def test_ledger_routes_read_service_data_scoped_to_owner(api_app, monkeypa
     ) as client:
         assert (await client.get("/api/v1/ledger/accounts")).json()["accounts"][0][
             "acc_id"
-        ] == 90000001
+        ] == "90000001"
         snap_body = (
             await client.get(
                 "/api/v1/ledger/accounts/90000001/snapshot?trd_env=SIMULATE"
@@ -1098,3 +1104,39 @@ async def test_snapshot_and_positions_are_404_when_account_has_no_snapshot(
         assert (
             await client.get("/api/v1/ledger/accounts/42/positions")
         ).status_code == 404
+
+
+def test_exchange_time_and_large_account_id():
+    from src.server.models.ledger import OrderOut
+
+    for code, hour in [("HK.00700", 2), ("US.AAPL", 15)]:
+        row = service.normalize_order(
+            1,
+            "REAL",
+            {"code": code, "order_id": "B", "updated_time": "2026-12-30 10:00:00"},
+            NOW,
+        )
+        assert row["updated_at"] == NOW.replace(hour=hour)
+    model = OrderOut(acc_id=123456789012345679, trd_env="REAL", **row)
+    assert model.model_dump(mode="json")["acc_id"] == "123456789012345679"
+
+
+@pytest.mark.asyncio
+async def test_failed_market_keeps_last_success_with_original_time():
+    db = FakeDb()
+    key = (42, "SIMULATE")
+    api = FakeAdapter([acc(*key, ["HK", "US"])], {key: funds(5, 5, 10)})
+    api.positions = lambda *a, **kw: [pos(a[2] + ".A", 1, 5)]
+    await service.sync_ledger(OWNER, api, now=NOW, db_module=db, policy={})
+
+    def partial(account, env, market, **kwargs):
+        if market == "HK":
+            raise OSError("offline")
+        return []
+
+    api.positions = partial
+    result = await service.sync_ledger(
+        OWNER, api, now=NOW + timedelta(days=1), db_module=db, policy={}
+    )
+    rows = await db.list_snapshot_positions(OWNER, result["accounts"][0]["snapshot_id"])
+    assert [(r["code"], r["as_of"]) for r in rows] == [("HK.A", NOW)]

@@ -1,9 +1,7 @@
 """Futu OpenD adapter: one thin, faithful wrapper over the local OpenD SDK.
 
 The adapter owns only engineering contracts -- typed inputs, timeouts, error
-classification and idempotency-key passthrough. It holds no trading rules:
-whether a real order may be placed, who may place it and what limits apply
-belong to the caller's governance layer.
+classification, simulation-only writes and idempotency-key passthrough.
 
 Known SDK quirks handled here:
 - ``futu`` logs to stdout at import/connect time, so a stdio MCP server must
@@ -25,6 +23,7 @@ import importlib
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -52,6 +51,8 @@ class OpenDConfig:
     login_backoff_base: float = _DEFAULT_BACKOFF_BASE
     #: MD5 of the trade password; never logged, echoed or shown in repr.
     unlock_password_md5: str | None = field(default=None, repr=False)
+
+    allow_real_writes: bool = False
 
     @classmethod
     def from_env(cls) -> OpenDConfig:
@@ -98,14 +99,57 @@ class FutuAdapterError(Exception):
         }
 
 
+def require_write_env(
+    account_id: Any, trd_env: str, *, allow_real: bool = False
+) -> None:
+    if (
+        (trd_env != "SIMULATE" and not (allow_real is True and trd_env == "REAL"))
+        or not str(account_id).isdecimal()
+        or int(account_id) <= 0
+    ):
+        raise FutuAdapterError(
+            "forbidden", "writes require an explicit verified SIMULATE account"
+        )
+
+
+def verify_write_account(
+    account_id: Any, trd_env: str, accounts, *, allow_real: bool = False
+) -> None:
+    require_write_env(account_id, trd_env, allow_real=allow_real)
+    if {
+        a.get("trd_env") for a in accounts if str(a.get("acc_id")) == str(account_id)
+    } != {trd_env}:
+        raise FutuAdapterError("forbidden", "cannot verify SIMULATE account with OpenD")
+
+
+def is_option(code: str) -> bool:
+    return bool(
+        re.fullmatch(
+            r"(?:(?:US|HK)\.)?[A-Z0-9]+\d{6}[CP]\d+(?:\.\d+)?(?:\.(?:US|HK))?",
+            code.upper(),
+        )
+    )
+
+
 # --- price ticks -----------------------------------------------------------
+
+
+def contract_multiplier(code: str, multiplier=None) -> float:
+    if not is_option(code):
+        return 1
+    if multiplier in (None, "N/A", "", 0):
+        return 100
+    value = float(multiplier)
+    if not math.isfinite(value) or value <= 0:
+        raise FutuAdapterError("invalid_argument", "invalid option multiplier")
+    return value
 
 
 def tick_size(market: str, price: float) -> Decimal | None:
     """Smallest price increment for ``market`` at ``price``, or None if unknown.
 
     US equities trade in cents. HK equities follow the HKEX spread table
-    (lower bound inclusive, upper bound exclusive); other markets pass through.
+    (effective 2026-08-03, upper bound inclusive); other markets pass through.
     """
     m = (market or "").upper()
     if m == "US":
@@ -115,9 +159,9 @@ def tick_size(market: str, price: float) -> Decimal | None:
     p = Decimal(str(price))
     for upper, tick in (
         (Decimal("0.25"), Decimal("0.001")),
-        (Decimal("0.5"), Decimal("0.005")),
-        (Decimal("10"), Decimal("0.01")),
-        (Decimal("20"), Decimal("0.02")),
+        (Decimal("10"), Decimal("0.005")),
+        (Decimal("20"), Decimal("0.01")),
+        (Decimal("50"), Decimal("0.02")),
         (Decimal("100"), Decimal("0.05")),
         (Decimal("200"), Decimal("0.1")),
         (Decimal("500"), Decimal("0.2")),
@@ -125,15 +169,17 @@ def tick_size(market: str, price: float) -> Decimal | None:
         (Decimal("2000"), Decimal("1")),
         (Decimal("5000"), Decimal("2")),
     ):
-        if p < upper:
+        if p <= upper:
             return tick
     return Decimal("5")
 
 
-def round_price(market: str, price: float) -> float:
+def round_price(market: str, price: float, *, code: str = "") -> float:
     """Round ``price`` to the market's tick, half up. Unknown markets unchanged."""
     if price is None:
         return price
+    if market.upper() == "HK" and is_option(code):
+        return float(price)
     tick = tick_size(market, float(price))
     if tick is None:
         return float(price)
@@ -333,8 +379,8 @@ def _records(data: Any) -> list[dict[str, Any]]:
 
 
 def _market_of(code: str, fallback: str | None = None) -> str | None:
-    prefix = code.split(".", 1)[0] if "." in code else None
-    return prefix or fallback
+    prefix, _, suffix = code.partition(".")
+    return suffix if suffix in ("US", "HK") else (prefix if suffix else fallback)
 
 
 class FutuOpenD:
@@ -394,6 +440,7 @@ class FutuOpenD:
         *,
         read_only: bool = True,
         auto_unlock: bool = True,
+        write_account: tuple[int, str] | None = None,
     ) -> list[dict[str, Any]]:
         futu = self._futu()
         attempts = self.config.login_retries if read_only else 0
@@ -407,6 +454,12 @@ class FutuOpenD:
                     security_firm="N/A",
                 )
                 try:
+                    if write_account is not None:
+                        verify_write_account(
+                            *write_account,
+                            self._settle(ctx.get_acc_list()),
+                            allow_real=self.config.allow_real_writes,
+                        )
                     # OpenD keeps unlock state per connection, so unlock inside
                     # the same context the call runs on. Writes only: a bad
                     # password must not break read queries.
@@ -524,9 +577,9 @@ class FutuOpenD:
 
         The MD5 comes from the argument or ``FUTU_TRADE_UNLOCK_PASSWORD_MD5``;
         it is never echoed, logged or put into an error. OpenD keeps unlock
-        state per connection, so each write (place/modify/cancel) unlocks its
-        own context automatically when the config carries the MD5; read calls
-        never unlock and never fail because the password is wrong.
+        state per connection. Only authorized writes with ``trd_env == "REAL"``
+        and a configured MD5 use ``auto_unlock``. SIMULATE writes and reads
+        never unlock automatically.
         """
         md5 = (password_md5 or self.config.unlock_password_md5 or "").strip()
         if not md5:
@@ -649,6 +702,18 @@ class FutuOpenD:
                 start=start,
                 end=end,
                 trd_env=str(trd_env),
+                acc_id=self._int(account_id, "account_id"),
+            ),
+        )
+
+    def order_fees(
+        self, account_id: int, trd_env: str, market: str, order_ids: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        return self._trade_call(
+            market,
+            lambda ctx: ctx.order_fee_query(
+                order_id_list=list(order_ids),
+                trd_env=trd_env,
                 acc_id=self._int(account_id, "account_id"),
             ),
         )
@@ -920,7 +985,7 @@ class FutuOpenD:
         fill_outside_rth: bool = False,
         session: str = "N/A",
     ) -> dict[str, Any]:
-        """Place one order. ``trd_env`` is passed through verbatim.
+        """Place one order. The account must match the requested environment.
 
         An ``idempotency_key`` is written to Futu's ``remark`` field unchanged
         (the field is the only caller-controlled string OpenD keeps with an
@@ -935,9 +1000,12 @@ class FutuOpenD:
         try:
             self._require(code, "code")
             self._require(trd_side, "trd_side")
+            require_write_env(
+                account_id, trd_env, allow_real=self.config.allow_real_writes
+            )
             requested_price = float(price) if price is not None else 0.0
             effective_market = _market_of(code, market) or market
-            rounded_price = round_price(effective_market, requested_price)
+            rounded_price = round_price(effective_market, requested_price, code=code)
             order_remark = idempotency_key if idempotency_key is not None else remark
             if idempotency_key:
                 existing = [
@@ -974,6 +1042,8 @@ class FutuOpenD:
                     session=str(session),
                 ),
                 read_only=False,
+                write_account=(account_id, trd_env),
+                auto_unlock=trd_env == "REAL",
             )
             return {
                 "orders": rows,
@@ -999,8 +1069,23 @@ class FutuOpenD:
     ) -> dict[str, Any]:
         try:
             self._require(order_id, "order_id")
+            require_write_env(
+                account_id, trd_env, allow_real=self.config.allow_real_writes
+            )
             requested_price = float(price) if price is not None else 0.0
-            rounded_price = round_price(market.upper(), requested_price)
+            code = ""
+            if market.upper() == "HK" and requested_price and op != "CANCEL":
+                orders = self.orders(account_id, trd_env, market, order_id=order_id)
+                code = next(
+                    (
+                        str(r["code"])
+                        for r in orders
+                        if str(r.get("order_id")) == str(order_id) and r.get("code")
+                    ),
+                    "",
+                )
+                self._require(code, "order code")
+            rounded_price = round_price(market, requested_price, code=code)
             rows = self._trade_call(
                 market,
                 lambda ctx: ctx.modify_order(
@@ -1012,6 +1097,8 @@ class FutuOpenD:
                     acc_id=self._int(account_id, "account_id"),
                 ),
                 read_only=False,
+                write_account=(account_id, trd_env),
+                auto_unlock=trd_env == "REAL",
             )
             return {
                 "orders": rows,

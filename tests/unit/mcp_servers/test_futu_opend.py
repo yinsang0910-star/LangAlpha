@@ -36,6 +36,19 @@ def make_fake_futu(responses: dict[str, Any] | None = None):
     taking the method kwargs.
     """
     responses = dict(responses or {})
+    responses.setdefault(
+        "get_acc_list",
+        (
+            0,
+            FakeDF(
+                [
+                    {"acc_id": 1, "trd_env": "SIMULATE"},
+                    {"acc_id": 90000001, "trd_env": "SIMULATE"},
+                    {"acc_id": 7, "trd_env": "REAL"},
+                ]
+            ),
+        ),
+    )
     calls: list[tuple[str, str, dict[str, Any]]] = []
     closed: list[str] = []
 
@@ -107,9 +120,11 @@ def test_us_price_rounds_to_cent():
     ("price", "tick"),
     [
         (0.1, 0.001),
-        (0.25, 0.005),
-        (2.5, 0.01),
-        (10.0, 0.02),
+        (0.25, 0.001),
+        (2.5, 0.005),
+        (10.0, 0.005),
+        (20, 0.01),
+        (24.12, 0.02),
         (55.0, 0.05),
         (150.0, 0.1),
         (300.0, 0.2),
@@ -124,7 +139,7 @@ def test_hk_tick_table(price, tick):
 
 
 def test_hk_rounding_uses_the_band_tick():
-    assert round_price("HK", 12.345) == 12.34  # 0.02 band
+    assert round_price("HK", 12.345) == 12.35  # 0.01 band
     assert round_price("HK", 150.04) == 150.0  # 0.1 band
     assert round_price("HK", 0.1234) == 0.123  # 0.001 band
 
@@ -334,7 +349,7 @@ def test_write_timeout_is_outcome_unknown_and_never_retried():
     api, sleeps = client(fake, timeout_seconds=0.03, login_retries=3)
     with pytest.raises(FutuAdapterError) as err:
         api.place_order(
-            90000001, "REAL", "US", code="US.AAPL", trd_side="BUY", qty=1, price=1
+            90000001, "SIMULATE", "US", code="US.AAPL", trd_side="BUY", qty=1, price=1
         )
     assert (err.value.code, err.value.retryable) == ("outcome_unknown", False)
     assert sleeps == []
@@ -346,7 +361,7 @@ def test_write_connection_error_is_outcome_unknown_not_retryable():
     fake, calls, _ = make_fake_futu({"modify_order": (-1, "Connection lost")})
     api, sleeps = client(fake, login_retries=3)
     with pytest.raises(FutuAdapterError) as err:
-        api.modify_order(90000001, "REAL", "US", order_id="1", qty=1, price=10)
+        api.modify_order(90000001, "SIMULATE", "US", order_id="1", qty=1, price=10)
     assert (err.value.code, err.value.retryable) == ("outcome_unknown", False)
     assert sleeps == []
     assert [c[0] for c in calls].count("modify_order") == 1
@@ -356,7 +371,7 @@ def test_cancel_timeout_is_outcome_unknown_not_retryable():
     fake, calls, _ = make_fake_futu({"modify_order": (-1, "Abnormal event timeout")})
     api, sleeps = client(fake, login_retries=3)
     with pytest.raises(FutuAdapterError) as err:
-        api.cancel_order(90000001, "REAL", "US", order_id="1", idempotency_key="k")
+        api.cancel_order(90000001, "SIMULATE", "US", order_id="1", idempotency_key="k")
     assert (err.value.code, err.value.retryable) == ("outcome_unknown", False)
     assert sleeps == []
     assert [c[0] for c in calls].count("modify_order") == 1
@@ -435,11 +450,11 @@ def test_place_order_rounds_price_passes_env_and_forwards_idempotency_key():
     assert call["acc_id"] == 90000001
 
 
-def test_place_order_passes_real_env_verbatim_without_policy():
+def test_place_order_real_requires_explicit_deployment_override():
     fake, calls, _ = make_fake_futu({"place_order": (0, FakeDF([{"order_id": "1"}]))})
-    api, _ = client(fake)
+    api, _ = client(fake, allow_real_writes=True)
     api.place_order(
-        1, "REAL", "HK", code="HK.00700", trd_side="SELL", qty=100, price=300.04
+        7, "REAL", "HK", code="HK.00700", trd_side="SELL", qty=100, price=300.04
     )
     call = [c for c in calls if c[0] == "place_order"][0][2]
     assert call["trd_env"] == "REAL"
@@ -778,11 +793,13 @@ def test_place_order_auto_unlocks_when_password_configured():
             "place_order": (0, FakeDF([{"order_id": "1"}])),
         }
     )
-    api, _ = client(fake, unlock_password_md5=_MD5)
+    api, _ = client(fake, allow_real_writes=True, unlock_password_md5=_MD5)
     result = api.place_order(
         7, "REAL", "US", code="US.AAPL", trd_side="BUY", qty=1, price=10.0
     )
-    names = [c[0] for c in calls if c[1] == "trade" and c[0] != "init"]
+    names = [
+        c[0] for c in calls if c[1] == "trade" and c[0] not in {"init", "get_acc_list"}
+    ]
     assert names == ["unlock_trade", "place_order"]
     unlock = [c for c in calls if c[0] == "unlock_trade"][0][2]
     assert unlock == {"password_md5": _MD5, "is_unlock": True}
@@ -792,17 +809,17 @@ def test_place_order_auto_unlocks_when_password_configured():
 
 def test_no_password_skips_unlock_and_does_not_block_real():
     fake, calls, _ = make_fake_futu({"place_order": (0, FakeDF([{"order_id": "1"}]))})
-    api, _ = client(fake)
+    api, _ = client(fake, allow_real_writes=True)
     api.place_order(7, "REAL", "US", code="US.AAPL", trd_side="BUY", qty=1, price=10.0)
     assert not [c for c in calls if c[0] == "unlock_trade"]
-    assert [c[0] for c in calls if c[1] == "trade" and c[0] != "init"] == [
-        "place_order"
-    ]
+    assert [
+        c[0] for c in calls if c[1] == "trade" and c[0] not in {"init", "get_acc_list"}
+    ] == ["place_order"]
 
 
 def test_trade_locked_error_is_classified_and_actionable():
     fake, _, _ = make_fake_futu({"place_order": (-1, "交易未解锁，请先解锁")})
-    api, _ = client(fake)
+    api, _ = client(fake, allow_real_writes=True)
     with pytest.raises(FutuAdapterError) as err:
         api.place_order(
             7, "REAL", "US", code="US.AAPL", trd_side="BUY", qty=1, price=10.0
@@ -814,12 +831,12 @@ def test_trade_locked_error_is_classified_and_actionable():
 
 def test_unlock_trade_uses_explicit_or_config_md5_and_never_leaks():
     fake, calls, _ = make_fake_futu({"unlock_trade": (0, None)})
-    api, _ = client(fake)
+    api, _ = client(fake, allow_real_writes=True)
     assert api.unlock_trade(_MD5) == {"unlocked": True}
     assert calls[-1][0] == "unlock_trade"
     assert calls[-1][2] == {"password_md5": _MD5, "is_unlock": True}
 
-    api2, _ = client(fake, unlock_password_md5=_MD5)
+    api2, _ = client(fake, allow_real_writes=True, unlock_password_md5=_MD5)
     assert api2.unlock_trade(is_unlock=False) == {"unlocked": False}
     assert calls[-1][2] == {"password_md5": _MD5, "is_unlock": False}
 
@@ -831,7 +848,7 @@ def test_unlock_trade_uses_explicit_or_config_md5_and_never_leaks():
 
 def test_unlock_failure_is_classified_without_leaking_md5():
     fake, _, _ = make_fake_futu({"unlock_trade": (-1, "解锁失败：密码错误")})
-    api, _ = client(fake, unlock_password_md5=_MD5)
+    api, _ = client(fake, allow_real_writes=True, unlock_password_md5=_MD5)
     with pytest.raises(FutuAdapterError) as err:
         api.unlock_trade()
     assert err.value.code == "trade_locked"
@@ -851,7 +868,7 @@ def test_read_call_does_not_unlock_and_is_not_blocked_by_bad_password():
             "get_acc_list": (0, FakeDF([{"acc_id": 1}])),
         }
     )
-    api, _ = client(fake, unlock_password_md5=_MD5)
+    api, _ = client(fake, allow_real_writes=True, unlock_password_md5=_MD5)
     assert api.list_accounts() == [{"acc_id": 1}]
     assert not [c for c in calls if c[0] == "unlock_trade"]
 
@@ -863,10 +880,60 @@ def test_write_stops_when_auto_unlock_fails():
             "place_order": (0, FakeDF([{"order_id": "1"}])),
         }
     )
-    api, _ = client(fake, unlock_password_md5=_MD5)
+    api, _ = client(fake, allow_real_writes=True, unlock_password_md5=_MD5)
     with pytest.raises(FutuAdapterError) as err:
         api.place_order(
             7, "REAL", "US", code="US.AAPL", trd_side="BUY", qty=1, price=10.0
         )
     assert err.value.code == "trade_locked"
     assert not [c for c in calls if c[0] == "place_order"]
+
+
+@pytest.mark.parametrize("env", ["REAL", "SIMULATE", ""])
+def test_only_verified_simulation_writes_reach_sdk(env):
+    fake, calls, _ = make_fake_futu(
+        {"get_acc_list": (0, FakeDF([{"acc_id": 42, "trd_env": "REAL"}]))}
+    )
+    api, _ = client(fake, unlock_password_md5=_MD5)
+    for fn, args in [
+        (api.place_order, dict(code="HK.03988", qty=1, trd_side="BUY")),
+        (api.modify_order, dict(order_id="1")),
+        (api.cancel_order, dict(order_id="1")),
+    ]:
+        with pytest.raises(FutuAdapterError, match="SIMULATE"):
+            fn(42, env, "HK", **args)
+    assert not {c[0] for c in calls} & {"place_order", "modify_order", "unlock_trade"}
+
+
+def test_hk_equity_and_option_do_not_share_spreads():
+    assert round_price("HK", 6.155) == 6.155
+    assert round_price("HK", 24.12) == 24.12
+    assert round_price("HK", 24.11, code="HK.TCH270108C300000") == 24.11
+
+
+def test_fee_query_uses_the_named_account_and_order_list():
+    fake, calls, _ = make_fake_futu(
+        {"order_fee_query": (0, FakeDF([{"order_id": "11", "fee_amount": 0}]))}
+    )
+    api, _ = client(fake)
+    assert api.order_fees(7, "SIMULATE", "US", ["11"])[0]["fee_amount"] == 0
+    assert calls[-1][2] == {"order_id_list": ["11"], "acc_id": 7, "trd_env": "SIMULATE"}
+
+
+@pytest.mark.parametrize(
+    "tool", ["futu_place_order", "futu_modify_order", "futu_cancel_order"]
+)
+def test_loopback_rejects_live_requests_before_constructing_client(monkeypatch, tool):
+    from mcp_servers.futu_opend import server
+    from src.server.futu_opend_adapter.server import _simulation_only
+
+    monkeypatch.setattr(
+        server, "_client", lambda: pytest.fail("client must not be constructed")
+    )
+    kwargs = (
+        {"code": "HK.03988", "trd_side": "BUY", "qty": 1}
+        if tool == "futu_place_order"
+        else {"order_id": "1"}
+    )
+    response = _simulation_only(getattr(server, tool))(7, "REAL", "HK", **kwargs)
+    assert not response["ok"] and response["error"]["code"] == "forbidden"

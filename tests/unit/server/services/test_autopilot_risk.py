@@ -612,7 +612,8 @@ def _filled_buy(db, symbol: str, at: datetime, side: str = "BUY") -> None:
         "paper_recorded_at": None,
         "paper_skipped_at": None,
         "created_at": at,
-        "updated_at": at,
+        "updated_at": datetime(2026, 1, 6, tzinfo=UTC),
+        "filled_at": at,
         "decided_at": at,
         "submitted_at": at,
     }
@@ -693,3 +694,51 @@ async def test_cycle_daily_drawdown_with_halt_all_also_stops_sells(env, monkeypa
         item["symbol"] == "BBB.US" and "halt_all" in item["reason"]
         for item in result["summary"]["skipped_intents"]
     )
+
+
+def test_holding_age_uses_exchange_dates():
+    outcome = risk.evaluate(
+        config={"max_holding_days": 1},
+        positions=[
+            {
+                "code": "US.AAPL",
+                "qty": 1,
+                "opened_at": datetime(2026, 12, 30, 23, tzinfo=UTC),
+            }
+        ],
+        snapshots=[],
+        as_of=datetime(2026, 12, 31, 2, tzinfo=UTC),
+    )
+    assert not outcome["exits"]
+
+
+@pytest.mark.asyncio
+async def test_config_stop_without_limits_and_none_opened_at_fallback(env, monkeypatch):
+    _mock_rotation(monkeypatch, [{"action": "hold", "code": "AAA.US"}])
+    _filled_buy(env["db"], "AAA.US", datetime(2025, 12, 1, tzinfo=UTC))
+    result = await service.sync_cycle(
+        OWNER,
+        snapshots=[snapshot("AAA.US", last_price=8)],
+        bars_by_code={},
+        as_of=AS_OF,
+        config={**CONFIG, "risk": {"stop_pct": 0.05}},
+        adapter=FakeAdapter(),
+        positions=[_held()],
+        position_entries={"AAA.US": {"opened_at": None}},
+        risk_config={"max_holding_days": 30},
+    )
+    reasons = result["summary"]["risk"]["exits"][0]["reasons"]
+    assert len(reasons) == 2 and result["orders"][0]["side"] == "SELL"
+
+
+def test_drawdown_ignores_later_points_on_same_trading_day():
+    outcome = risk.evaluate(
+        config={"max_drawdown_pct": 0.1},
+        snapshots=[{"code": "US.AAPL"}],
+        as_of=datetime(2026, 12, 30, 18, tzinfo=UTC),
+        equity_series=[
+            {"date": datetime(2026, 12, 30, 16, tzinfo=UTC), "equity": 100},
+            {"date": datetime(2026, 12, 30, 19, tzinfo=UTC), "equity": 50},
+        ],
+    )
+    assert outcome["block_opens"] == []

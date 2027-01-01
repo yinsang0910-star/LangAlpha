@@ -6,19 +6,19 @@ by ``owner_id``; another owner's trial answers ``PaperTrialForbidden`` and a
 missing one ``PaperTrialNotFound``.
 
 Accounting / 口径:
-- ``net_return`` of a closed trade is ``net_pnl / (entry_price * qty)`` where
+- ``net_return`` of a closed trade is ``net_pnl / (entry_price * qty * multiplier)`` where
   ``net_pnl`` is the directional price PnL minus **all** fees (opening fees
   stored on the position plus closing fees passed to ``record_close``).
 - ``summary.total_return`` compounds the closed-trade ``net_return`` series.
 - ``summary.max_drawdown`` is the peak-to-trough drawdown of that compounded
   equity curve as a positive fraction.
 - ``summary.expectancy`` is the mean net PnL in currency per closed trade
-  (``entry_price * qty * net_return``); ``mean_net_return`` is the mean
+  (``entry_price * qty * multiplier * net_return``); ``mean_net_return`` is the mean
   fractional return.
 - ``paper_position.fees`` is the opening fee. Closing fees are recorded only on
   the appended ``paper_trade``, whose ``fees`` is the round-trip total; the
   position's ``net_return`` and the trade's ``net_return`` both include both.
-- ``fees`` must carry a ``fee_source`` whenever it is non-zero: ``actual``
+- Opening fees, including zero, require a source. Sources are ``actual``
   (broker fill), ``estimated`` (published fee schedule) or ``paper``
   (simulated). A round-trip trade whose open/close legs differ in source is
   stored as ``mixed``. No writer invents a zero fee; a writer that knows the
@@ -47,6 +47,8 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+
+from mcp_servers.futu_opend.adapter import contract_multiplier
 
 STATES = ("running", "stopped", "completed")
 SIDES = ("long", "short")
@@ -185,6 +187,7 @@ async def create_trial(
     data: Mapping[str, Any],
     *,
     db_module: Any | None = None,
+    conn=None,
 ) -> dict[str, Any]:
     """Create a running paper trial, optionally linked to a strategy trial."""
     db = db_module or _db()
@@ -223,15 +226,18 @@ async def create_trial(
         account_id=account_id,
         strategy_trial_id=link,
         started_at=now,
+        conn=conn,
     )
 
 
-async def _require_trial(db: Any, owner_id: str, trial_id: Any) -> dict[str, Any]:
+async def _require_trial(
+    db: Any, owner_id: str, trial_id: Any, *, conn=None
+) -> dict[str, Any]:
     tid = _uuid_or_not_found(trial_id)
-    row = await db.get_trial(owner_id, tid)
+    row = await db.get_trial(owner_id, tid, conn=conn)
     if row is not None:
         return row
-    owner = await db.trial_owner(tid)
+    owner = await db.trial_owner(tid, conn=conn)
     if owner is not None and owner != owner_id:
         raise PaperTrialForbidden()
     raise PaperTrialNotFound()
@@ -279,6 +285,9 @@ def compute_summary(
         notional = float(trade.get("entry_price") or 0.0) * float(
             trade.get("qty") or 0.0
         )
+        notional *= contract_multiplier(
+            str(trade.get("symbol") or ""), trade.get("multiplier")
+        )
         pnls.append(notional * net_return)
     return {
         "closed_count": closed_count,
@@ -296,11 +305,13 @@ async def latest_trial_by_template(
     template: str,
     *,
     state: str | None = None,
+    account_id: str | None = None,
     db_module: Any | None = None,
+    conn=None,
 ) -> dict[str, Any] | None:
     """Newest owner-scoped trial with this template (optionally one state)."""
     return await (db_module or _db()).latest_trial_by_template(
-        owner_id, template, state=state
+        owner_id, template, state=state, account_id=account_id, conn=conn
     )
 
 
@@ -360,10 +371,11 @@ async def record_open(
     data: Mapping[str, Any],
     *,
     db_module: Any | None = None,
+    conn=None,
 ) -> dict[str, Any]:
     """Open one simulated position in a running owner-scoped trial."""
     db = db_module or _db()
-    trial = await _require_trial(db, owner_id, trial_id)
+    trial = await _require_trial(db, owner_id, trial_id, conn=conn)
     if trial["state"] != "running":
         raise PaperTrialInvalid("paper trial is not running")
     if not isinstance(data, Mapping):
@@ -373,10 +385,13 @@ async def record_open(
     side = _normalize_side(data.get("side"))
     qty = _number(data.get("qty"), "qty", positive=True)
     entry_price = _number(data.get("entry_price"), "entry_price", positive=True)
-    fees = _number(data.get("fees", 0.0), "fees", non_negative=True)
+    fees = _number(data.get("fees"), "fees", non_negative=True)
     fee_source = _fee_source(data.get("fee_source"))
-    if fees > 0 and fee_source is None:
-        raise PaperTrialInvalid("fee_source is required when fees > 0")
+    if fee_source is None:
+        raise PaperTrialInvalid("fee_source is required")
+    multiplier = data.get("multiplier")
+    if multiplier is not None:
+        multiplier = _number(multiplier, "multiplier", positive=True)
     stop_price = data.get("stop_price")
     if stop_price is not None:
         stop_price = _number(stop_price, "stop_price", positive=True)
@@ -395,6 +410,7 @@ async def record_open(
         market=market,
         side=side,
         qty=qty,
+        multiplier=contract_multiplier(symbol, multiplier),
         entry_price=entry_price,
         entry_time=entry_time,
         stop_price=stop_price,
@@ -402,6 +418,7 @@ async def record_open(
         fees=fees,
         fee_source=fee_source,
         at=now,
+        conn=conn,
     )
     if row is None:
         raise PaperTrialNotFound()
@@ -415,14 +432,15 @@ async def record_close(
     data: Mapping[str, Any],
     *,
     db_module: Any | None = None,
+    conn=None,
 ) -> dict[str, Any]:
     """Close one open position, append a paper_trade and return that trade."""
     db = db_module or _db()
-    trial = await _require_trial(db, owner_id, trial_id)
+    trial = await _require_trial(db, owner_id, trial_id, conn=conn)
     if trial["state"] != "running":
         raise PaperTrialInvalid("paper trial is not running")
     pid = _uuid_or_not_found(position_id, "Position not found")
-    position = await db.get_position(owner_id, trial["id"], pid)
+    position = await db.get_position(owner_id, trial["id"], pid, conn=conn)
     if position is None:
         raise PaperTrialNotFound("Position not found")
     if position["status"] != "open":
@@ -445,12 +463,22 @@ async def record_close(
     side = position["side"]
     entry = _decimal(position["entry_price"])
     exit_ = _decimal(exit_price)
-    qty = _decimal(position["qty"])
-    open_fees = _decimal(position["fees"] or 0)
+    available = _decimal(position["qty"])
+    qty = (
+        available
+        if data.get("qty") is None
+        else _decimal(_number(data["qty"], "qty", positive=True))
+    )
+    if qty > available:
+        raise PaperTrialInvalid("qty exceeds open position")
+    multiplier = _decimal(
+        contract_multiplier(position["symbol"], position.get("multiplier"))
+    )
+    open_fees = _decimal(position["fees"] or 0) * qty / available
     total_fees = open_fees + _decimal(close_fees)
     gross = (exit_ - entry) * qty if side == "long" else (entry - exit_) * qty
-    net_pnl = gross - total_fees
-    notional = entry * qty
+    net_pnl = gross * multiplier - total_fees
+    notional = entry * qty * multiplier
     if notional <= 0:
         raise PaperTrialInvalid("position entry value must be > 0")
     net_return = float(net_pnl / notional)
@@ -463,6 +491,9 @@ async def record_close(
         owner_id,
         trial["id"],
         pid,
+        qty=qty,
+        expected_qty=available,
+        multiplier=multiplier,
         exit_price=exit_price,
         exit_time=exit_time,
         fees=float(total_fees),
@@ -471,6 +502,7 @@ async def record_close(
         holding_days=holding_days,
         note=note.strip(),
         at=now,
+        conn=conn,
     )
     if result is None:
         raise PaperTrialInvalid("position is not open")

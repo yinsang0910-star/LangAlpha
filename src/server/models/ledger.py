@@ -5,11 +5,42 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_serializer
 
 
-class AccountOut(BaseModel):
+class LedgerRow(BaseModel):
     acc_id: int
+
+    @field_serializer("raw", "detail", check_fields=False)
+    def serialize_raw(self, row):
+        return _account_ids(row)
+
+    @field_serializer("acc_id")
+    def serialize_account(self, value: int) -> str:
+        return str(value)
+
+
+def _account_ids(row):
+    if isinstance(row, dict):
+        return {
+            key: str(value)
+            if key in ("acc_id", "account_id") and value is not None
+            else value
+            for key, value in row.items()
+        }
+    return row
+
+
+class SyncRows(BaseModel):
+    accounts: list[Any] = []
+    errors: list[Any] = []
+
+    @field_serializer("accounts", "errors")
+    def serialize_ids(self, rows):
+        return [_account_ids(row) for row in rows]
+
+
+class AccountOut(LedgerRow):
     trd_env: str
     acc_type: str | None = None
     markets: list[str] = []
@@ -23,10 +54,9 @@ class AccountListOut(BaseModel):
     accounts: list[AccountOut]
 
 
-class SnapshotOut(BaseModel):
+class SnapshotOut(LedgerRow):
     snapshot_id: int
     run_id: int | None = None
-    acc_id: int
     trd_env: str
     observed_at: datetime
     cash: float | None = None
@@ -36,10 +66,9 @@ class SnapshotOut(BaseModel):
     raw: dict[str, Any] = {}
 
 
-class PositionOut(BaseModel):
+class PositionOut(LedgerRow):
     position_id: int
     snapshot_id: int
-    acc_id: int
     trd_env: str
     code: str
     qty: float
@@ -57,8 +86,7 @@ class PositionListOut(BaseModel):
     positions: list[PositionOut]
 
 
-class OrderOut(BaseModel):
-    acc_id: int
+class OrderOut(LedgerRow):
     trd_env: str
     order_id: str
     code: str | None = None
@@ -81,24 +109,21 @@ class OrderListOut(BaseModel):
     orders: list[OrderOut]
 
 
-class SyncRunOut(BaseModel):
+class SyncRunOut(SyncRows):
     run_id: int
     started_at: datetime
     finished_at: datetime | None = None
     status: str
-    accounts: list[Any] = []
     counts: dict[str, Any] = {}
-    errors: list[Any] = []
 
 
 class SyncRunListOut(BaseModel):
     runs: list[SyncRunOut]
 
 
-class FindingOut(BaseModel):
+class FindingOut(LedgerRow):
     finding_id: int
     run_id: int
-    acc_id: int
     trd_env: str
     kind: str
     severity: str
@@ -110,9 +135,7 @@ class FindingListOut(BaseModel):
     findings: list[FindingOut]
 
 
-class SyncResultOut(BaseModel):
+class SyncResultOut(SyncRows):
     run_id: int
     status: str
     counts: dict[str, Any] = {}
-    errors: list[Any] = []
-    accounts: list[Any] = []

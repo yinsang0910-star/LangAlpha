@@ -26,11 +26,13 @@ class PaperPositionOpenIn(BaseModel):
     entry_time: datetime | None = None
     stop_price: float | None = Field(default=None, gt=0)
     new_risk: float | None = Field(default=None, ge=0)
-    fees: float = Field(default=0.0, ge=0)
-    fee_source: str | None = None
+    fees: float = Field(ge=0)
+    fee_source: str = Field(min_length=1)
+    multiplier: float | None = Field(default=None, gt=0)
 
 
 class PaperPositionCloseIn(BaseModel):
+    qty: float | None = Field(default=None, gt=0)
     position_id: str
     exit_price: float = Field(gt=0)
     exit_time: datetime | None = None
@@ -44,6 +46,7 @@ class PaperTrialStateIn(BaseModel):
 
 
 class PaperPositionOut(BaseModel):
+    multiplier: float | None = None
     id: str
     paper_trial_id: str
     symbol: str
@@ -64,6 +67,7 @@ class PaperPositionOut(BaseModel):
 
 
 class PaperTradeOut(BaseModel):
+    multiplier: float | None = None
     id: str
     paper_trial_id: str
     symbol: str

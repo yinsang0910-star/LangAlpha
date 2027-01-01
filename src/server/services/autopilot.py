@@ -16,20 +16,10 @@
   assets then override it where the owner wants. Evaluation follows the
   evaluator's convention: ``action="order.place"`` and context keys
   ``account`` (= config.account_id) and ``tool="place_order"``, plus
-  symbol/market/side/qty/price/trd_env/cash/subject. A policy read error or
-  malformed asset is fail-closed (order ``denied``).
-- No business cooldown or hard rejection lives here. The safety guards are:
-  REAL without a valid 32-hex ``FUTU_TRADE_UNLOCK_PASSWORD_MD5`` in the
-  environment is refused and marked ``failed``; and duplicate orders are
-  blocked per direction (BUY: any blocking order or holding on that symbol;
-  SELL: only a blocking SELL on that symbol). ``BLOCKING_STATES`` is
-  ``proposed`` / ``awaiting_approval`` / ``approved`` / ``submitted`` /
-  ``deduped`` / ``outcome_unknown``. Broker fills, cancellations and
-  failures release submitted/deduped orders before rotation.
-  Concurrency: the partial unique index ``uq_autopilot_order_open_side`` on
-  ``(owner_id, symbol, side)`` for blocking states closes the concurrent
-  check-then-create window for the same direction; a simultaneous BUY vs
-  SELL from two schedulers is not locked (run one scheduler per owner).
+  symbol/market/side/qty/price/trd_env/cash/subject. Failed reads deny the
+  action. Malformed rules are logged separately.
+- Writes require a verified simulation account. Blocking orders are unique
+  per owner, environment, account, symbol and side through cancellation.
 - Market data is passed in (``snapshots``, ``bars_by_code``) so the cycle is
   testable without OpenD; ``scripts/ops/aodink_autopilot.py`` feeds live data.
 
@@ -43,7 +33,7 @@ Config shape / 配置形状 (unknown keys rejected; all required unless noted):
   "total_capital": 100000,          // > 0, passed to allocation as total_capital
   "lot_size": {"HK": 100, "US": 1}, // per-market board lot, positive ints
   "order_type": "NORMAL",           // required; never defaulted
-  "days": 90,                       // optional bar lookback for the CLI, default 90
+  "days": 90,                       // required bar lookback for the CLI
   "rotation_config": { ... },       // optional; else owner's rotation config asset
   "allocation_config": { ... },     // optional; else owner's allocation config asset
   "holdings": {"HK.00700": 100},    // optional symbol -> qty held, fallback without positions
@@ -96,46 +86,45 @@ Cycle / 一轮流程:
    failure classified ``outcome_unknown`` lands in ``outcome_unknown`` (not
    ``failed``) and keeps blocking new orders for that symbol until
    ``reconcile_order`` finds the broker order; other errors land ``failed``.
-8. Broker fills are mirrored into the paper-trial ledger once per order
-   (``autopilot_order.paper_recorded_at`` marks the write). Only a terminal
-   ``filled`` row is recorded; partial fills are not written until filled. A
-   BUY opens a long position, a SELL closes the oldest open long position for
-   the symbol (whole position, sync time, fill price from
-   ``dealt_avg_price`` else the order price). Fees are never written as 0:
-   a broker row carrying ``total_fee``/``fee`` marks ``fee_source="actual"``;
-   otherwise ``validation.fees.compute_fee`` estimates the Futu schedule
-   (``fee_source="estimated"``) from fill price x quantity. Every SELL computes
-   its closing fee the same way, and ``paper_trials.record_close`` recomputes
-   ``net_return`` after both legs' fees. When the order's autopilot config has
-   ``risk.stop_pct``, a BUY also records ``stop_price = entry * (1 - stop_pct)``
-   and ``new_risk = entry * qty * stop_pct / total_capital`` (fraction of
-   account equity, the L4 contract). Without ``risk.stop_pct`` no stop is
-   invented: ``new_risk`` stays None so L4 reports it missing, never a pass.
-   A SELL with no open paper position
-   (a legacy holding) writes no trade: it is marked ``paper_skipped_at``
-   with a ``legacy_close`` note in ``error`` and never retried. The trial is
-   ``paper_trial_id`` from the config, or the owner's running
-   ``template="autopilot"`` paper trial, created on first fill when absent.
+8. Each cumulative fill advances paper quantities and fees in the same
+   transaction as the corresponding FIFO lots. Unpaired closes stay explicit.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
-import os
-import re
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from typing import Any
 
+from market_protocol.calendars import get_calendar
+from market_protocol.enums import MarketPhase
+from market_protocol.symbology import market_home
+from mcp_servers.futu_opend.adapter import (
+    FutuOpenD,
+    contract_multiplier,
+    is_option,
+    require_write_env,
+    round_price,
+    verify_write_account,
+)
+
 from src.packs.finance.validation.fees import (
     DEFAULT_FEE_SCHEDULE,
     FeeMode,
     compute_fee,
 )
-from src.server.services import allocation, autopilot_risk, policy_evaluator, rotation
+from src.server.services import (
+    allocation,
+    autopilot_risk,
+    ledger,
+    policy_evaluator,
+    rotation,
+)
 from src.server.services.brokerage_orders.futu import _status as futu_status
 
 CONFIG_SCOPE = {"autopilot": "config"}
@@ -147,6 +136,7 @@ STATES = (
     "submitted",
     "deduped",
     "outcome_unknown",
+    "cancelling",
     "failed",
     "rejected",
     "denied",
@@ -154,7 +144,7 @@ STATES = (
     "cancelled",
     "dry_run",
 )
-_BROKER_STATES = ("submitted", "deduped")
+_BROKER_STATES = ("submitted", "deduped", "outcome_unknown", "cancelling")
 #: States that block a new order for the same owner+symbol (open/submitted).
 BLOCKING_STATES = (
     "proposed",
@@ -163,10 +153,8 @@ BLOCKING_STATES = (
     "submitted",
     "deduped",
     "outcome_unknown",
+    "cancelling",
 )
-_MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
-#: Futu option codes: `<underlying><YYMMDD><C|P><strike>` (e.g. US.AAPL250117C00200000).
-_OPTION_CODE_RE = re.compile(r"^[A-Z0-9]{1,15}\d{6}[CP]\d+(?:\.\d+)?$")
 #: Days of broker order history ``reconcile_order`` searches.
 RECONCILE_LOOKBACK_DAYS = 7
 #: Waits before retrying a submit whose broker dedupe scan hit Futu's order
@@ -198,6 +186,7 @@ _REQUIRED_KEYS = (
     "total_capital",
     "lot_size",
     "order_type",
+    "days",
 )
 
 
@@ -247,7 +236,7 @@ def _now() -> datetime:
 
 
 def _adapter():
-    from mcp_servers.futu_opend.adapter import FutuOpenD, OpenDConfig
+    from mcp_servers.futu_opend.adapter import OpenDConfig
 
     return FutuOpenD(OpenDConfig.from_env())
 
@@ -293,7 +282,7 @@ def validate_config(config: Any) -> dict[str, Any]:
         raise AutopilotInvalid("account_id must be an integer account id")
     account_id = str(raw_account).strip()
     try:
-        int(account_id)
+        account_id = str(int(account_id))
     except ValueError:
         raise AutopilotInvalid("account_id must be an integer account id") from None
 
@@ -327,7 +316,7 @@ def validate_config(config: Any) -> dict[str, Any]:
         raise AutopilotInvalid("order_type must be a non-empty string")
     order_type = order_type.strip().upper()
 
-    days = config.get("days", 90)
+    days = config["days"]
     if isinstance(days, bool) or not isinstance(days, int) or days < 1:
         raise AutopilotInvalid("days must be an integer >= 1")
 
@@ -422,6 +411,7 @@ async def load_configs(
     )
     configs: list[dict[str, Any]] = []
     errors: list[str] = []
+    seen = set()
     for index, asset in enumerate(assets):
         structured = asset.get("structured")
         if not isinstance(structured, dict):
@@ -430,17 +420,18 @@ async def load_configs(
             continue
         try:
             configs.append(validate_config(structured))
-        except AutopilotInvalid as exc:
-            asset_id = str(
-                asset.get("asset_id") or asset.get("id") or f"#{index}"
+            await policy_evaluator.record_asset_use(
+                owner_id, asset, "autopilot:config", seen
             )
+        except AutopilotInvalid as exc:
+            asset_id = str(asset.get("asset_id") or asset.get("id") or f"#{index}")
             errors.append(f"{asset_id}: {exc}")
     if not configs:
         detail = f"; skipped invalid configs: {' | '.join(errors)}" if errors else ""
         raise AutopilotConfigMissing(
             "no valid active autopilot config: approve a private asset with "
-            f"scope {CONFIG_SCOPE} whose structured object holds enabled, "
-            "account_id, symbols, total_capital and lot_size" + detail
+            f"scope {CONFIG_SCOPE} whose structured object holds {', '.join(_REQUIRED_KEYS)}"
+            + detail
         )
     return configs, errors
 
@@ -543,6 +534,8 @@ async def _with_filled_buy_entries(
     db: Any,
     owner_id: str,
     holdings: Mapping[str, Any],
+    account_id: str,
+    trd_env: str,
 ) -> dict[str, Any]:
     """Fill missing ``opened_at`` from the owner's latest filled BUY order.
 
@@ -551,7 +544,7 @@ async def _with_filled_buy_entries(
     ``position_entries`` value still wins.
     """
     wanted = {str(code).strip().upper() for code, qty in holdings.items() if qty > 0}
-    times = await db.latest_filled_buy_times(owner_id)
+    times = await db.latest_filled_buy_times(owner_id, account_id, trd_env)
     merged = dict(entries)
     for symbol, when in times.items():
         key = str(symbol).strip().upper()
@@ -559,7 +552,7 @@ async def _with_filled_buy_entries(
             continue
         existing = merged.get(key)
         if isinstance(existing, Mapping):
-            merged[key] = {"opened_at": when, **existing}
+            merged[key] = {**existing, "opened_at": existing.get("opened_at") or when}
         elif existing is not None:
             merged[key] = {"cost_price": existing, "opened_at": when}
         else:
@@ -583,7 +576,9 @@ def _market(code: str, snapshot: Mapping[str, Any] | None) -> str:
         raw = snapshot.get("market")
         if isinstance(raw, str) and raw.strip():
             return raw.strip().upper()
-    return code.rsplit(".", 1)[-1].upper() if "." in code else ""
+    return ledger.order_market(
+        {"code": code}, code.rsplit(".", 1)[-1].upper() if "." in code else ""
+    )
 
 
 def _price(snapshot: Mapping[str, Any] | None, *, sell: bool) -> float | None:
@@ -599,9 +594,12 @@ def _price(snapshot: Mapping[str, Any] | None, *, sell: bool) -> float | None:
     return None
 
 
-def _lots(amount: float, price: float, lot: int) -> float:
+def _lots(amount: float, price: float, lot: int, multiplier: float = 1) -> float:
     lots = (
-        Decimal(str(amount)) / Decimal(str(price)) / Decimal(lot)
+        Decimal(str(amount))
+        / Decimal(str(price))
+        / Decimal(str(multiplier))
+        / Decimal(lot)
     ).to_integral_value(rounding=ROUND_FLOOR)
     return float(lots) * lot
 
@@ -610,8 +608,6 @@ async def _load_equity_series(
     owner_id: str, account_id: str, trd_env: str
 ) -> list[dict[str, Any]]:
     """Recorded account equity points for the risk overlay's drawdown rules."""
-    from src.server.services import ledger
-
     return await ledger.equity_series(owner_id, int(account_id), trd_env)
 
 
@@ -648,10 +644,25 @@ def _intents(
         snap = snapshots_by_code.get(code)
         price = _price(snap, sell=action == "exit")
         market = _market(code, snap)
+        price = round_price(market, price, code=code) if price is not None else None
+        spec = next(
+            (
+                snap[key]
+                for key in (
+                    "option_contract_multiplier",
+                    "option_contract_size",
+                    "contract_multiplier",
+                    "contract_size",
+                )
+                if snap and snap.get(key) not in (None, "N/A", "", 0)
+            ),
+            None,
+        )
+        multiplier = contract_multiplier(code, spec)
         lot = cfg["lot_size"].get(market)
         reason: str | None = None
         qty = 0.0
-        if price is None:
+        if not price:
             reason = "no snapshot last_price"
         elif lot is None:
             reason = f"no lot_size for market {market or '(none)'}"
@@ -659,7 +670,7 @@ def _intents(
             if per_position_budget is None:
                 reason = "no allocation budget"
             else:
-                qty = _lots(per_position_budget, price, lot)
+                qty = _lots(per_position_budget, price, lot, multiplier)
                 if qty <= 0:
                     reason = (
                         f"per-position budget {per_position_budget:.2f} buys "
@@ -691,6 +702,7 @@ def _intents(
                 "action": action,
                 "qty": qty,
                 "price": price,
+                "multiplier": multiplier,
             }
         )
     return intents, skipped
@@ -709,7 +721,7 @@ def _dealt_price(row: Mapping[str, Any]) -> float | None:
 
 def _dealt_fee(row: Mapping[str, Any]) -> float | None:
     """Broker-reported fee on a fill row, when the venue supplies one."""
-    for key in ("total_fee", "dealt_fee", "fee", "fees"):
+    for key in ("fee_amount", "total_fee", "dealt_fee", "fee", "fees"):
         value = row.get(key)
         if value is None or isinstance(value, bool):
             continue
@@ -724,11 +736,7 @@ def _dealt_fee(row: Mapping[str, Any]) -> float | None:
 
 def _instrument_of(code: Any) -> str:
     """``option`` for a Futu option code, else ``stock``."""
-    symbol = str(code or "").strip().upper()
-    if "." in symbol:
-        prefix, rest = symbol.split(".", 1)
-        symbol = rest if prefix in ("HK", "US") else prefix if rest in ("HK", "US") else symbol
-    return "option" if _OPTION_CODE_RE.match(symbol) else "stock"
+    return "option" if is_option(str(code or "")) else "stock"
 
 
 def _fill_fee(
@@ -755,13 +763,17 @@ def _fill_fee(
         side=side,
         price=price,
         quantity=qty,
+        multiplier=int(
+            contract_multiplier(str(order["symbol"]), order.get("multiplier"))
+        ),
+        trade_date=autopilot_risk._date(order.get("filled_at"), market),
         mode=FeeMode.ESTIMATED,
     )
     return float(breakdown.total), FeeMode.ESTIMATED.value
 
 
 def _open_risk(
-    config: Mapping[str, Any] | None, price: float, qty: float
+    config: Mapping[str, Any] | None, price: float, qty: float, multiplier: float = 1
 ) -> tuple[float | None, float | None]:
     """(stop_price, new_risk) from ``config.risk.stop_pct``; None without it.
 
@@ -779,7 +791,7 @@ def _open_risk(
         return None, None
     return (
         price * (1.0 - stop_pct_f),
-        (price * qty * stop_pct_f) / equity_f,
+        (price * qty * multiplier * stop_pct_f) / equity_f,
     )
 
 
@@ -788,179 +800,192 @@ def _config_for_order(
 ) -> Mapping[str, Any] | None:
     account = str(order.get("account_id") or "")
     for cfg in configs or ():
-        if str(cfg.get("account_id") or "") == account:
+        if (
+            str(cfg.get("account_id") or "") == account
+            and cfg["trd_env"] == order["trd_env"]
+        ):
             return cfg
     return None
 
 
-async def _resolve_paper_trial(
-    owner_id: str,
-    *,
-    configured_id: str | None,
-    symbols: Sequence[str],
-    account_id: str | None,
-) -> str:
-    if configured_id:
-        return configured_id
+async def _paper_delta(owner_id, order, config, conn):
     from src.server.services import paper_trials as paper
 
-    row = await paper.latest_trial_by_template(
-        owner_id, "autopilot", state="running"
-    )
-    if row is None:
-        # shortcut: two schedulers filling at once may create two auto trials;
-        # run one scheduler per owner (already required by order dedupe).
-        row = await paper.create_trial(
-            owner_id,
-            {
-                "name": "autopilot",
-                "template": "autopilot",
-                "symbols": list(symbols),
-                "account_id": account_id,
-            },
+    total = Decimal(str(order["dealt_qty"]))
+    qty = total - Decimal(str(order.get("paper_recorded_qty") or 0))
+    avg = Decimal(str(order.get("dealt_avg_price") or 0))
+    value = avg * total
+    price = (value - Decimal(str(order.get("paper_recorded_value") or 0))) / qty
+    if price <= 0 or not order.get("filled_at"):
+        raise paper.PaperTrialInvalid("missing broker fill price or time")
+    fee, source = _fill_fee(order, float(avg), float(total), order.get("actual_fee"))
+    if fee is None:
+        return {
+            "paper_skipped_at": _now(),
+            "error": f"paper_skipped: no fee source for market {order['market']!r} (order {order['id']})",
+        }
+    fees = Decimal(str(fee)) - Decimal(str(order.get("paper_recorded_fees") or 0))
+    if fees < 0:
+        raise paper.PaperTrialInvalid(
+            "cumulative fee below recorded fees; reconcile prior charges"
         )
-    return row["id"]
-
-
-async def _record_fill_in_paper(
-    owner_id: str,
-    order: Mapping[str, Any],
-    *,
-    db: Any,
-    fill_price: float | None = None,
-    paper_trial_id: str | None = None,
-    symbols: Sequence[str] | None = None,
-    config: Mapping[str, Any] | None = None,
-    actual_fee: float | None = None,
-) -> None:
-    """Mirror one terminal filled autopilot order into the paper-trial ledger.
-
-    Idempotent per order via ``paper_recorded_at``; a failure is stored in
-    ``order.error`` and leaves the marker unset so the next sync retries.
-    """
-    if order.get("paper_recorded_at") is not None:
-        return
-    from src.server.services import paper_trials as paper
-
-    try:
-        price = fill_price
-        if price is None and order.get("price") is not None:
-            price = float(order["price"])
-        if price is None or price <= 0:
-            raise paper.PaperTrialInvalid("fill price is missing")
-        qty = float(order.get("dealt_qty") or 0.0) or float(order["qty"])
-        if qty <= 0:
-            raise paper.PaperTrialInvalid("filled quantity is missing")
-        at = _now()
-        fees, fee_source = _fill_fee(order, price, qty, actual_fee)
-        if fees is None:
-            await db.update_order(
+    account = order["account_id"]
+    symbol = order["symbol"]
+    trial_id = order.get("paper_trial_id") or config.get("paper_trial_id")
+    paper_db = paper._db()
+    if trial_id:
+        trial = await paper_db.get_trial(owner_id, trial_id, conn=conn)
+        if not trial or trial["account_id"] != account:
+            raise paper.PaperTrialInvalid("paper trial account mismatch")
+    else:
+        trial = await paper.latest_trial_by_template(
+            owner_id, "autopilot", state="running", account_id=account, conn=conn
+        )
+        if not trial and order["side"] == "BUY":
+            trial = await paper.create_trial(
                 owner_id,
-                order["id"],
-                from_states=("filled",),
-                values={
-                    "paper_skipped_at": at,
-                    "error": (
-                        f"paper_skipped: no fee source for market "
-                        f"{order.get('market')!r} (order {order['id']})"
-                    ),
+                {
+                    "name": "autopilot",
+                    "template": "autopilot",
+                    "account_id": account,
+                    "symbols": config.get("symbols") or [symbol],
                 },
+                conn=conn,
             )
-            return
-        if order["side"] == "BUY":
-            trial_id = await _resolve_paper_trial(
-                owner_id,
-                configured_id=paper_trial_id,
-                symbols=list(symbols) if symbols else [str(order["symbol"])],
-                account_id=str(order.get("account_id") or "") or None,
-            )
-            stop_price, new_risk = _open_risk(config, price, qty)
-            open_data: dict[str, Any] = {
-                "symbol": order["symbol"],
+        trial_id = trial["id"] if trial else None
+    at = order["filled_at"]
+    if order["side"] == "BUY":
+        multiplier = contract_multiplier(symbol, order.get("multiplier"))
+        stop, risk = _open_risk(
+            order.get("risk_basis") or config, float(price), float(qty), multiplier
+        )
+        await paper.record_open(
+            owner_id,
+            trial_id,
+            {
+                "symbol": symbol,
                 "market": order["market"],
                 "side": "long",
-                "qty": qty,
-                "entry_price": price,
+                "qty": float(qty),
+                "entry_price": float(price),
                 "entry_time": at,
-                "fees": fees,
-                "fee_source": fee_source,
-            }
-            if stop_price is not None and new_risk is not None:
-                open_data["stop_price"] = stop_price
-                open_data["new_risk"] = new_risk
-            await paper.record_open(owner_id, trial_id, open_data)
-        else:
-            # A SELL may close a legacy holding that has no paper position; do
-            # not fabricate a trade, skip the writeback once with a marker so
-            # it never retries every cycle.
-            trial_id = paper_trial_id
-            if not trial_id:
-                existing = await paper.latest_trial_by_template(
-                    owner_id, "autopilot", state="running"
-                )
-                trial_id = existing["id"] if existing else None
-            positions = (
-                (await paper.get_trial(owner_id, trial_id))["positions"]
-                if trial_id
-                else []
-            )
-            matching = [
-                p
-                for p in positions
-                if p.get("status") == "open"
-                and str(p.get("symbol") or "").strip().upper()
-                == str(order["symbol"]).strip().upper()
-            ]
-            if not matching:
-                await db.update_order(
-                    owner_id,
-                    order["id"],
-                    from_states=("filled",),
-                    values={
-                        "paper_skipped_at": at,
-                        "error": (
-                            f"legacy_close: no open paper position for "
-                            f"{order['symbol']} (order {order['id']}); "
-                            "paper writeback skipped"
-                        ),
-                    },
-                )
-                return
+                "fees": float(fees),
+                "fee_source": source,
+                "stop_price": stop,
+                "new_risk": risk,
+                "multiplier": multiplier,
+            },
+            conn=conn,
+        )
+    else:
+        lots = (
+            await paper_db.list_positions(owner_id, trial_id, status="open", conn=conn)
+            if trial_id
+            else []
+        )
+        remaining = qty
+        for lot in lots:
+            if (
+                lot["symbol"].upper() != symbol.upper()
+                or lot["side"] != "long"
+                or lot["market"] != order["market"]
+                or lot["entry_time"] > at
+            ):
+                continue
+            part = min(remaining, Decimal(str(lot["qty"])))
             await paper.record_close(
                 owner_id,
                 trial_id,
-                matching[0]["id"],
+                lot["id"],
                 {
-                    "exit_price": price,
+                    "qty": float(part),
+                    "exit_price": float(price),
                     "exit_time": at,
-                    "fees": fees,
-                    "fee_source": fee_source,
+                    "fees": float(fees * part / qty),
+                    "fee_source": source,
                     "note": f"autopilot order {order['id']}",
                 },
+                conn=conn,
             )
-        await db.update_order(
-            owner_id,
-            order["id"],
-            from_states=("filled",),
-            values={"paper_recorded_at": at},
-        )
+            remaining -= part
+            if not remaining:
+                break
+        if remaining:
+            return {
+                "paper_trial_id": trial_id,
+                "paper_skipped_at": _now(),
+                "paper_recorded_qty": total - remaining,
+                "error": f"legacy_close: {remaining} unmatched {symbol} (order {order['id']})",
+            }
+    return {
+        "paper_trial_id": trial_id,
+        "paper_recorded_qty": total,
+        "paper_recorded_value": value,
+        "paper_recorded_fees": fee,
+        "paper_recorded_at": _now(),
+    }
+
+
+async def _record_fill_in_paper(owner_id, order, *, db, config):
+    try:
+        async with db.paper_transaction(owner_id, order) as (conn, current):
+            if (
+                not current
+                or current.get("paper_skipped_at")
+                or current["dealt_qty"] <= (current.get("paper_recorded_qty") or 0)
+            ):
+                return
+            values = await _paper_delta(owner_id, current, config, conn)
+            if (current.get("error") or "").startswith("paper record failed"):
+                values.setdefault("error", None)
+            marked = await db.update_order(
+                owner_id,
+                current["id"],
+                from_states=(current["state"],),
+                values=values,
+                conn=conn,
+            )
+            if marked is None:
+                raise AutopilotConflict("paper fill marker lost")
     except Exception as exc:
         await db.update_order(
             owner_id,
             order["id"],
-            from_states=("filled",),
-            values={
-                "error": f"paper record failed: {type(exc).__name__}: {exc}",
-            },
+            from_states=(order["state"],),
+            values={"error": f"paper record failed: {type(exc).__name__}: {exc}"},
         )
+
+
+def _unknown_write(exc: Exception) -> bool:
+    return isinstance(exc, (TimeoutError, ConnectionError)) or getattr(
+        exc, "code", None
+    ) in ("outcome_unknown", "timeout", "connection")
 
 
 def _is_rate_limited(exc: Exception) -> bool:
     # A write whose outcome is unknown must be reconciled, never retried.
-    if getattr(exc, "code", None) == "outcome_unknown":
+    if _unknown_write(exc):
         return False
     text = f"{getattr(exc, 'message', '')} {exc}".lower()
     return any(hint in text for hint in _RATE_LIMIT_HINTS)
+
+
+def _group(order):
+    return str(order["account_id"]), order["trd_env"], order["market"]
+
+
+def _matches(order, row):
+    account = row.get("acc_id", row.get("account_id"))
+    if account is not None and str(account) != order["account_id"]:
+        return False
+    if row.get("trd_env") and row["trd_env"] != order["trd_env"]:
+        return False
+    if ledger.order_market(row, order["market"]) != order["market"]:
+        return False
+    broker_id = _futu_order_id([row])
+    if broker_id and order.get("futu_order_id"):
+        return broker_id == str(order["futu_order_id"])
+    return row.get("remark") in (order["idempotency_key"], order["id"])
 
 
 async def reconcile_open_orders(
@@ -970,63 +995,158 @@ async def reconcile_open_orders(
     as_of: date | datetime | str | None = None,
     db_module: Any | None = None,
     history_cache: dict[tuple[str, str, str], list[Mapping[str, Any]]] | None = None,
+    configs: Sequence[Mapping[str, Any]] | None = None,
+    summary: list[dict[str, Any]] | None = None,
+    order_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Sync every non-terminal order of the owner against broker history.
-
-    Orders left open for an account/market the current config no longer
-    covers are grouped by ``(account_id, trd_env, market)`` and looked up in
-    broker order history; only fills/terminal states are applied, nothing is
-    submitted. A query error for one group is ignored. When ``history_cache``
-    is given, fetched history rows are stored by group for reuse in the same
-    round.
-    """
+    """Query each account separately, retaining partial read failures and unresolved orders."""
     db = db_module or _db()
-    open_orders = await db.orders_in_states(
-        owner_id, (*_BROKER_STATES, "outcome_unknown")
+    groups = {}
+    outstanding = await db.orders_in_states(owner_id, _BROKER_STATES)
+    pending = await db.filled_orders_unrecorded(owner_id)
+    # A terminal receipt can arrive before the broker publishes the execution price.
+    outstanding.extend(
+        o
+        for o in pending
+        if o["state"] not in _BROKER_STATES and not o.get("dealt_avg_price")
     )
-    if not open_orders:
+    for order in outstanding:
+        if order_id is None or order["id"] == order_id:
+            groups.setdefault(_group(order), []).append(order)
+    if not groups and not pending:
         return []
-    api = adapter if adapter is not None else _adapter()
-    history = getattr(api, "order_history", None)
-    if not callable(history):
-        return []
-    today = _parse_date(as_of) if as_of is not None else _now().date()
-    start = (today - timedelta(days=RECONCILE_LOOKBACK_DAYS)).isoformat()
-    end = today.isoformat()
-    groups = sorted(
-        {
-            (str(row["account_id"]), str(row["trd_env"]), str(row["market"]))
-            for row in open_orders
-        }
-    )
-    rows: list[Mapping[str, Any]] = []
-    for account_id, trd_env, market in groups:
-        key = (account_id, trd_env, market)
-        if history_cache is not None and key in history_cache:
-            rows.extend(history_cache[key])
-            continue
+    if configs is None:
         try:
-            fetched = await asyncio.to_thread(
-                history,
-                int(account_id),
-                trd_env,
-                market,
-                start=start,
-                end=end,
+            configs, _ = await load_configs(
+                owner_id, as_of=as_of if isinstance(as_of, datetime) else None
             )
-        except Exception:
-            continue
-        group_rows = (
-            [row for row in fetched if isinstance(row, Mapping)]
-            if isinstance(fetched, (list, tuple))
-            else []
+        except AutopilotConfigMissing:
+            configs = []
+    api = adapter if adapter is not None else _adapter()
+    updated = []
+    for key, orders in groups.items():
+        account, env, market = key
+        today = autopilot_risk._date(as_of or _now(), market)
+        start = min(
+            [today - timedelta(days=RECONCILE_LOOKBACK_DAYS)]
+            + [
+                autopilot_risk._date(o.get("submitted_at") or o["created_at"], market)
+                for o in orders
+            ]
         )
-        if history_cache is not None:
-            history_cache[key] = group_rows
-        rows.extend(group_rows)
-    if not rows:
-        return []
-    return await sync_broker_orders(owner_id, rows, db_module=db)
+        dates = {"start": start.isoformat(), "end": today.isoformat()}
+        rows = []
+        errors = []
+        for name in ("orders", "order_history"):
+            query = getattr(api, name, None)
+            if not callable(query):
+                continue
+            try:
+                if (
+                    name == "order_history"
+                    and history_cache is not None
+                    and key in history_cache
+                ):
+                    batch = history_cache[key]
+                else:
+                    options = (
+                        dates
+                        if name == "order_history"
+                        else {**dates, "refresh_cache": True}
+                    )
+                    batch = await asyncio.to_thread(
+                        query, int(account), env, market, **options
+                    )
+                    if name == "order_history" and history_cache is not None:
+                        history_cache[key] = batch or []
+                rows.extend(batch or [])
+            except Exception as exc:
+                errors.append(f"{name} failed: {type(exc).__name__}: {exc}")
+        updated.extend(
+            await sync_broker_orders(
+                owner_id,
+                rows,
+                db_module=db,
+                configs=configs,
+                adapter=api,
+                orders=orders,
+                query_error=" | ".join(errors),
+                summary=summary,
+                mirror=False,
+            )
+        )
+    await _mirror_pending(owner_id, db, configs, order_id=order_id)
+    return updated
+
+
+async def _mirror_pending(
+    owner_id,
+    db,
+    configs,
+    *,
+    order_id=None,
+    scoped=False,
+    paper_trial_id=None,
+    symbols=None,
+):
+    for order in await db.filled_orders_unrecorded(owner_id):
+        cfg = _config_for_order(order, configs)
+        if (order_id and order["id"] != order_id) or (scoped and cfg is None):
+            continue
+        if order.get("dealt_avg_price") is None and order.get("error"):
+            continue
+        await _record_fill_in_paper(
+            owner_id,
+            order,
+            db=db,
+            config=cfg or {"paper_trial_id": paper_trial_id, "symbols": symbols},
+        )
+
+
+def _receipt_values(order, row, now):
+    status = futu_status(row.get("order_status"))
+    state = status.value if status in ("filled", "cancelled", "failed") else "submitted"
+    if order["state"] not in _BROKER_STATES:
+        state = order["state"]
+    if state == "submitted" and (
+        order["state"] == "cancelling"
+        or str(row.get("order_status")).startswith("CANCELLING")
+    ):
+        state = "cancelling"
+    before = Decimal(str(order.get("dealt_qty") or 0))
+    qty = ledger._dec(row.get("dealt_qty"))
+    if qty is None and row.get("order_status") == "FILLED_ALL":
+        qty = Decimal(str(order["qty"]))
+    market = order["market"]
+    stamp = ledger.receipt_time(row, market)
+    previous = order.get("broker_updated_at")
+    values = {
+        "state": state,
+        "futu_order_id": _futu_order_id([row]) or order.get("futu_order_id"),
+        "dealt_qty": max(before, qty or 0),
+        "broker_updated_at": max(stamp, previous)
+        if stamp and previous
+        else stamp or previous,
+    }
+    if (
+        qty
+        and qty >= before
+        and (
+            qty > before
+            or not previous
+            or not order.get("dealt_avg_price")
+            or (stamp and stamp >= previous)
+        )
+    ):
+        if qty > before or not order.get("filled_at") or (stamp and not previous):
+            values["filled_at"] = (
+                ledger._dt(row.get("fill_time"), market) or stamp or now
+            )
+        if qty > before or _dealt_price(row):
+            values["dealt_avg_price"] = _dealt_price(row)
+        if qty > before or _dealt_fee(row) is not None:
+            values["actual_fee"] = _dealt_fee(row)
+    return values
 
 
 async def sync_broker_orders(
@@ -1037,73 +1157,173 @@ async def sync_broker_orders(
     paper_trial_id: str | None = None,
     symbols: Sequence[str] | None = None,
     configs: Sequence[Mapping[str, Any]] | None = None,
+    adapter: Any | None = None,
+    orders: Sequence[Mapping[str, Any]] | None = None,
+    query_error: str = "",
+    summary: list[dict[str, Any]] | None = None,
+    mirror: bool = True,
 ) -> list[dict[str, Any]]:
-    """Apply one cumulative broker snapshot per open order, never sum fills.
-
-    Filled orders are then mirrored into the paper-trial ledger once, with
-    fees from ``configs``-matched risk settings and broker-reported actual fees
-    when present.
-    """
+    """Reduce broker receipts per account before writing monotonic fills and mirroring their deltas."""
     db = db_module or _db()
-    if configs is not None:
-        configs = [validate_config(cfg) for cfg in configs]
-    updated = []
-    fill_prices: dict[str, float] = {}
-    fill_fees: dict[str, float] = {}
-    for order in await db.orders_in_states(owner_id, _BROKER_STATES):
-        best = None
-        fill_price = None
-        fill_fee = None
-        for row in broker_orders:
-            broker_id = row.get("order_id") or row.get("order_id_ex")
-            if not (
-                (broker_id is not None and str(broker_id) == order["futu_order_id"])
-                or row.get("remark") in (order["idempotency_key"], order["id"])
+    if orders is None:
+        orders = await db.orders_in_states(owner_id, _BROKER_STATES)
+        if configs is not None:
+            configs = [validate_config(cfg) for cfg in configs]
+            orders = [o for o in orders if _config_for_order(o, configs)]
+    now = _now()
+    changes = []
+    fees = {}
+    # An unscoped broker id can be shared by accounts. Never fan it out.
+    by_order = {o["id"]: [] for o in orders}
+    for row in broker_orders:
+        if not isinstance(row, Mapping) or not (
+            futu_status(row.get("order_status"))
+            or (not row.get("order_status") and _futu_order_id([row]))
+        ):
+            continue
+        candidates = [o for o in orders if _matches(o, row)]
+        if len(candidates) > 1:
+            candidates = [
+                o
+                for o in candidates
+                if row.get("remark") in (o["id"], o["idempotency_key"])
+            ]
+        if len(candidates) == 1:
+            by_order[candidates[0]["id"]].append(row)
+    for order in orders:
+        matches = by_order[order["id"]]
+        error = query_error or None
+        if matches:
+            row = ledger.merge_receipts(matches, order["market"])
+            values = _receipt_values(order, row, now)
+            if (
+                values["dealt_qty"] > (order.get("paper_recorded_qty") or 0)
+                and values["futu_order_id"]
+                and values.get("dealt_avg_price")
             ):
-                continue
-            status = futu_status(row.get("order_status"))
-            if status is None:
-                continue
-            state = (
-                status.value if status in ("filled", "cancelled", "failed") else "submitted"
-            )
-            raw_qty = row.get("dealt_qty")
-            qty = Decimal(str(order["dealt_qty"] if raw_qty is None else raw_qty))
-            # A terminal row wins over an older working snapshot, even on a tie.
-            candidate = (state == "filled", state != "submitted", qty, state)
-            if best is None or candidate > best:
-                best = candidate
-                fill_price = _dealt_price(row)
-                fill_fee = _dealt_fee(row)
-        if best is None:
-            continue
-        _, _, qty, state = best
-        if state == order["state"] and qty == order["dealt_qty"]:
-            continue
+                fees.setdefault(_group(order), {})[values["futu_order_id"]] = values
+        else:
+            values = {}
+            error = error or "not found in broker orders; reconcile before re-ordering"
+        if not error and order.get("paper_skipped_at"):
+            error = order.get("error")
+        values.update(reconciled_at=now, error=error)
+        changes.append((order, values))
+    query = getattr(adapter, "order_fees", None)
+    if callable(query):
+        for (account, env, market), batch in fees.items():
+            try:
+                for fee_row in await asyncio.to_thread(
+                    query, int(account), env, market, list(batch)
+                ):
+                    key = str(fee_row.get("order_id"))
+                    if key in batch and _dealt_fee(fee_row) is not None:
+                        batch[key]["actual_fee"] = _dealt_fee(fee_row)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Order fees unavailable: %s", exc)
+    updated = []
+    for order, values in changes:
         result = await db.update_order(
-            owner_id,
-            order["id"],
-            from_states=_BROKER_STATES,
-            values={"state": state, "dealt_qty": qty},
+            owner_id, order["id"], from_states=(order["state"],), values=values
         )
-        if result is not None:
+        if result is None:
+            continue
+        if summary is not None:
+            summary.append(
+                {
+                    "account_id": order["account_id"],
+                    "trd_env": order["trd_env"],
+                    "market": order["market"],
+                    "order_id": order["id"],
+                    "state": result["state"],
+                    "matched": "state" in values,
+                    "error": values["error"],
+                    "checked_at": now.isoformat(),
+                }
+            )
+        if any(
+            order.get(k) != values[k]
+            for k in ("state", "dealt_qty", "futu_order_id")
+            if k in values
+        ):
             updated.append(result)
-            if state == "filled" and fill_price is not None:
-                fill_prices[result["id"]] = fill_price
-            if state == "filled" and fill_fee is not None:
-                fill_fees[result["id"]] = fill_fee
-    for order in await db.filled_orders_unrecorded(owner_id):
-        await _record_fill_in_paper(
+    if mirror:
+        await _mirror_pending(
             owner_id,
-            order,
-            db=db,
-            fill_price=fill_prices.get(order["id"]),
+            db,
+            configs,
+            scoped=configs is not None,
             paper_trial_id=paper_trial_id,
             symbols=symbols,
-            config=_config_for_order(order, configs),
-            actual_fee=fill_fees.get(order["id"]),
         )
     return updated
+
+
+async def _verify_write(api, order):
+    account, env, _ = _group(order)
+    require_write_env(account, env)
+    # Native OpenD verifies on the same connection as the write, before unlocking.
+    if type(api) is not FutuOpenD:
+        verify_write_account(account, env, await asyncio.to_thread(api.list_accounts))
+
+
+def _regular_session(market):
+    home = market_home(market.lower())
+    return bool(home and get_calendar(home[0]).phase_at(_now()) == MarketPhase.REGULAR)
+
+
+async def _reprice_exits(owner_id, db, adapter, cfg, snapshots, summary):
+    pending = {}
+    for order in await db.reprice_orders(owner_id, cfg["account_id"], cfg["trd_env"]):
+        code = order["symbol"]
+        if order["state"] in ("cancelled", "filled"):
+            pending[code] = order
+            continue
+        quote = _price(snapshots.get(code), sell=True)
+        if (
+            not quote
+            or not order["price"]
+            or not _regular_session(order["market"])
+            or not callable(getattr(adapter, "cancel_order", None))
+        ):
+            continue
+        price = round_price(order["market"], quote, code=code)
+        if not price or price >= float(order["price"]):
+            continue
+        claimed = await db.update_order(
+            owner_id,
+            order["id"],
+            from_states=("submitted",),
+            values={"state": "cancelling", "reprice_pending": True, "error": None},
+        )
+        if not claimed:
+            continue
+        try:
+            await _verify_write(adapter, order)
+            await asyncio.to_thread(
+                adapter.cancel_order,
+                int(order["account_id"]),
+                order["trd_env"],
+                order["market"],
+                order_id=order["futu_order_id"],
+            )
+        except Exception as exc:
+            uncertain = _unknown_write(exc)
+            message = f"cancel failed: {type(exc).__name__}: {exc}"
+            summary.setdefault("cancel_errors", []).append(
+                {"order_id": order["id"], "error": message}
+            )
+            await db.update_order(
+                owner_id,
+                order["id"],
+                from_states=("cancelling",),
+                values={
+                    "state": "cancelling" if uncertain else "submitted",
+                    "reprice_pending": uncertain,
+                    "error": message,
+                },
+            )
+    return pending
 
 
 async def sync_cycle(
@@ -1122,25 +1342,38 @@ async def sync_cycle(
     risk_config: Mapping[str, Any] | None | object = _UNSET,
     equity_series: Sequence[Mapping[str, Any]] | None = None,
     position_entries: Mapping[str, Any] | None = None,
+    reconciliation=None,
 ) -> dict[str, Any]:
     """Run one rotation -> allocation -> policy -> execution cycle.
 
     Returns ``{"run", "orders", "rotation_run", "summary"}``. ``place=False``
     is the dry-run: allowed orders land in the non-blocking ``dry_run`` state
     and no adapter is called. ``risk_config`` defaults to the owner's risk
-    limits asset; pass ``None`` or ``{}`` to disable the risk overlay, or a
-    mapping to apply it directly. ``positions`` supply ``cost_price`` (and
+    limits asset. An explicit mapping overrides it, with the account stop
+    as fallback when no separate stop-loss fraction was supplied. ``positions`` supply ``cost_price`` (and
     optional ``opened_at``); ``position_entries`` / ``equity_series`` are the
     injection points for entries and equity history, and for ``max_holding_days``
     a missing opened date falls back to the owner's latest filled BUY order for
     that symbol (see ``autopilot_risk``).
     """
     db = db_module or _db()
-    cfg = validate_config(config if config is not None else await load_config(owner_id))
-    as_of_date = _parse_date(as_of)
+    cfg = validate_config(
+        config
+        if config is not None
+        else await load_config(
+            owner_id, as_of=as_of if isinstance(as_of, datetime) else None
+        )
+    )
+    as_of_date = autopilot_risk._date(
+        as_of, ledger.order_market({"code": cfg["symbols"][0]})
+    ) or _parse_date(as_of)
     run = await db.create_run(owner_id, trigger=trigger)
     summary: dict[str, Any] = {
         "skipped": False,
+        "reconciliation": [
+            {k: v for k, v in r.items() if k != "account_id"}
+            for r in reconciliation or ()
+        ],
         "rotation_run_id": None,
         "allocation": None,
         "skipped_intents": [],
@@ -1167,7 +1400,7 @@ async def sync_cycle(
                 "summary": summary,
             }
 
-        if broker_orders is not None:
+        if place and broker_orders is not None:
             await sync_broker_orders(
                 owner_id,
                 broker_orders,
@@ -1175,7 +1408,12 @@ async def sync_cycle(
                 paper_trial_id=cfg.get("paper_trial_id"),
                 symbols=cfg["symbols"],
                 configs=[cfg],
+                adapter=adapter,
+                summary=summary["reconciliation"],
             )
+        if broker_orders is not None:
+            for check in summary["reconciliation"]:
+                check.pop("account_id", None)
         if positions is not None:
             cfg["holdings"] = {}
             for row in positions:
@@ -1190,7 +1428,7 @@ async def sync_cycle(
             [symbol for symbol, qty in holdings.items() if qty > 0],
             snapshots,
             bars_by_code,
-            as_of_date,
+            as_of if isinstance(as_of, datetime) else as_of_date,
             config=cfg["rotation_config"],
             trigger="autopilot",
         )
@@ -1221,34 +1459,19 @@ async def sync_cycle(
         for row in snapshots:
             if isinstance(row, Mapping) and row.get("code") is not None:
                 snapshots_by_code[str(row["code"]).strip()] = row
-        cancel = getattr(adapter, "cancel_order", None)
-        if place and callable(cancel):
-            for order in await db.orders_in_states(owner_id, ("submitted",)):
-                if order["side"] != "SELL" or not order.get("futu_order_id"):
-                    continue
-                price = _price(snapshots_by_code.get(order["symbol"]), sell=True)
-                limit = order["price"]
-                if price is None or limit is None or price >= float(limit):
-                    continue
-                try:
-                    await asyncio.to_thread(
-                        cancel,
-                        int(order["account_id"]),
-                        order["trd_env"],
-                        order["market"],
-                        order_id=order["futu_order_id"],
+        pending = {}
+        if place:
+            pending = await _reprice_exits(
+                owner_id, db, adapter or _adapter(), cfg, snapshots_by_code, summary
+            )
+            for code, prior in pending.items():
+                if positions is not None and code not in holdings:
+                    await db.update_order(
+                        owner_id,
+                        prior["id"],
+                        from_states=(prior["state"],),
+                        values={"reprice_pending": False},
                     )
-                except Exception:
-                    continue
-                await db.update_order(
-                    owner_id,
-                    order["id"],
-                    from_states=("submitted",),
-                    values={
-                        "state": "cancelled",
-                        "error": f"repriced: limit {limit} > quote {price}",
-                    },
-                )
 
         intents, skipped = _intents(
             cfg=cfg,
@@ -1267,22 +1490,27 @@ async def sync_cycle(
                 if qty > 0
             ]
         )
+        stop = (cfg.get("risk") or {}).get("stop_pct")
         try:
             risk_cfg = (
-                await autopilot_risk.load_risk_config(owner_id, as_of=as_of_date)
+                await autopilot_risk.load_risk_config(
+                    owner_id, as_of=as_of if isinstance(as_of, datetime) else as_of_date
+                )
                 if risk_config is _UNSET
                 else risk_config
             )
+            risk_cfg = autopilot_risk.validate_config(risk_cfg or {})
+            if stop is not None:
+                risk_cfg.setdefault("stop_loss_pct", stop)
+            if risk_cfg.get("stop_loss_pct") is not None:
+                stop = risk_cfg["stop_loss_pct"]
             entries = _merge_risk_entries(position_entries)
-            if isinstance(risk_cfg, Mapping) and risk_cfg.get("max_holding_days"):
-                entries = await _with_filled_buy_entries(entries, db, owner_id, holdings)
-            if (
-                equity_series is None
-                and isinstance(risk_cfg, Mapping)
-                and (
-                    risk_cfg.get("daily_drawdown_pct")
-                    or risk_cfg.get("max_drawdown_pct")
+            if risk_cfg.get("max_holding_days"):
+                entries = await _with_filled_buy_entries(
+                    entries, db, owner_id, holdings, cfg["account_id"], cfg["trd_env"]
                 )
+            if equity_series is None and (
+                risk_cfg.get("daily_drawdown_pct") or risk_cfg.get("max_drawdown_pct")
             ):
                 equity_series = await _load_equity_series(
                     owner_id, cfg["account_id"], cfg["trd_env"]
@@ -1291,7 +1519,7 @@ async def sync_cycle(
                 config=risk_cfg,
                 positions=risk_positions,
                 snapshots=snapshots,
-                as_of=as_of_date,
+                as_of=as_of,
                 equity_series=equity_series,
                 position_entries=entries,
             )
@@ -1323,7 +1551,48 @@ async def sync_cycle(
             )
             summary["risk"]["deduped"] = risk["deduped"]
 
+        used_assets = set()
+        sellable = {
+            str(p.get("code")).strip().upper(): p.get("can_sell_qty")
+            for p in positions or ()
+        }
         for intent in intents:
+            prior = pending.get(intent["symbol"]) if intent["side"] == "SELL" else None
+            if intent["side"] == "SELL":
+                available = sellable.get(intent["symbol"].upper())
+                if prior:
+                    if prior["state"] == "filled":
+                        skipped.append(
+                            {
+                                "symbol": intent["symbol"],
+                                "action": "exit",
+                                "reason": "reprice target already filled",
+                            }
+                        )
+                        continue
+                    if not _regular_session(intent["market"]) or available is None:
+                        skipped.append(
+                            {
+                                "symbol": intent["symbol"],
+                                "action": "exit",
+                                "reason": "reprice awaits regular session and fresh sellable quantity",
+                            }
+                        )
+                        continue
+                    intent["qty"] = min(
+                        intent["qty"], float(prior["qty"]) - float(prior["dealt_qty"])
+                    )
+                if available is not None:
+                    intent["qty"] = min(intent["qty"], float(available))
+                if intent["qty"] <= 0:
+                    skipped.append(
+                        {
+                            "symbol": intent["symbol"],
+                            "action": "exit",
+                            "reason": "no quantity left to sell",
+                        }
+                    )
+                    continue
             if intent["action"] == "enter" and float(
                 holdings.get(intent["symbol"]) or 0.0
             ) > 0:
@@ -1339,6 +1608,8 @@ async def sync_cycle(
                 owner_id,
                 intent["symbol"],
                 states=BLOCKING_STATES,
+                account_id=cfg["account_id"],
+                trd_env=cfg["trd_env"],
                 side=None if intent["side"] == "BUY" else "SELL",
             )
             if existing is not None:
@@ -1364,7 +1635,13 @@ async def sync_cycle(
                 trd_env=cfg["trd_env"],
                 account_id=cfg["account_id"],
                 action=intent["action"],
-                state="proposed",
+                state="proposed" if place else "dry_run",
+                paper_trial_id=cfg.get("paper_trial_id"),
+                multiplier=intent["multiplier"],
+                risk_basis={
+                    "risk": {"stop_pct": stop},
+                    "total_capital": cfg["total_capital"],
+                },
                 idempotency_key=order_id,
                 created_at=_now(),
             )
@@ -1382,7 +1659,12 @@ async def sync_cycle(
             }
             try:
                 evaluation = await policy_evaluator.evaluate(
-                    action="order.place", context=context, owner_id=owner_id
+                    action="order.place",
+                    context=context,
+                    owner_id=owner_id,
+                    as_of=as_of if isinstance(as_of, datetime) else None,
+                    used_assets=used_assets,
+                    used_by=f"autopilot:{run['id']}",
                 )
                 verdict = evaluation.verdict
                 verdict_json = evaluation.model_dump(mode="json")
@@ -1396,13 +1678,13 @@ async def sync_cycle(
                     "input_digest": None,
                 }
 
-            if verdict == "allow":
+            if not place or verdict == "allow":
                 # A dry run records a non-blocking ``dry_run`` preview instead of
                 # an ``approved`` order, so it never blocks a later real cycle.
                 order = await db.update_order(
                     owner_id,
                     order_id,
-                    from_states=("proposed",),
+                    from_states=("proposed" if place else "dry_run",),
                     values={
                         "state": "approved" if place else "dry_run",
                         "policy_verdict": verdict_json,
@@ -1442,6 +1724,13 @@ async def sync_cycle(
                 )
             if order is None:
                 raise AutopilotConflict("order state changed during evaluation")
+            if prior and order["state"] in BLOCKING_STATES:
+                await db.update_order(
+                    owner_id,
+                    prior["id"],
+                    from_states=("cancelled",),
+                    values={"reprice_pending": False},
+                )
             orders.append(order)
             summary["orders"].append(
                 {
@@ -1508,12 +1797,11 @@ async def submit_order(
     adapter: Any | None = None,
     db_module: Any | None = None,
 ) -> dict[str, Any]:
-    """Send one approved order to Futu OpenD (idempotency key = order id).
+    """Send one approved order to OpenD with its id as idempotency key.
 
     Claims ``approved -> submitted`` with a guarded update before calling the
     adapter, so a second call (or a concurrent worker) cannot send again.
-    Broker errors land in ``failed`` with the error text; a REAL order is
-    refused without ``FUTU_TRADE_UNLOCK_PASSWORD_MD5`` in the environment.
+    Only verified simulation accounts may submit.
     """
     db = db_module or _db()
     order = await _require_order(db, owner_id, order_id)
@@ -1521,50 +1809,29 @@ async def submit_order(
         raise AutopilotConflict(
             f"order is {order['state']}; only an approved order can be submitted"
         )
-    if order["trd_env"] == "REAL":
-        md5 = (os.environ.get("FUTU_TRADE_UNLOCK_PASSWORD_MD5") or "").strip()
-        md5_error = None
-        if not md5:
-            md5_error = (
-                "REAL order refused: FUTU_TRADE_UNLOCK_PASSWORD_MD5 is not set"
-            )
-        elif not _MD5_RE.match(md5):
-            md5_error = (
-                "REAL order refused: FUTU_TRADE_UNLOCK_PASSWORD_MD5 must be a "
-                "32-character hex MD5"
-            )
-        if md5_error is not None:
-            return await db.update_order(
-                owner_id,
-                order["id"],
-                from_states=("approved",),
-                values={
-                    "state": "failed",
-                    "submitted_at": _now(),
-                    "error": md5_error,
-                },
-            )
+    api = adapter if adapter is not None else _adapter()
     try:
-        account_id = int(str(order["account_id"]).strip())
-    except ValueError:
+        await _verify_write(api, order)
+        account_id = int(order["account_id"])
+    except Exception as exc:
         return await db.update_order(
             owner_id,
             order["id"],
             from_states=("approved",),
-            values={
-                "state": "failed",
-                "error": f"account_id is not an integer: {order['account_id']!r}",
-            },
+            values={"state": "failed", "error": f"{type(exc).__name__}: {exc}"},
         )
     claimed = await db.update_order(
         owner_id,
         order["id"],
         from_states=("approved",),
-        values={"state": "submitted", "submitted_at": _now()},
+        values={
+            "state": "submitted",
+            "submitted_at": _now(),
+            "price": round_price(order["market"], order["price"], code=order["symbol"]),
+        },
     )
     if claimed is None:
         raise AutopilotConflict("order was already submitted or is no longer approved")
-    api = adapter if adapter is not None else _adapter()
     attempt = 0
     while True:
         try:
@@ -1590,7 +1857,7 @@ async def submit_order(
                 continue
             # A timeout/connection loss on a write may already have placed the
             # order: keep it open for reconciliation instead of failed (retryable).
-            unknown = getattr(exc, "code", None) == "outcome_unknown"
+            unknown = _unknown_write(exc)
             return await db.update_order(
                 owner_id,
                 order["id"],
@@ -1608,6 +1875,7 @@ async def submit_order(
         values={
             "state": "deduped" if deduped else "submitted",
             "futu_order_id": _futu_order_id(result.get("orders")),
+            "price": result.get("price", claimed.get("price")),
         },
     )
 
@@ -1619,105 +1887,16 @@ async def reconcile_order(
     adapter: Any | None = None,
     db_module: Any | None = None,
 ) -> dict[str, Any]:
-    """Resolve an ``outcome_unknown`` order against recent broker orders.
-
-    Queries the broker order list over the last ``RECONCILE_LOOKBACK_DAYS``
-    days (default 7) so an order placed near midnight is still found the next
-    day. Looks for a broker row whose ``remark`` equals the order's
-    ``idempotency_key`` (or whose ``order_id`` equals a recorded
-    ``futu_order_id``). Found -> ``submitted`` with that broker id. Not found
-    -> stays ``outcome_unknown`` (still blocking the symbol) with a note; the
-    owner decides manually. A query error also leaves it ``outcome_unknown``.
-    """
     db = db_module or _db()
     order = await _require_order(db, owner_id, order_id)
-    if order["state"] != "outcome_unknown":
+    if order["state"] not in _BROKER_STATES:
         raise AutopilotConflict(
-            f"order is {order['state']}; only outcome_unknown can be reconciled"
+            f"order is {order['state']}; no outstanding broker result"
         )
-    api = adapter if adapter is not None else _adapter()
-    today = _now().date()
-    start = (today - timedelta(days=RECONCILE_LOOKBACK_DAYS)).isoformat()
-    end = today.isoformat()
-    try:
-        account_id = int(str(order["account_id"]).strip())
-        rows = list(
-            await asyncio.to_thread(
-                api.orders,
-                account_id,
-                str(order["trd_env"]),
-                str(order["market"]),
-                start=start,
-                end=end,
-                refresh_cache=True,
-            )
-            or []
-        )
-        # order_list_query only covers the current trading day; after a day
-        # roll the order must be read from history to find its terminal state.
-        history = getattr(api, "order_history", None)
-        if callable(history):
-            try:
-                rows.extend(
-                    await asyncio.to_thread(
-                        history,
-                        account_id,
-                        str(order["trd_env"]),
-                        str(order["market"]),
-                        start=start,
-                        end=end,
-                    )
-                    or []
-                )
-            except Exception:
-                pass
-    except Exception as exc:
-        return (
-            await db.update_order(
-                owner_id,
-                order["id"],
-                from_states=("outcome_unknown",),
-                values={
-                    "error": f"reconcile failed: {type(exc).__name__}: {exc}"
-                },
-            )
-            or order
-        )
-    match = None
-    for row in rows or []:
-        if not isinstance(row, Mapping):
-            continue
-        remark = row.get("remark")
-        broker_id = row.get("order_id")
-        if remark in (order["idempotency_key"], order["id"]) or (
-            order.get("futu_order_id") is not None
-            and str(broker_id) == str(order["futu_order_id"])
-        ):
-            match = row
-            break
-    if match is None:
-        return (
-            await db.update_order(
-                owner_id,
-                order["id"],
-                from_states=("outcome_unknown",),
-                values={
-                    "error": f"outcome_unknown: not found in broker orders "
-                    f"since {start}; resolve manually before re-ordering"
-                },
-            )
-            or order
-        )
-    return await db.update_order(
-        owner_id,
-        order["id"],
-        from_states=("outcome_unknown",),
-        values={
-            "state": "submitted",
-            "futu_order_id": _futu_order_id([match]),
-            "error": None,
-        },
+    await reconcile_open_orders(
+        owner_id, adapter=adapter, db_module=db, order_id=order["id"]
     )
+    return await _require_order(db, owner_id, order_id)
 
 
 async def approve_order(

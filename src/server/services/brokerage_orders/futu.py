@@ -91,6 +91,13 @@ class FutuOrderAdapter(OrderAdapter):
 
     vendor = VENDOR
 
+    @staticmethod
+    def check_write(account_id: Any, trd_env: str) -> None:
+        # Parsing also serves historical REAL status queries. Gate dispatch only.
+        from mcp_servers.futu_opend.adapter import require_write_env
+
+        require_write_env(account_id, trd_env)
+
     def parse_request(self, tool: str, args: Mapping[str, Any]) -> BrokerOrder | None:
         entry = order_tool(VENDOR, tool)
         if entry is None:

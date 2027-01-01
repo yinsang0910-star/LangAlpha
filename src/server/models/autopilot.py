@@ -15,8 +15,9 @@ class AutopilotConfigOut(BaseModel):
     symbols: list[str] = Field(default_factory=list)
     total_capital: float
     lot_size: dict[str, int] = Field(default_factory=dict)
-    order_type: str = "NORMAL"
-    days: int = 90
+    order_type: str
+    days: int
+    risk: dict[str, float] | None = None
     rotation_config: dict[str, Any] | None = None
     allocation_config: dict[str, Any] | None = None
     holdings: dict[str, float] = Field(default_factory=dict)
@@ -56,6 +57,10 @@ class AutopilotOrderOut(BaseModel):
     error: str | None = None
     idempotency_key: str
     paper_recorded_at: datetime | None = None
+    paper_skipped_at: datetime | None = None
+    paper_trial_id: str | None = None
+    filled_at: datetime | None = None
+    reconciled_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
     decided_at: datetime | None = None

@@ -43,6 +43,8 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time
 from typing import Any
 
+from src.server.services import ledger, policy_evaluator
+
 RISK_SCOPE = {"risk": "limits"}
 _PCT_KEYS = ("stop_loss_pct", "take_profit_pct", "daily_drawdown_pct", "max_drawdown_pct")
 _CONFIG_KEYS = frozenset({*_PCT_KEYS, "max_holding_days", "max_drawdown_halt_all"})
@@ -67,17 +69,17 @@ def _positive(value: Any) -> float | None:
     return number if number is not None and number > 0 else None
 
 
-def _date(value: Any) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
+def _date(value: Any, market: str = "") -> date | None:
     if isinstance(value, str):
         try:
-            return date.fromisoformat(value.strip()[:10])
+            value = datetime.fromisoformat(value.strip())
         except ValueError:
             return None
-    return None
+    if isinstance(value, datetime):
+        return (
+            value.astimezone(ledger.exchange_zone(market)) if value.tzinfo else value
+        ).date()
+    return value if isinstance(value, date) else None
 
 
 def validate_config(config: Any) -> dict[str, Any]:
@@ -125,7 +127,9 @@ async def load_risk_config(
     if isinstance(as_of, datetime):
         effective = as_of if as_of.tzinfo else as_of.replace(tzinfo=UTC)
     elif as_of is not None:
-        effective = datetime.combine(as_of, time(23, 59, 59), tzinfo=UTC)
+        effective = min(
+            datetime.combine(as_of, time.max, tzinfo=UTC), datetime.now(UTC)
+        )
     assets = await private_assets.active_policies(
         owner_id, as_of=effective, scope=RISK_SCOPE
     )
@@ -134,21 +138,29 @@ async def load_risk_config(
         if not isinstance(structured, Mapping):
             structured = (asset.get("version") or {}).get("structured")
         if isinstance(structured, Mapping) and structured:
-            return validate_config(structured)
+            config = validate_config(structured)
+            await policy_evaluator.record_asset_use(
+                owner_id, asset, "risk:limits", set()
+            )
+            return config
     return None
 
 
-def _equity_points(series: Any) -> list[tuple[date, float]]:
+def _equity_points(series: Any, market: str, as_of) -> list[tuple[date, float]]:
     points: list[tuple[date, float]] = []
     if not isinstance(series, Sequence) or isinstance(series, (str, bytes)):
         return points
     for row in series:
         if not isinstance(row, Mapping):
             continue
-        when = _date(row.get("date") or row.get("at") or row.get("observed_at"))
-        value = _positive(row.get("equity"))
+        at = row.get("date") or row.get("at") or row.get("observed_at")
+        if isinstance(as_of, datetime) and isinstance(at, datetime):
+            if ledger._dt(at, market) > ledger._dt(as_of, market):
+                continue
+        when = _date(at, market)
+        value = _number(row.get("equity"))
         if value is None:
-            value = _positive(row.get("total_assets"))
+            value = _number(row.get("total_assets"))
         if when is not None and value is not None:
             points.append((when, value))
     points.sort(key=lambda point: point[0])
@@ -165,7 +177,15 @@ def evaluate(
     position_entries: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate the limits against current holdings; pure, no I/O."""
-    as_of_date = _date(as_of)
+    market = next(
+        (
+            ledger.order_market(r)
+            for r in (*positions, *snapshots)
+            if isinstance(r, Mapping) and ledger.order_market(r)
+        ),
+        "",
+    )
+    as_of_date = _date(as_of, market)
     if as_of_date is None:
         raise RiskInvalid("as_of must be an ISO date or datetime")
     cfg = validate_config(config) if config is not None else {}
@@ -206,9 +226,14 @@ def evaluate(
         cost = _positive(row.get("cost_price"))
         if cost is None:
             cost = _positive(entry.get("cost_price"))
-        opened = _date(row.get("opened_at")) or _date(row.get("entry_date"))
+        venue = ledger.order_market(row, market)
+        opened = _date(row.get("opened_at"), venue) or _date(
+            row.get("entry_date"), venue
+        )
         if opened is None:
-            opened = _date(entry.get("opened_at")) or _date(entry.get("entry_date"))
+            opened = _date(entry.get("opened_at"), venue) or _date(
+                entry.get("entry_date"), venue
+            )
         reasons: list[str] = []
         if stop is not None or take is not None:
             price = prices.get(code)
@@ -226,7 +251,7 @@ def evaluate(
             if opened is None:
                 notes.append(f"risk: {code}: no opened_at, max_holding_days skipped")
             else:
-                held = (as_of_date - opened).days
+                held = (_date(as_of, venue) - opened).days
                 if held >= max_days:
                     reasons.append(f"max_holding_days: held {held}d >= {max_days}d")
         if reasons:
@@ -249,7 +274,11 @@ def evaluate(
             "or max_drawdown_pct"
         )
     if cfg.get("daily_drawdown_pct") or cfg.get("max_drawdown_pct"):
-        points = [point for point in _equity_points(equity_series) if point[0] <= as_of_date]
+        points = [
+            point
+            for point in _equity_points(equity_series, market, as_of)
+            if point[0] <= as_of_date
+        ]
         if not points:
             notes.append("risk: no equity data, daily_drawdown/max_drawdown skipped")
         else:
@@ -257,7 +286,7 @@ def evaluate(
             daily = cfg.get("daily_drawdown_pct")
             if daily is not None:
                 day_points = [value for when, value in points if when == as_of_date]
-                if not day_points:
+                if not day_points or day_points[0] <= 0:
                     notes.append(
                         f"risk: no day-open equity for {as_of_date.isoformat()}, "
                         "daily_drawdown skipped"
@@ -270,7 +299,7 @@ def evaluate(
                         if halt_all:
                             block_all.append(f"{reason} (halt_all)")
             max_dd = cfg.get("max_drawdown_pct")
-            if max_dd is not None:
+            if max_dd is not None and any(value > 0 for _, value in points):
                 peak = max(value for _, value in points)
                 drawdown = (peak - current) / peak
                 if drawdown >= max_dd:
