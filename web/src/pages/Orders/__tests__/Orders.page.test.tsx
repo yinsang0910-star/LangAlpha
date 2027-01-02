@@ -224,7 +224,7 @@ describe('the orders page', () => {
     getOrders.mockResolvedValue({ items: [], next_cursor: null });
     renderPage('/orders');
     // Both halves of that answer load their clients on demand.
-    expect(await screen.findByText(/No brokerage connected/, {}, { timeout: 5000 })).toBeInTheDocument();
+    expect(await screen.findByText(/No brokerage orders placed through chat/, {}, { timeout: 5000 })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Connect a brokerage' })).toBeInTheDocument();
     expect(screen.queryByText(/No orders yet/)).toBeNull();
   });

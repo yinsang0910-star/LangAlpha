@@ -1,7 +1,7 @@
 {
   "empty": {
     "noOrders": "No orders yet. When the agent places one, it lands here.",
-    "noBrokerage": "No brokerage connected. Connect one and every order the agent places lands here.",
+    "noBrokerage": "No brokerage orders placed through chat yet. See Risk & approvals for scheduled orders and Accounts & reconciliation for paper account balances, positions, and order history.",
     "noBrokerageAction": "Connect a brokerage"
   },
   "noMatches": "No orders match these filters.",
