@@ -122,6 +122,9 @@ function Test-AodinkProcess([int]$ProcessId, [string]$Role) {
             $owned = (Test-PathMention $cmd $Root) -or (Test-PathMention $exe $Root)
             return $owned -and (($cmd -match 'redis-server') -or ($exe -match 'redis-server'))
         }
+        'futu' {
+            return (Test-PathMention $cmd $Repo) -and ($cmd -match 'futu_opend_adapter')
+        }
         default { return $false }
     }
 }
@@ -174,6 +177,21 @@ if ($VerifyPid -gt 0) {
     if (Test-AodinkProcess $VerifyPid $VerifyRole) { Write-Output 'AODINK_PROCESS'; exit 0 }
     Write-Output 'NOT_AODINK_PROCESS'
     exit 1
+}
+
+# 5) Futu OpenD adapter (optional): stopped only when .env holds its token.
+$adapterToken = if ($DotEnv.ContainsKey('FUTU_OPEND_ADAPTER_TOKEN') -and $DotEnv['FUTU_OPEND_ADAPTER_TOKEN']) { $DotEnv['FUTU_OPEND_ADAPTER_TOKEN'] } else { '' }
+if ($adapterToken) {
+    $adapterListen = if ($DotEnv.ContainsKey('FUTU_OPEND_ADAPTER_LISTEN') -and $DotEnv['FUTU_OPEND_ADAPTER_LISTEN']) { $DotEnv['FUTU_OPEND_ADAPTER_LISTEN'] } else { '127.0.0.1:7783' }
+    $FutuPort = 7783
+    if ($adapterListen -match ':(\d+)$') { $FutuPort = [int]$Matches[1] }
+    if (Test-Listening $FutuPort) {
+        Stop-Port $FutuPort 'futu-adapter' (Join-Path $Root 'futu-adapter.pid') 'futu'
+    } else {
+        Write-Host "[futu-adapter] not running on port $FutuPort"
+    }
+} else {
+    Write-Host '[futu-adapter] not managed (FUTU_OPEND_ADAPTER_TOKEN unset)'
 }
 
 # 4) Frontend

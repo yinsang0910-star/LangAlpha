@@ -36,6 +36,9 @@ set "LOG=%HOME_DIR%\logs\autopilot.log"
 set "FAIL_LOG=%HOME_DIR%\logs\autopilot-failures.log"
 set "PY=%REPO%\.venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
+set "LOG_MAX_BYTES=8388608"
+call :rotate_log "%LOG%"
+call :rotate_log "%FAIL_LOG%"
 echo ==== %DATE% %TIME% market=%MARKET% trigger=%TRIGGER% owner=%OWNER% ====>>"%LOG%"
 
 "%PY%" "%REPO%\scripts\ops\check_trading_day.py" --market %MARKET% --require-open %FORCE% >>"%LOG%" 2>&1
@@ -68,3 +71,13 @@ exit /b 1
 :record_failure
 echo %DATE% %TIME% autopilot market=%MARKET% trigger=%TRIGGER% exit=%RC% >>"%FAIL_LOG%"
 exit /b %RC%
+
+:rotate_log
+rem Rotate one log past LOG_MAX_BYTES to <name>.1 so it never grows without bound.
+if not exist "%~1" exit /b 0
+set "LOG_BYTES="
+for %%F in ("%~1") do set "LOG_BYTES=%%~zF"
+if not defined LOG_BYTES exit /b 0
+if %LOG_BYTES% LEQ %LOG_MAX_BYTES% exit /b 0
+move /Y "%~1" "%~1.1" >nul
+exit /b 0

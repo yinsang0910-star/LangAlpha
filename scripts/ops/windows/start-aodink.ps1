@@ -41,6 +41,14 @@ function Read-DotEnv([string]$Path) {
 
 $DotEnv = Read-DotEnv (Join-Path $Repo '.env')
 
+function Rotate-Log([string]$Path, [long]$MaxBytes = 8388608) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $size = (Get-Item -LiteralPath $Path).Length
+    if ($size -le $MaxBytes) { return }
+    Move-Item -LiteralPath $Path -Destination "$Path.1" -Force
+    Write-Host "[logs] rotated $(Split-Path -Leaf $Path) ($size bytes) -> .1"
+}
+
 function Log([string]$Message) {
     $line = "{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $Message
     Add-Content -Path $ProgressLog -Value $line -Encoding UTF8
@@ -97,6 +105,7 @@ function Start-Detached([string]$CommandLine, [string]$WorkDir, [string]$Label) 
     return [int]$r.ProcessId
 }
 
+Rotate-Log $ProgressLog
 try {
     if (-not (Test-Path $Repo)) { throw "Repo path not found: $Repo" }
     if ($DotEnv.ContainsKey('DB_PASSWORD')) { $env:PGPASSWORD = $DotEnv['DB_PASSWORD'] }
@@ -105,6 +114,8 @@ try {
     if (Test-Listening $PgPort) {
         Log "[pg] already running on 127.0.0.1:$PgPort"
     } else {
+        Rotate-Log (Join-Path $Logs 'postgres.log')
+        Rotate-Log (Join-Path $Logs 'pg-ctl-start.log')
         $pgCmd = "cmd.exe /c $Root\pgsql\bin\pg_ctl.exe -D $Root\pgdata -l $Logs\postgres.log start >> $Logs\pg-ctl-start.log 2>&1"
         Start-Detached $pgCmd $Root 'pg' | Out-Null
         if (-not (Wait-Port $PgPort 30)) { throw "PostgreSQL failed to start; see $Logs\postgres.log and $Logs\pg-ctl-start.log" }
@@ -122,6 +133,7 @@ try {
     if (Test-Listening $RedisPort) {
         Log "[redis] already running on 127.0.0.1:$RedisPort"
     } else {
+        Rotate-Log (Join-Path $Logs 'redis-stdout.log')
         $redisCmd = "cmd.exe /c $Root\redis\redis-server.exe $Root\redis\redis.conf >> $Logs\redis-stdout.log 2>&1"
         Start-Detached $redisCmd "$Root\redis" 'redis' | Out-Null
         if (-not (Wait-Port $RedisPort 15)) { throw "Redis failed to start; see $Logs\redis-stdout.log" }
@@ -147,6 +159,8 @@ try {
         Log "[backend] already running on 127.0.0.1:$BackendPort"
     } else {
         $futuDir = if ($DotEnv.ContainsKey('FUTU_HISTORY_DIR') -and $DotEnv['FUTU_HISTORY_DIR']) { $DotEnv['FUTU_HISTORY_DIR'] } else { Join-Path $Root 'futu_history' }
+        Rotate-Log (Join-Path $Logs 'backend.log')
+        Rotate-Log (Join-Path $Logs 'backend.err.log')
         $cmd = "cmd.exe /c set PYTHONUTF8=1&& set `"FUTU_HISTORY_DIR=$futuDir`"&& cd /d `"$Repo`"&& .venv\Scripts\python.exe -X utf8 `"$Repo\server.py`" --host 127.0.0.1 --port $BackendPort >> `"$Logs\backend.log`" 2>> `"$Logs\backend.err.log`""
         $bgPid = Start-Detached $cmd $Repo 'backend'
         Set-Content -Path (Join-Path $Root 'backend.pid') -Value $bgPid -Encoding ASCII
@@ -158,10 +172,36 @@ try {
         Log "[backend] started (pid $bgPid) on 127.0.0.1:$BackendPort"
     }
 
+    # 3b) Futu OpenD MCP adapter (optional). Started hidden only when .env holds
+    # its token; otherwise skipped entirely, and the read-only ledger path works.
+    $adapterToken = if ($DotEnv.ContainsKey('FUTU_OPEND_ADAPTER_TOKEN') -and $DotEnv['FUTU_OPEND_ADAPTER_TOKEN']) { $DotEnv['FUTU_OPEND_ADAPTER_TOKEN'] } else { '' }
+    if ($adapterToken) {
+        $adapterListen = if ($DotEnv.ContainsKey('FUTU_OPEND_ADAPTER_LISTEN') -and $DotEnv['FUTU_OPEND_ADAPTER_LISTEN']) { $DotEnv['FUTU_OPEND_ADAPTER_LISTEN'] } else { '127.0.0.1:7783' }
+        $FutuPort = 7783
+        if ($adapterListen -match ':(\d+)$') { $FutuPort = [int]$Matches[1] }
+        if (Test-Listening $FutuPort) {
+            Log "[futu-adapter] already running on 127.0.0.1:$FutuPort"
+        } else {
+            Rotate-Log (Join-Path $Logs 'futu-adapter.log')
+            Rotate-Log (Join-Path $Logs 'futu-adapter.err.log')
+            $cmd = "cmd.exe /c set PYTHONUTF8=1&& cd /d `"$Repo`"&& `"$Repo\.venv\Scripts\python.exe`" -X utf8 -m src.server.futu_opend_adapter >> `"$Logs\futu-adapter.log`" 2>> `"$Logs\futu-adapter.err.log`""
+            Start-Detached $cmd $Repo 'futu-adapter' | Out-Null
+            if (Wait-Port $FutuPort 20) {
+                Log "[futu-adapter] started on 127.0.0.1:$FutuPort"
+            } else {
+                Log "[futu-adapter] did not open $FutuPort; see $Logs\futu-adapter.err.log (optional; backend continues, read-only ledger path still works)"
+            }
+        }
+    } else {
+        Log '[futu-adapter] not managed: FUTU_OPEND_ADAPTER_TOKEN is unset (read-only ledger path still works)'
+    }
+
     # 4) Frontend (Vite dev server, proxies /api/v1 -> backend), 127.0.0.1:5173
     if (Test-Listening $FrontendPort) {
         Log "[web] already running on 127.0.0.1:$FrontendPort"
     } else {
+        Rotate-Log (Join-Path $Logs 'frontend.log')
+        Rotate-Log (Join-Path $Logs 'frontend.err.log')
         $cmd = "cmd.exe /c set VITE_PROXY_BACKEND=http://127.0.0.1:$BackendPort&& cd /d $Repo\web&& pnpm dev --host 127.0.0.1 --port $FrontendPort --strictPort >> $Logs\frontend.log 2>> $Logs\frontend.err.log"
         $bgPid = Start-Detached $cmd "$Repo\web" 'web'
         Set-Content -Path (Join-Path $Root 'frontend.pid') -Value $bgPid -Encoding ASCII

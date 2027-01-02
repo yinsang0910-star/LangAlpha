@@ -158,7 +158,7 @@ async def test_research_graph_chats_without_computer():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", [None, "openai"])
+@pytest.mark.parametrize("provider", [None, "openai", "opencode-go-chat"])
 async def test_missing_model_guidance_and_sole_key(monkeypatch, provider):
     from contextlib import nullcontext
     from fastapi import HTTPException
@@ -241,3 +241,42 @@ async def test_paper_section_reads_owner_gate_only(monkeypatch, minimum):
         private_assets.record_usage.assert_awaited_once_with(
             "u", "g", version_no=1, used_by="thread:t"
         )
+
+@pytest.mark.asyncio
+async def test_only_the_opencode_gateway_key_picks_its_first_model(monkeypatch):
+    from src.server.services import thread_agent
+    from src.server.services.llm import config
+
+    monkeypatch.setattr(
+        config, "deployment_key",
+        lambda p: "configured" if p.startswith("opencode-") else None,
+    )
+    assert await thread_agent._connected_model("u", False) == "glm-5.3-go"
+
+
+@pytest.mark.asyncio
+async def test_an_opencode_byok_key_is_found_under_the_gateway_connection(monkeypatch):
+    from src.server.services import thread_agent
+    from src.server.services.llm import config, user_models
+    import src.server.database.api_keys as api_keys
+
+    monkeypatch.setattr(config, "deployment_key", lambda p: None)
+    monkeypatch.setattr(user_models, "get_model_preference", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        api_keys,
+        "get_byok_configs_for_providers",
+        AsyncMock(return_value={"opencode-go": {"api_key": "k", "base_url": None}}),
+    )
+    assert await thread_agent._connected_model("u", True) == "glm-5.3-go"
+
+
+@pytest.mark.asyncio
+async def test_two_connected_providers_do_not_guess_a_model(monkeypatch):
+    from src.server.services import thread_agent
+    from src.server.services.llm import config
+
+    monkeypatch.setattr(
+        config, "deployment_key",
+        lambda p: "configured" if p.startswith("opencode-") or p == "openai" else None,
+    )
+    assert await thread_agent._connected_model("u", False) is None

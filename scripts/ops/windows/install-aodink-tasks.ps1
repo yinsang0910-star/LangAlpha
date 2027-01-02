@@ -7,6 +7,7 @@
 #   Aodink-Autopilot-HK    every 5 min, 09:25-16:15 local (HK session window)
 #   Aodink-Autopilot-US    every 5 min, 21:25-05:05 local (US winter/summer window)
 #   Aodink-Ledger-Sync     daily 17:10 local (ledger reconciliation)
+#   Aodink-Prune-Runs      weekly Sunday 04:10 local (prune old run detail)
 # Wrappers precheck the exchange calendar with scripts\ops\check_trading_day.py,
 # so a holiday skips selection and only runs the lightweight ledger sync.
 # Actions go through wscript.exe //B //Nologo on the .vbs launchers, so no
@@ -70,6 +71,14 @@ $tasks = @(
             '--home', "`"$Root`"", '--repo', "`"$Repo`""
         )
         Triggers = @(New-ScheduledTaskTrigger -Daily -At '17:10')
+    },
+    @{
+        Name = 'Aodink-Prune-Runs'
+        Action = New-WscriptAction (Join-Path $WindowsDir 'run-prune-runs.vbs') @(
+            '--owner-id', "`"$OwnerId`"",
+            '--home', "`"$Root`"", '--repo', "`"$Repo`""
+        )
+        Triggers = @(New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At '04:10')
     }
 )
 

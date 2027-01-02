@@ -105,6 +105,10 @@ _PROBES: dict[str, _Probe] = {
     "MONID_API_KEY": _Probe(
         "GET", _monid_base, "/v1/auth/whoami", "Authorization", bearer=True,
     ),
+    # OpenCode Go lists its models at the gateway's OpenAI-shaped /v1/models.
+    "OPENCODE_API_KEY": _Probe(
+        "GET", "https://opencode.ai/inference/go", "/v1/models", "Authorization", bearer=True,
+    ),
     "DAYTONA_API_KEY": _Probe(
         "GET", _daytona_base, "/sandbox", "Authorization", bearer=True,
         params={"limit": 1},

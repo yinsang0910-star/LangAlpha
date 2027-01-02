@@ -45,31 +45,56 @@ logger = logging.getLogger(__name__)
 
 
 async def _connected_model(user_id: str, is_byok: bool) -> str | None:
-    """Only infer a destination for private prompts when exactly one provider is configured."""
+    """The first model of the one connected provider, when only one is configured.
+
+    A gateway's APIs are one connection: OpenCode Go's Anthropic, Responses and
+    Chat routes each name the gateway's models and take the gateway's key, so
+    they count once, not once per route.
+    """
     from src.llms.llm import LLM
     from src.server.database.api_keys import get_byok_configs_for_providers
+    from src.server.services.llm.byok import byok_candidates, key_fits
     from src.server.services.llm.config import deployment_key
     from src.server.services.llm.user_models import get_model_preference
 
-    candidates = {}
+    mc = LLM.get_model_config()
+    # connection -> (provider, model, candidate key slugs, any credential)
+    groups: dict[str, tuple[str, str, list[str], bool]] = {}
     if is_byok:
         prefs = await get_model_preference(user_id, cached=False)
         for entry in prefs.get("custom_models") or []:
-            if entry.get("provider") and entry.get("name"):
-                candidates.setdefault(entry["provider"], entry["name"])
-    for name, info in LLM.get_model_config().listed_models():
+            provider, name = entry.get("provider"), entry.get("name")
+            if provider and name:
+                groups.setdefault(
+                    mc.connection_of(provider),
+                    (provider, name, byok_candidates(provider, mc), True),
+                )
+    for name, info in mc.listed_models():
         if provider := info.get("provider"):
-            candidates.setdefault(provider, name)
+            groups.setdefault(
+                mc.connection_of(provider),
+                (provider, name, byok_candidates(provider, mc), False),
+            )
+    slugs = sorted({slug for _, _, candidates, _ in groups.values() for slug in candidates})
     keys = (
-        await get_byok_configs_for_providers(user_id, list(candidates))
+        await get_byok_configs_for_providers(user_id, slugs)
         if is_byok
         else {}
     )
-    connected = [
-        name
-        for provider, name in candidates.items()
-        if keys.get(provider, {}).get("api_key") or deployment_key(provider)
-    ]
+    connected = []
+    for provider, name, candidates, any_credential in groups.values():
+        stored = any(
+            keys.get(slug, {}).get("api_key")
+            and (
+                any_credential
+                or key_fits(
+                    provider, slug, has_base_url=bool(keys[slug].get("base_url")), mc=mc
+                )
+            )
+            for slug in candidates
+        )
+        if stored or (not any_credential and deployment_key(provider)):
+            connected.append(name)
     return connected[0] if len(connected) == 1 else None
 
 

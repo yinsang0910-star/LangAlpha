@@ -26,7 +26,7 @@ _UNPRICED_KEYS: frozenset[str] = frozenset()
 def _shipped_default_models() -> list[tuple[str, str]]:
     """``(where, key)`` for every model a fresh install runs without choosing one."""
     found: list[tuple[str, str]] = []
-    llm = yaml.safe_load((_REPO / "agent_config.yaml").read_text()).get("llm") or {}
+    llm = yaml.safe_load((_REPO / "agent_config.yaml").read_text(encoding="utf-8")).get("llm") or {}
     for field in ("name", "background", "compaction", "fetch"):
         if llm.get(field):
             found.append((f"agent_config.yaml llm.{field}", llm[field]))
@@ -34,7 +34,7 @@ def _shipped_default_models() -> list[tuple[str, str]]:
 
     # Literal presets, should the wizard set one again; its provider path
     # reads its choices off the manifest.
-    configure = (_REPO / "scripts" / "configure.sh").read_text()
+    configure = (_REPO / "scripts" / "configure.sh").read_text(encoding="utf-8")
     found.extend(
         (f"configure.sh {field}", key)
         for field, key in re.findall(

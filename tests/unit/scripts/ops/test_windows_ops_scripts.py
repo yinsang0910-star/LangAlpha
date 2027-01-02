@@ -22,6 +22,8 @@ SCRIPTS = (
     "run-autopilot.vbs",
     "run-ledger-sync.cmd",
     "run-ledger-sync.vbs",
+    "run-prune-runs.cmd",
+    "run-prune-runs.vbs",
     "install-aodink-tasks.ps1",
     "README.md",
 )
@@ -112,16 +114,19 @@ def test_install_registers_both_sessions_and_ledger_sync_hidden():
         "Aodink-Autopilot-HK",
         "Aodink-Autopilot-US",
         "Aodink-Ledger-Sync",
+        "Aodink-Prune-Runs",
     ):
         assert name in text
     assert "09:25" in text and "21:25" in text and "17:10" in text
+    assert "-DaysOfWeek Sunday" in text and "04:10" in text
+    assert "run-prune-runs.vbs" in text
     assert "New-TimeSpan -Hours 7 -Minutes 40" in text
     assert "//B" in text and "//Nologo" in text and "wscript.exe" in text
     assert "-DryRun" in text
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Script Host")
-@pytest.mark.parametrize("launcher", ["run-autopilot", "run-ledger-sync"])
+@pytest.mark.parametrize("launcher", ["run-autopilot", "run-ledger-sync", "run-prune-runs"])
 def test_vbs_forwards_arguments(tmp_path, launcher):
     folder = tmp_path / "scheduled task"
     folder.mkdir()
@@ -144,6 +149,8 @@ def test_cmd_and_vbs_files_use_crlf_line_endings():
         "run-autopilot.vbs",
         "run-ledger-sync.cmd",
         "run-ledger-sync.vbs",
+        "run-prune-runs.cmd",
+        "run-prune-runs.vbs",
         "start-services.vbs",
     ):
         raw = (WINDOWS / name).read_bytes()
@@ -220,3 +227,85 @@ def test_windows_wrappers_accept_help_free_unknown_option_error():
     )
     assert done.returncode == 2
     assert "unknown option" in done.stdout + done.stderr
+
+def test_logs_rotate_instead_of_growing_without_bound():
+    for name in ("run-autopilot.cmd", "run-ledger-sync.cmd", "run-prune-runs.cmd"):
+        text = _read(name)
+        assert "LOG_MAX_BYTES=8388608" in text, name
+        assert 'call :rotate_log "%LOG%"' in text, name
+        assert "move /Y" in text and ".1" in text, name
+    start = _read("start-aodink.ps1")
+    assert "function Rotate-Log" in start and "$MaxBytes = 8388608" in start
+    for log in (
+        "backend.log",
+        "backend.err.log",
+        "frontend.log",
+        "frontend.err.log",
+        "postgres.log",
+        "redis-stdout.log",
+        "futu-adapter.log",
+        "futu-adapter.err.log",
+    ):
+        assert f"Rotate-Log (Join-Path $Logs '{log}')" in start, log
+    assert "Rotate-Log $ProgressLog" in start
+
+
+def test_prune_wrapper_and_weekly_hidden_task():
+    cmd = _read("run-prune-runs.cmd")
+    assert "prune_old_runs.py" in cmd
+    assert "--owner-id" in cmd and "--days" in cmd and "--dry-run" in cmd
+    assert "autopilot-failures.log" in cmd
+    vbs = _read("run-prune-runs.vbs")
+    assert "wscript.exe //B //Nologo" in vbs or "run-prune-runs.vbs" in vbs
+    assert "shell.Run(cmd, 0, True)" in vbs and "WScript.Quit rc" in vbs
+    install = _read("install-aodink-tasks.ps1")
+    assert "Aodink-Prune-Runs" in install and "run-prune-runs.vbs" in install
+    readme = _read("README.md")
+    assert "prune_old_runs.py" in readme and "Aodink-Prune-Runs" in readme
+    assert "retention" in readme
+
+
+def test_futu_adapter_is_optional_and_never_gets_its_token_on_the_command_line():
+    start = _read("start-aodink.ps1")
+    assert "FUTU_OPEND_ADAPTER_TOKEN" in start
+    assert "futu_opend_adapter" in start and "futu-adapter.log" in start
+    adapter_line = next(
+        line for line in start.splitlines() if "-m src.server.futu_opend_adapter" in line
+    )
+    assert "TOKEN" not in adapter_line and "$adapterToken" not in adapter_line
+    stop = _read("stop-aodink.ps1")
+    assert "FUTU_OPEND_ADAPTER_TOKEN" in stop and "'futu'" in stop
+    assert "futu_opend_adapter" in stop
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell and process command lines are Windows-only")
+def test_stop_ownership_filter_recognises_the_futu_adapter_only_in_this_repo(tmp_path):
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    assert powershell, "PowerShell is required on Windows"
+    script = WINDOWS / "stop-aodink.ps1"
+    exe = Path(sys.executable)
+    repo = exe.parents[2] if exe.parent.name.lower() == "scripts" else exe.parent
+    wait = "import sys; sys.stdin.read()"
+
+    def verify(pid, role, repo=repo):
+        done = subprocess.run(
+            [
+                powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                "-Repo", str(repo), "-Root", str(tmp_path / "native"),
+                "-VerifyPid", str(pid), "-VerifyRole", role,
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        return done.returncode, done.stdout.strip()
+
+    with subprocess.Popen(
+        [exe, "-c", wait, ROOT / "src/server/futu_opend_adapter/server.py"],
+        stdin=subprocess.PIPE,
+    ) as owned:
+        assert verify(owned.pid, "futu", ROOT) == (0, "AODINK_PROCESS")
+        assert verify(owned.pid, "backend", ROOT) == (1, "NOT_AODINK_PROCESS")
+    with subprocess.Popen(
+        [exe, "-c", wait, r"C:\OtherProject\futu_opend_adapter.py"],
+        stdin=subprocess.PIPE,
+    ) as foreign:
+        assert verify(foreign.pid, "futu", ROOT) == (1, "NOT_AODINK_PROCESS")
