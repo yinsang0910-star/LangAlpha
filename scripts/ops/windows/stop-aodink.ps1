@@ -95,6 +95,19 @@ function Test-PathMention([string]$Text, [string]$Path) {
     return $Text -match $pattern
 }
 
+function Test-FutuAdapterLaunch([string]$ArgLine, [string]$Path, [string]$VenvPy) {
+    # The adapter is this repo's module run on its own virtual environment:
+    # the exact ``-m src.server.futu_opend_adapter`` argument and an interpreter
+    # (or launch command) that is this repo's .venv python, never another project's.
+    if (-not $ArgLine -or $ArgLine -notmatch '(?i)(?:^|\s)-m\s+(?:"src\.server\.futu_opend_adapter"|src\.server\.futu_opend_adapter)(?=\s|$)') { return $false }
+    if ($Path) {
+        $norm = ''
+        try { $norm = [IO.Path]::GetFullPath($Path.Replace('/', '\')) } catch { $norm = '' }
+        if ($norm -ieq $VenvPy) { return $true }
+    }
+    return (Test-PathMention $ArgLine $VenvPy) -or (Test-PathMention ($ArgLine.Replace('/', '\')) $VenvPy)
+}
+
 function Test-AodinkProcess([int]$ProcessId, [string]$Role) {
     $proc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
     if (-not $proc) { return $false }
@@ -123,7 +136,15 @@ function Test-AodinkProcess([int]$ProcessId, [string]$Role) {
             return $owned -and (($cmd -match 'redis-server') -or ($exe -match 'redis-server'))
         }
         'futu' {
-            return (Test-PathMention $cmd $Repo) -and ($cmd -match 'futu_opend_adapter')
+            $venvPy = [IO.Path]::GetFullPath((Join-Path $Repo '.venv\Scripts\python.exe'))
+            if (Test-FutuAdapterLaunch $cmd $exe $venvPy) { return $true }
+            # The venv launcher spawns the base interpreter that owns the socket;
+            # a listener is ours only while its parent chain is our adapter launch.
+            foreach ($parentId in Get-ProcessParents $ProcessId) {
+                $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction SilentlyContinue
+                if ($parent -and (Test-FutuAdapterLaunch ([string]$parent.CommandLine) ([string]$parent.ExecutablePath) $venvPy)) { return $true }
+            }
+            return $false
         }
         default { return $false }
     }

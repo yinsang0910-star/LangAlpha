@@ -116,10 +116,19 @@ class TestBuildResult:
     def test_an_unreachable_list_falls_back_to_the_catalogs(self, mc, catalog):
         result = pm.build_result(GATEWAY, pm.OPENAI, None, mc, reason=pm.UNREACHABLE, catalog=catalog)
         assert result["status"] == "fallback"
-        # The gateway's manifest rows are ready; the catalog's other models stand in.
-        assert "glm-5.3-go" in result["ready"]
-        assert {"vendor-claude", "vendor-gpt", "vendor-gemini"} <= {m["id"] for m in result["others"]}
-        assert "glm-5.3" not in {m["id"] for m in result["others"]}
+        # The gateway's manifest rows are ready; only the catalog's other models stand in.
+        assert set(result["ready"]) == {
+            "glm-5.3-go",
+            "deepseek-v4.1-flash-go",
+            "kimi-k3.1-pro-go",
+            "minimax-m4-go",
+            "gpt-6-luna-go",
+            "grok-4.7-go",
+            "qwen4-max-go",
+            "claude-haiku-5-5-go",
+        }
+        assert {m["id"] for m in result["others"]} == set(SECTION["models"]) - {"glm-5.3"}
+        assert {m["id"] for m in result["others"]} == {"vendor-claude", "vendor-gpt", "vendor-gemini"}
 
 
 class TestCallEndpoint:

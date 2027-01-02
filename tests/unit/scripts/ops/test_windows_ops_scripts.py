@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -298,14 +299,43 @@ def test_stop_ownership_filter_recognises_the_futu_adapter_only_in_this_repo(tmp
         )
         return done.returncode, done.stdout.strip()
 
+    def child_pids(pid):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            done = subprocess.run(
+                [
+                    powershell, "-NoProfile", "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}').ProcessId",
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            found = [int(x) for x in done.stdout.split() if x.isdigit()]
+            if found:
+                return found
+            time.sleep(0.1)
+        return []
+
+    # The launch start-aodink.ps1 makes: this repo's venv python, -X utf8 -m src.server.futu_opend_adapter.
     with subprocess.Popen(
-        [exe, "-c", wait, ROOT / "src/server/futu_opend_adapter/server.py"],
+        [str(exe), "-c", wait, "-X", "utf8", "-m", "src.server.futu_opend_adapter"],
         stdin=subprocess.PIPE,
     ) as owned:
-        assert verify(owned.pid, "futu", ROOT) == (0, "AODINK_PROCESS")
-        assert verify(owned.pid, "backend", ROOT) == (1, "NOT_AODINK_PROCESS")
+        assert verify(owned.pid, "futu", repo) == (0, "AODINK_PROCESS")
+        assert verify(owned.pid, "backend", repo) == (1, "NOT_AODINK_PROCESS")
+        # Windows' venv launcher starts the base interpreter that will own the
+        # socket; it is accepted only through its parent's owning launch.
+        for child in child_pids(owned.pid):
+            assert verify(child, "futu", repo) == (0, "AODINK_PROCESS")
+
+    # Another project's Python naming the repo and the module is never ours.
+    base = Path(getattr(sys, "_base_executable", sys.executable))
     with subprocess.Popen(
-        [exe, "-c", wait, r"C:\OtherProject\futu_opend_adapter.py"],
+        [str(base), "-c", wait, "--repo", str(repo), "-m", "src.server.futu_opend_adapter"],
         stdin=subprocess.PIPE,
     ) as foreign:
-        assert verify(foreign.pid, "futu", ROOT) == (1, "NOT_AODINK_PROCESS")
+        assert verify(foreign.pid, "futu", repo) == (1, "NOT_AODINK_PROCESS")
+    with subprocess.Popen(
+        [str(base), "-c", wait, f"{repo}\\tool.py", "-m", "src.server.futu_opend_adapter"],
+        stdin=subprocess.PIPE,
+    ) as foreign_script:
+        assert verify(foreign_script.pid, "futu", repo) == (1, "NOT_AODINK_PROCESS")
