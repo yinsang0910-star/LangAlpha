@@ -95,17 +95,71 @@ function Test-PathMention([string]$Text, [string]$Path) {
     return $Text -match $pattern
 }
 
-function Test-FutuAdapterLaunch([string]$ArgLine, [string]$Path, [string]$VenvPy) {
-    # The adapter is this repo's module run on its own virtual environment:
-    # the exact ``-m src.server.futu_opend_adapter`` argument and an interpreter
-    # (or launch command) that is this repo's .venv python, never another project's.
-    if (-not $ArgLine -or $ArgLine -notmatch '(?i)(?:^|\s)-m\s+(?:"src\.server\.futu_opend_adapter"|src\.server\.futu_opend_adapter)(?=\s|$)') { return $false }
-    if ($Path) {
-        $norm = ''
-        try { $norm = [IO.Path]::GetFullPath($Path.Replace('/', '\')) } catch { $norm = '' }
-        if ($norm -ieq $VenvPy) { return $true }
+function Get-FutuArgTokens([string]$Line) {
+    # Tokenize a Windows command line on double quotes and whitespace; the
+    # tokens are compared by position, not by a substring of the whole line.
+    $tokens = New-Object System.Collections.Generic.List[string]
+    $current = ''
+    $inQuote = $false
+    $started = $false
+    foreach ($ch in $Line.ToCharArray()) {
+        if ($ch -eq '"') { $inQuote = -not $inQuote; $started = $true; continue }
+        if (-not $inQuote -and [char]::IsWhiteSpace($ch)) {
+            if ($started) { $tokens.Add($current); $current = ''; $started = $false }
+            continue
+        }
+        $current += $ch
+        $started = $true
     }
-    return (Test-PathMention $ArgLine $VenvPy) -or (Test-PathMention ($ArgLine.Replace('/', '\')) $VenvPy)
+    if ($started) { $tokens.Add($current) }
+    return $tokens.ToArray()
+}
+
+function Test-FutuModuleTokens([string[]]$Tokens, [int]$Start) {
+    # Scan Python interpreter options by position until -m, and accept only
+    # the exact adapter module. -c or any script/positional is a refusal.
+    $i = $Start
+    while ($i -lt $Tokens.Count) {
+        $token = [string]$Tokens[$i]
+        if ($token -eq '-m') {
+            return ($i + 1 -lt $Tokens.Count) -and ($Tokens[$i + 1] -ceq 'src.server.futu_opend_adapter')
+        }
+        if ($token -eq '-c' -or $token -match '^-c.+') { return $false }
+        if ($token -match '^(-X|-W|--check-hash-based-pycs)$') {
+            if ($i + 1 -ge $Tokens.Count) { return $false }
+            $i += 2
+            continue
+        }
+        if ($token -match '^-X.+$' -or $token -match '^-W.+$' -or $token -match '^--check-hash-based-pycs=.+$') {
+            $i += 1
+            continue
+        }
+        if ($token -match '^-[BEqsSOIvduP]+$') {
+            $i += 1
+            continue
+        }
+        return $false
+    }
+    return $false
+}
+
+function Test-FutuModuleArgs([string]$ArgLine, [string]$VenvPy, [string]$VenvPyW) {
+    # The adapter launch this repo starts: its own venv python (or pythonw)
+    # followed by interpreter options and exactly -m src.server.futu_opend_adapter.
+    $tokens = @(Get-FutuArgTokens $ArgLine)
+    if ($tokens.Count -lt 1) { return $false }
+    $base = $VenvPy
+    for ($depth = 0; $depth -lt 3; $depth++) { $base = [IO.Path]::GetDirectoryName($base) }
+    $raw = [string]$tokens[0]
+    if (-not [IO.Path]::IsPathRooted($raw)) { $raw = Join-Path $base $raw }
+    try { $exePath = [IO.Path]::GetFullPath($raw.Replace('/', '\')) } catch { return $false }
+    if (-not ($exePath -ieq $VenvPy -or $exePath -ieq $VenvPyW)) { return $false }
+    return (Test-FutuModuleTokens $tokens 1)
+}
+
+function Get-NormalizedExePath([string]$Path) {
+    if (-not $Path) { return '' }
+    try { return [IO.Path]::GetFullPath($Path.Replace('/', '\')) } catch { return '' }
 }
 
 function Test-AodinkProcess([int]$ProcessId, [string]$Role) {
@@ -137,12 +191,25 @@ function Test-AodinkProcess([int]$ProcessId, [string]$Role) {
         }
         'futu' {
             $venvPy = [IO.Path]::GetFullPath((Join-Path $Repo '.venv\Scripts\python.exe'))
-            if (Test-FutuAdapterLaunch $cmd $exe $venvPy) { return $true }
-            # The venv launcher spawns the base interpreter that owns the socket;
-            # a listener is ours only while its parent chain is our adapter launch.
+            $venvPyW = [IO.Path]::GetFullPath((Join-Path $Repo '.venv\Scripts\pythonw.exe'))
+            # The listener itself must be running the adapter module: its own
+            # command line is parsed by position, never by substring.
+            $ownTokens = @(Get-FutuArgTokens $cmd)
+            $ownModule = ($ownTokens.Count -gt 1) -and (Test-FutuModuleTokens $ownTokens 1)
+            $selfNorm = Get-NormalizedExePath $exe
+            $selfVenv = ($selfNorm -ieq $venvPy) -or ($selfNorm -ieq $venvPyW)
+            if ($selfVenv -and (Test-FutuModuleArgs $cmd $venvPy $venvPyW)) { return $true }
+            # A listener whose own executable is not our venv python must still
+            # run the module (token 0 there is the base interpreter the venv
+            # launcher started); only then may a real venv parent confirm it.
+            if (-not $ownModule) { return $false }
             foreach ($parentId in Get-ProcessParents $ProcessId) {
                 $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction SilentlyContinue
-                if ($parent -and (Test-FutuAdapterLaunch ([string]$parent.CommandLine) ([string]$parent.ExecutablePath) $venvPy)) { return $true }
+                if (-not $parent) { continue }
+                $parentNorm = Get-NormalizedExePath ([string]$parent.ExecutablePath)
+                if (($parentNorm -ieq $venvPy) -or ($parentNorm -ieq $venvPyW)) {
+                    if (Test-FutuModuleArgs ([string]$parent.CommandLine) $venvPy $venvPyW) { return $true }
+                }
             }
             return $false
         }
