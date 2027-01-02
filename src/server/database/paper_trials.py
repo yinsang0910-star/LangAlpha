@@ -188,14 +188,20 @@ async def set_state(
         return await cur.fetchone()
 
 
-async def strategy_trial_owner(strategy_trial_id: str) -> str | None:
+async def strategy_link(strategy_trial_id: str) -> dict[str, Any] | None:
     async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
-            "SELECT owner_id FROM strategy_trial WHERE id = %s",
+            """
+            SELECT t.owner_id, (
+                SELECT r.metrics->>'version' FROM strategy_trial_run r
+                WHERE r.trial_id = t.id AND r.owner_id = t.owner_id AND r.status = 'completed'
+                ORDER BY r.run_no DESC LIMIT 1
+            ) AS strategy_version
+            FROM strategy_trial t WHERE t.id = %s
+            """,
             (strategy_trial_id,),
         )
-        row = await cur.fetchone()
-        return row["owner_id"] if row else None
+        return await cur.fetchone()
 
 
 async def create_position(

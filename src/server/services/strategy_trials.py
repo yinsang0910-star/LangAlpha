@@ -821,7 +821,6 @@ async def run_trial(
 
             paper = await paper_trials.linked_candidate(owner_id, tid, version=key)
         if paper:
-            candidate["version"] = key
             candidate["paper"] = dict(paper)
         gate_config = (
             config if config is not None else await load_gate_config(owner_id, as_of=at)
@@ -1009,6 +1008,7 @@ async def run_sweep(
                     account_id=str(paper_account_id),
                     strategy_trial_id=stored["id"],
                 ),
+                strategy_version=row["metrics"]["version"],
                 db_module=db_module,
             )
             row["paper_trial_id"] = paper["id"]

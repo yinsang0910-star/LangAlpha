@@ -1273,7 +1273,9 @@ def _regular_session(market):
 
 
 def _broker_timing(result):
-    data = vars(result) if isinstance(result, Exception) else result or {}
+    data = vars(result) if isinstance(result, Exception) else result
+    if not isinstance(data, Mapping):
+        return {}
     return {k: data[k] for k in ("requested_at", "returned_at") if data.get(k)}
 
 

@@ -188,6 +188,7 @@ async def create_trial(
     *,
     db_module: Any | None = None,
     conn=None,
+    strategy_version: str | None = None,
 ) -> dict[str, Any]:
     """Create a running paper trial, optionally linked to a strategy trial."""
     db = db_module or _db()
@@ -211,12 +212,17 @@ async def create_trial(
             link = str(uuid.UUID(str(raw_link)))
         except (ValueError, AttributeError):
             raise PaperTrialInvalid("strategy_trial_id must be a UUID") from None
-        link_owner = await db.strategy_trial_owner(link)
-        if link_owner is None:
+        strategy = await db.strategy_link(link)
+        if strategy is None:
             raise PaperTrialInvalid("strategy_trial_id does not exist")
-        if link_owner != owner_id:
+        if strategy["owner_id"] != owner_id:
             raise PaperTrialForbidden("Strategy trial belongs to another owner")
+        strategy_version = strategy_version or strategy["strategy_version"]
     now = _now()
+    if link:
+        params = dict(params, linked_at=now.isoformat())
+        if strategy_version is not None:
+            params["strategy_version"] = strategy_version
     return await db.create_trial(
         owner_id,
         name=name,
@@ -624,8 +630,7 @@ async def linked_candidate(
     trades = await db.list_trades(owner_id, trial["id"])
     from src.packs.finance.validation.gates import linked_closes
 
-    link = {**(trial.get("params") or {}), **trial}
-    return build_candidate(positions, linked_closes(trades, link, version))
+    return build_candidate(positions, linked_closes(trades, trial["params"], version))
 
 
 async def review_due(owner_id, trial, db):

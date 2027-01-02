@@ -52,8 +52,10 @@ class FakePaperDb:
             return None
         return row
 
-    async def strategy_trial_owner(self, strategy_trial_id: str) -> str | None:
-        return self.strategy_trial_owners.get(strategy_trial_id)
+    async def strategy_link(self, strategy_trial_id: str) -> dict | None:
+        if owner := self.strategy_trial_owners.get(strategy_trial_id):
+            return dict(owner_id=owner, strategy_version=None)
+        return None
 
     async def create_trial(self, owner_id: str, conn=None, **fields) -> dict:
         row = {
@@ -790,6 +792,7 @@ async def test_gates_l4_real_default_thresholds_pass_and_fail(db):
 
 @pytest.mark.asyncio
 async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
+    monkeypatch.setattr(service, "_db", lambda: db)
     strategy_db = FakeStrategyDb()
     strategy_trial = await trials_service.create_trial(
         OWNER,
@@ -819,16 +822,43 @@ async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
         },
         db_module=strategy_db,
     )
-    db.strategy_trial_owners[strategy_trial["id"]] = OWNER
+    first = await trials_service.run_trial(
+        OWNER,
+        strategy_trial["id"],
+        bars_provider=bars_provider,
+        config=LOOSE_CONFIG,
+        db_module=strategy_db,
+    )
+    assert first["status"] == "completed", first
+    version = first["metrics"]["version"]
+
+    async def strategy_link(trial_id):
+        assert trial_id == strategy_trial["id"]
+        return dict(owner_id=OWNER, strategy_version=version)
+
+    monkeypatch.setattr(db, "strategy_link", strategy_link)
     paper = await service.create_trial(
         OWNER,
         trial_in(strategy_trial_id=strategy_trial["id"]),
         db_module=db,
     )
+    linked_at = paper["started_at"]
+    assert paper["params"]["linked_at"] == linked_at.isoformat()
+    assert paper["params"]["strategy_version"] == version
+    old = await service.record_open(OWNER, paper["id"], open_in(), db_module=db)
+    await service.record_close(
+        OWNER,
+        paper["id"],
+        old["id"],
+        {"exit_price": 90, "exit_time": linked_at - timedelta(seconds=1)},
+        db_module=db,
+    )
     opened = await service.record_open(
         OWNER,
         paper["id"],
-        open_in(symbol="CLOSED.HK", qty=1, entry_price=100.0, fees=0.0, stop_price=None),
+        open_in(
+            symbol="CLOSED.HK", qty=1, entry_price=100.0, fees=0.0, stop_price=None
+        ),
         db_module=db,
     )
     await service.record_close(
@@ -837,7 +867,7 @@ async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
         opened["id"],
         {
             "exit_price": 101.0,
-            "exit_time": T0 + timedelta(days=1),
+            "exit_time": linked_at,
         },
         db_module=db,
     )
@@ -847,7 +877,6 @@ async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
         open_in(symbol="OPEN.HK", qty=1, entry_price=100.0, fees=0.0, stop_price=99.6),
         db_module=db,
     )
-    monkeypatch.setattr(service, "_db", lambda: db)
 
     run = await trials_service.run_trial(
         OWNER,
@@ -863,6 +892,11 @@ async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
     assert l4["metrics"]["closed_trades"] == 1
     assert l4["metrics"]["open_positions"] == 1
     assert "L4" not in run["verdict"]["insufficient_layers"]
+
+    mismatch = await service.linked_candidate(
+        OWNER, strategy_trial["id"], version="other", db_module=db
+    )
+    assert mismatch["closed_trades"] == mismatch["oos_returns"] == []
 
     # An identical rerun cannot supply independent evidence for L2.
     second = await trials_service.run_trial(
@@ -1108,28 +1142,6 @@ def test_paper_summary_separates_amounts():
         "USD": 20,
         "HKD": -20,
     }
-
-
-@pytest.mark.asyncio
-async def test_linked_sample_uses_exit_time_and_version():
-    from unittest.mock import AsyncMock
-
-    db = AsyncMock()
-    db.latest_for_strategy_trial.return_value = dict(
-        id="p",
-        strategy_trial_id="s",
-        params=dict(linked_at=NOW.isoformat(), strategy_version="v"),
-    )
-    db.list_positions.return_value = []
-    db.list_trades.return_value = [
-        dict(exit_time=at, version=v, net_return=0.1)
-        for at, v in [(T0, "v"), (NOW, "v"), (NOW, "old")]
-    ]
-    for version, expected in [("v", [0.1]), ("new", [])]:
-        sample = await service.linked_candidate(
-            OWNER, "s", version=version, db_module=db
-        )
-        assert sample["closed_trades"] == sample["oos_returns"] == expected
 
 
 @pytest.mark.asyncio

@@ -571,27 +571,3 @@ def test_regression_tail_uses_matched_excess_and_zero_depth_is_json_safe():
     json.dumps(out, allow_nan=False)
     assert "min_risk_groups" not in out["L1"]["gaps"]
     assert out["L1"]["measurement_only"]
-
-
-def test_l4_linked_records_ignore_unsliced_oos():
-    candidate = full_candidate()
-    candidate["paper"] = make_paper(
-        strategy_trial_id="s",
-        linked_at="2026-01-02",
-        strategy_version="v",
-        closed_trades=[
-            dict(exit_time=d, version=v, net_return=0.1)
-            for d, v in [
-                ("2026-01-01", "v"),
-                ("2026-01-02", "v"),
-                ("2026-01-03", "old"),
-            ]
-        ],
-        oos_returns=[0.1] * 30,
-    )
-    l4 = evaluate_configured(candidate)["L4"]
-    assert (
-        l4["gaps"]["min_closed_trades"]["actual"]
-        == l4["metrics"]["oos_series_length"]
-        == 1
-    )
