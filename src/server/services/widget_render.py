@@ -44,6 +44,7 @@ from pydantic import (
 )
 
 from src.server.services.headless_browser import (
+    on_browser_loop,
     BrowserError,
     BrowserSandboxUnavailable,
     BrowserUnavailable,
@@ -720,6 +721,22 @@ async def render_widget(
         raise WidgetRenderUnavailable(
             "the widget render page is not built (run: cd web && pnpm build:widget-render)"
         )
+    caller = asyncio.get_running_loop()
+
+    async def grant():
+        request = _serve_base(workspace_id, user_id)
+        if asyncio.get_running_loop() is caller:
+            return await request
+        # The database pool belongs to the server's Selector loop.
+        return await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(request, caller)
+        )
+
+    return await _render_browser(root, html, data, grant, timeout_s, PlaywrightError)
+
+
+@on_browser_loop
+async def _render_browser(root, html, data, grant, timeout_s, PlaywrightError):
     setup = _Deadline(_SETUP_TIMEOUT_S)
     async with (
         use_browser(launch_timeout_s=setup.left(floor=0.01)) as browser,
@@ -728,7 +745,7 @@ async def render_widget(
         deadline = _Deadline(timeout_s)
         try:
             async with asyncio.timeout(deadline.left(floor=0.01)):
-                serve_base = await _serve_base(workspace_id, user_id)
+                serve_base = await grant()
         except TimeoutError:
             raise WidgetRenderError("no file grant came in time") from None
         budget = Budget()

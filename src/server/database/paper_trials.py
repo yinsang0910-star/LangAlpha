@@ -154,7 +154,28 @@ async def set_state(
     at: datetime,
     ended_at: datetime | None,
 ) -> dict[str, Any] | None:
-    async with get_db_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+    async with (
+        get_db_connection() as conn,
+        conn.transaction(),
+        conn.cursor(row_factory=dict_row) as cur,
+    ):
+        # Wait for concurrent opens before taking the snapshot for the position check.
+        await cur.execute(
+            "SELECT state FROM paper_trial WHERE owner_id=%s AND id=%s FOR UPDATE",
+            (owner_id, trial_id),
+        )
+        trial = await cur.fetchone()
+        if not trial:
+            return None
+        if trial["state"] == "completed" and state != "completed":
+            raise ValueError("completed paper trial cannot be reopened")
+        if trial["state"] == "running" and state != "running":
+            await cur.execute(
+                "SELECT 1 FROM paper_position WHERE paper_trial_id=%s AND status='open' AND qty > 0 LIMIT 1",
+                (trial_id,),
+            )
+            if await cur.fetchone():
+                raise ValueError("close open positions first")
         await cur.execute(
             f"""
             UPDATE paper_trial
@@ -207,7 +228,8 @@ async def create_position(
             )
             SELECT t.id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
             FROM paper_trial t
-            WHERE t.id = %s AND t.owner_id = %s
+            WHERE t.id = %s AND t.owner_id = %s AND t.state = 'running'
+            FOR UPDATE OF t
             RETURNING {_POSITION_COLS}
             """,
             (

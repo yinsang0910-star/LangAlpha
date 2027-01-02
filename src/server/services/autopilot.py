@@ -166,6 +166,7 @@ _CONFIG_KEYS = frozenset(
         "trd_env",
         "account_id",
         "symbols",
+        "universe",
         "total_capital",
         "lot_size",
         "order_type",
@@ -380,6 +381,7 @@ def validate_config(config: Any) -> dict[str, Any]:
         "trd_env": trd_env,
         "account_id": account_id,
         "symbols": symbols,
+        **({"universe": config["universe"]} if "universe" in config else {}),
         "total_capital": total_capital,
         "lot_size": lot_size,
         "order_type": order_type,
@@ -637,7 +639,11 @@ def _intents(
             None,
         )
         multiplier = contract_multiplier(code, spec)
-        lot = cfg["lot_size"].get(market)
+        lot = (snap or {}).get("lot_size")
+        if type(lot) in (int, float) and lot > 0 and lot % 1 == 0:
+            lot = int(lot)
+        else:
+            lot = cfg["lot_size"].get(market)
         reason: str | None = None
         qty = 0.0
         if not price:
@@ -1193,6 +1199,30 @@ async def sync_broker_orders(
                 logging.getLogger(__name__).warning("Order fees unavailable: %s", exc)
     updated = []
     for order, values in changes:
+        actual = values.get("actual_fee")
+        price = values.get("dealt_avg_price") or order.get("dealt_avg_price")
+        if actual is not None and price and values.get("dealt_qty"):
+            if (
+                order.get("actual_fee") is None
+                and order.get("paper_recorded_qty") == values["dealt_qty"]
+                and order.get("paper_recorded_fees") is not None
+            ):
+                estimate = float(order["paper_recorded_fees"])
+            else:
+                estimate, _ = _fill_fee(
+                    {**order, **values}, float(price), float(values["dealt_qty"]), None
+                )
+            if estimate is not None:
+                values["policy_verdict"] = {
+                    **(order.get("policy_verdict") or {}),
+                    "fee_comparison": {
+                        "estimated_fee": estimate,
+                        "actual_fee": float(actual),
+                        "actual_minus_estimate": float(
+                            Decimal(str(actual)) - Decimal(str(estimate))
+                        ),
+                    },
+                }
         result = await db.update_order(
             owner_id, order["id"], from_states=(order["state"],), values=values
         )
@@ -1242,6 +1272,11 @@ def _regular_session(market):
     return bool(home and get_calendar(home[0]).phase_at(_now()) == MarketPhase.REGULAR)
 
 
+def _broker_timing(result):
+    data = vars(result) if isinstance(result, Exception) else result or {}
+    return {k: data[k] for k in ("requested_at", "returned_at") if data.get(k)}
+
+
 async def _cancel_submitted_order(owner_id, db, adapter, order, summary):
     values = {"state": "cancelling", "error": None}
     if order["side"] == "SELL":
@@ -1254,9 +1289,10 @@ async def _cancel_submitted_order(owner_id, db, adapter, order, summary):
     )
     if not claimed:
         return False
+    result = None
     try:
         await _verify_write(adapter, order)
-        await asyncio.to_thread(
+        result = await asyncio.to_thread(
             adapter.cancel_order,
             int(order["account_id"]),
             order["trd_env"],
@@ -1264,6 +1300,7 @@ async def _cancel_submitted_order(owner_id, db, adapter, order, summary):
             order_id=order["futu_order_id"],
         )
     except Exception as exc:
+        result = exc
         uncertain = _unknown_write(exc)
         message = f"cancel failed: {type(exc).__name__}: {exc}"
         summary.setdefault("cancel_errors", []).append(
@@ -1276,6 +1313,11 @@ async def _cancel_submitted_order(owner_id, db, adapter, order, summary):
             owner_id, order["id"], from_states=("cancelling",), values=values
         )
         return False
+    finally:
+        if timing := _broker_timing(result):
+            summary.setdefault("cancellations", []).append(
+                {"order_id": order["id"], **timing}
+            )
     return True
 
 
@@ -1480,6 +1522,29 @@ def _size_buy(intent, plan, remaining):
     return None
 
 
+async def cycle_symbols(cfg, api, held):
+    from src.server.services import market_universe
+
+    codes = []
+    errors = {}
+    if not isinstance(cfg["universe"], Mapping):
+        return list(dict.fromkeys([*cfg["symbols"], *held])), {
+            "universe": "expected market screens"
+        }
+    for market, screen in cfg["universe"].items():
+        try:
+            codes.extend(
+                await asyncio.to_thread(
+                    market_universe.stock_filter, api, market, screen
+                )
+            )
+        except Exception as exc:
+            errors[market] = str(exc)
+    if errors:
+        codes = cfg["symbols"]
+    return list(dict.fromkeys([*codes, *held])), errors
+
+
 async def sync_cycle(
     owner_id: str,
     *,
@@ -1497,6 +1562,7 @@ async def sync_cycle(
     equity_series: Sequence[Mapping[str, Any]] | None = None,
     position_entries: Mapping[str, Any] | None = None,
     reconciliation=None,
+    universe_errors=None,
 ) -> dict[str, Any]:
     """Run one rotation -> allocation -> policy -> execution cycle.
 
@@ -1521,6 +1587,10 @@ async def sync_cycle(
     run = await db.create_run(owner_id, trigger=trigger)
     summary: dict[str, Any] = {
         "skipped": False,
+        "outcome_counts": dict.fromkeys(
+            ("entered", "skipped", "denied", "submitted", "filled"), 0
+        ),
+        **({"universe_errors": universe_errors} if universe_errors else {}),
         "reconciliation": [
             {k: v for k, v in r.items() if k != "account_id"}
             for r in reconciliation or ()
@@ -1972,6 +2042,7 @@ async def sync_cycle(
             summary["orders"].append(
                 {
                     "order_id": order["id"],
+                    **(order.get("policy_verdict") or {}).get("broker_timing", {}),
                     "symbol": order["symbol"],
                     "action": order["action"],
                     "side": order["side"],
@@ -1980,6 +2051,14 @@ async def sync_cycle(
                 }
             )
 
+        counts = summary["outcome_counts"]
+        counts["entered"] = len(orders)
+        counts["skipped"] = len(skipped)
+        for state in ("denied", "submitted", "filled"):
+            counts[state] = sum(order["state"] == state for order in orders)
+        counts["filled"] += sum(
+            r.get("state") == "filled" for r in summary["reconciliation"]
+        )
         final = await db.finish_run(
             owner_id,
             run["id"],
@@ -2094,26 +2173,25 @@ async def submit_order(
                 continue
             # A timeout/connection loss on a write may already have placed the
             # order: keep it open for reconciliation instead of failed (retryable).
-            unknown = _unknown_write(exc)
-            return await db.update_order(
-                owner_id,
-                order["id"],
-                from_states=("submitted",),
-                values={
-                    "state": "outcome_unknown" if unknown else "failed",
-                    "error": f"{type(exc).__name__}: {exc}",
-                },
-            )
-    deduped = bool(result.get("deduplicated"))
-    return await db.update_order(
-        owner_id,
-        order["id"],
-        from_states=("submitted",),
-        values={
-            "state": "deduped" if deduped else "submitted",
+            result = exc
+            values = {
+                "state": "outcome_unknown" if _unknown_write(exc) else "failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            break
+    if isinstance(result, Mapping):
+        values = {
+            "state": "deduped" if result.get("deduplicated") else "submitted",
             "futu_order_id": _futu_order_id(result.get("orders")),
             "price": result.get("price", claimed.get("price")),
-        },
+        }
+    if timing := _broker_timing(result):
+        values["policy_verdict"] = {
+            **(claimed.get("policy_verdict") or {}),
+            "broker_timing": timing,
+        }
+    return await db.update_order(
+        owner_id, order["id"], from_states=("submitted",), values=values
     )
 
 

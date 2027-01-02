@@ -59,7 +59,7 @@ _PIT_JOIN = """
 JOIN LATERAL (
     SELECT v.* FROM private_asset_version v
     WHERE v.asset_id = a.asset_id
-      AND v.approved_at IS NOT NULL
+      AND v.approved_at <= %(as_of)s
       AND v.status IN ('active', 'superseded', 'expired')
       AND v.effective_from IS NOT NULL
       AND v.effective_from <= %(as_of)s
@@ -88,7 +88,7 @@ JOIN LATERAL (
     WHERE v.asset_id = a.asset_id
       AND (
         (
-          v.approved_at IS NOT NULL
+          v.approved_at <= %(as_of)s
           AND v.status IN ('active', 'superseded', 'expired')
           AND v.effective_from IS NOT NULL
           AND v.effective_from <= %(as_of)s

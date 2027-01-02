@@ -27,6 +27,7 @@ import re
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
@@ -88,6 +89,7 @@ class FutuAdapterError(Exception):
         self.retryable = retryable
         self.retry_after_seconds = retry_after_seconds
         self.ret_code = ret_code
+        self.requested_at = self.returned_at = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -96,6 +98,11 @@ class FutuAdapterError(Exception):
             "retryable": self.retryable,
             "retry_after_seconds": self.retry_after_seconds,
             "ret_code": self.ret_code,
+            **(
+                {"requested_at": self.requested_at, "returned_at": self.returned_at}
+                if self.requested_at
+                else {}
+            ),
         }
 
 
@@ -286,7 +293,7 @@ def classify_error(message: str, ret_code: int | None = None) -> FutuAdapterErro
 _WRITE_UNKNOWN_CODES = frozenset({"timeout", "connection"})
 
 
-def _write_error(exc: FutuAdapterError) -> FutuAdapterError:
+def _write_error(exc: FutuAdapterError, timing) -> FutuAdapterError:
     """Normalize an error raised on an order-writing path.
 
     A timeout or connection failure on a write is ambiguous: the SDK call may
@@ -295,7 +302,11 @@ def _write_error(exc: FutuAdapterError) -> FutuAdapterError:
     caller verifies by order query using its idempotency key instead.
     """
     code = "outcome_unknown" if exc.code in _WRITE_UNKNOWN_CODES else exc.code
-    return FutuAdapterError(code, exc.message, retryable=False, ret_code=exc.ret_code)
+    error = FutuAdapterError(code, exc.message, retryable=False, ret_code=exc.ret_code)
+    if timing:
+        error.requested_at = timing["requested_at"]
+        error.returned_at = timing.get("returned_at") or datetime.now(UTC).isoformat()
+    return error
 
 
 # --- SDK loading and log silencing -----------------------------------------
@@ -441,6 +452,7 @@ class FutuOpenD:
         read_only: bool = True,
         auto_unlock: bool = True,
         write_account: tuple[int, str] | None = None,
+        timing: dict | None = None,
     ) -> list[dict[str, Any]]:
         futu = self._futu()
         attempts = self.config.login_retries if read_only else 0
@@ -469,7 +481,13 @@ class FutuOpenD:
                         and self.config.unlock_password_md5
                     ):
                         self._unlock_ctx(ctx, self.config.unlock_password_md5)
-                    return invoke(ctx)
+                    if timing is None:
+                        return invoke(ctx)
+                    timing["requested_at"] = datetime.now(UTC).isoformat()
+                    try:
+                        return invoke(ctx)
+                    finally:
+                        timing["returned_at"] = datetime.now(UTC).isoformat()
                 finally:
                     ctx.close()
 
@@ -997,6 +1015,7 @@ class FutuOpenD:
         Writes never retry automatically; a timeout or connection failure comes
         back as ``outcome_unknown`` for the caller to verify by order query.
         """
+        timing = {}
         try:
             self._require(code, "code")
             self._require(trd_side, "trd_side")
@@ -1042,18 +1061,20 @@ class FutuOpenD:
                     session=str(session),
                 ),
                 read_only=False,
+                timing=timing,
                 write_account=(account_id, trd_env),
                 auto_unlock=trd_env == "REAL",
             )
             return {
                 "orders": rows,
+                **timing,
                 "requested_price": requested_price,
                 "price": rounded_price,
                 "idempotency_key": idempotency_key,
                 "deduplicated": False,
             }
         except FutuAdapterError as exc:
-            raise _write_error(exc) from exc
+            raise _write_error(exc, timing) from exc
 
     def modify_order(
         self,
@@ -1067,6 +1088,7 @@ class FutuOpenD:
         op: str = "NORMAL",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        timing = {}
         try:
             self._require(order_id, "order_id")
             require_write_env(
@@ -1097,18 +1119,20 @@ class FutuOpenD:
                     acc_id=self._int(account_id, "account_id"),
                 ),
                 read_only=False,
+                timing=timing,
                 write_account=(account_id, trd_env),
                 auto_unlock=trd_env == "REAL",
             )
             return {
                 "orders": rows,
+                **timing,
                 "op": op,
                 "requested_price": requested_price,
                 "price": rounded_price,
                 "idempotency_key": idempotency_key,
             }
         except FutuAdapterError as exc:
-            raise _write_error(exc) from exc
+            raise _write_error(exc, timing) from exc
 
     def cancel_order(
         self,

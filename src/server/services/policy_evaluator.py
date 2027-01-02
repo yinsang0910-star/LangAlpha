@@ -232,7 +232,9 @@ async def record_asset_use(owner_id, asset, used_by, seen):
     try:
         await assets.record_usage(owner_id, key[0], version_no=key[1], used_by=used_by)
     except Exception:
-        logging.getLogger(__name__).exception("Failed to record asset usage %s", key)
+        logging.getLogger(__name__).warning(
+            "Failed to record asset usage %s", key, exc_info=True
+        )
 
 
 async def evaluate(

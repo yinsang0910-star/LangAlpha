@@ -1272,10 +1272,17 @@ async def test_scope_for_another_account_does_not_match_and_uncovered_allows(env
     )
     snaps, bars = universe()
     adapter = FakeAdapter()
+    adapter.result.update(requested_at=NOW.isoformat(), returned_at=NOW.isoformat())
     result = await service.sync_cycle(
         OWNER, snapshots=snaps, bars_by_code=bars, as_of=AS_OF, config=CONFIG, adapter=adapter
     )
     assert result["orders"][0]["state"] == "submitted"
+    assert result["summary"]["outcome_counts"]["submitted"] == 1
+    assert result["summary"]["orders"][0]["requested_at"] == NOW.isoformat()
+    assert (
+        result["orders"][0]["policy_verdict"]["broker_timing"]["returned_at"]
+        == NOW.isoformat()
+    )
     assert len(adapter.calls) == 1
 
 
@@ -2394,9 +2401,23 @@ async def test_unknown_partial_cancel_uses_actual_fee_and_broker_time(env):
         0.75,
         "actual",
     )
+    comparison = order["policy_verdict"]["fee_comparison"]
+    assert comparison["estimated_fee"] + comparison[
+        "actual_minus_estimate"
+    ] == pytest.approx(0.75)
     adapter.order_fees.assert_called_once_with(90000001, "SIMULATE", "US", ["B"])
     assert pos["entry_time"] == datetime(2026, 12, 30, 16, tzinfo=UTC)
     assert not adapter.calls
+
+    order["actual_fee"] = None
+    order["paper_recorded_fees"] = 1.25
+    order["state"] = "submitted"
+    adapter.history_rows = []
+    adapter.broker_orders[0].update(fee_amount=0.75, updated_time="2026-12-30 11:02:00")
+    await service.reconcile_open_orders(OWNER, adapter=adapter)
+    assert order["policy_verdict"]["fee_comparison"] == {
+        "estimated_fee": 1.25, "actual_fee": 0.75, "actual_minus_estimate": -0.5,
+    }
 
 
 @pytest.mark.asyncio
@@ -2868,4 +2889,30 @@ async def test_future_balance_never_becomes_buying_power_and_missing_quotes_keep
             if row["code"] == "GONE.US"
         )
         == "hold"
+    )
+
+
+@pytest.mark.parametrize("lot, expected", [(2.0, 2), (1.5, 10), (True, 10), (0, 10)])
+def test_security_lot_precedes_market(lot, expected):
+    intents, skipped = service._intents(
+        cfg=CONFIG,
+        rotation_items=[dict(code="US.A", action="enter")],
+        snapshots_by_code={"US.A": dict(snapshot("US.A"), lot_size=lot)},
+    )
+    assert not skipped and intents[0]["lot"] == expected
+
+
+@pytest.mark.asyncio
+async def test_screen_merges_holdings_and_falls_back():
+    cfg = service.validate_config(dict(CONFIG, universe={"US": {}}))
+    api = Mock()
+    api.stock_filter.return_value = [{"code": "US.NEW"}]
+    assert await service.cycle_symbols(cfg, api, ["US.HELD"]) == (
+        ["US.NEW", "US.HELD"],
+        {},
+    )
+    api.stock_filter.side_effect = RuntimeError("offline")
+    assert await service.cycle_symbols(cfg, api, []) == (
+        cfg["symbols"],
+        {"US": "offline"},
     )

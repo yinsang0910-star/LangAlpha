@@ -903,6 +903,28 @@ def _gate_l3(
 # --------------------------------------------------------------------------- L4
 
 
+def linked_closes(rows, link, version=None):
+    cutoff = _parse_time(link.get("linked_at"))
+    expected = link.get("strategy_version", link.get("version"))
+    if expected is not None and version is not None and expected != version:
+        return []
+    if cutoff is None and expected is None:
+        return rows
+    closed = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            if cutoff is None:
+                closed.append(row)
+            continue
+        exit_time = _parse_time(row.get("exit_time"))
+        if cutoff is not None and (exit_time is None or exit_time < cutoff):
+            continue
+        actual = row.get("strategy_version", row.get("version", expected))
+        if expected is None or actual == expected:
+            closed.append(row)
+    return closed
+
+
 def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, Any]:
     reasons: list[str] = []
     gaps: dict[str, dict[str, Any]] = {}
@@ -1011,6 +1033,11 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
             f"L4: duplicate open symbol(s): {dupes}",
         )
 
+    linked = paper.get("strategy_trial_id") and any(
+        paper.get(k) is not None for k in ("linked_at", "version", "strategy_version")
+    )
+    if linked:
+        closed_raw = linked_closes(closed_raw, paper, candidate.get("version"))
     closed_returns: list[float] = []
     for item in closed_raw:
         if isinstance(item, Mapping):
@@ -1037,7 +1064,7 @@ def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, 
             f"L4: {len(closed_returns)} closed paper trades < {min_closed}",
         )
 
-    oos_raw = paper.get("oos_returns")
+    oos_raw = None if linked else paper.get("oos_returns")
     oos = [float(x) for x in oos_raw] if oos_raw is not None else closed_returns
     window = cfg.get("rolling_oos_window")
     metrics["oos_series_length"] = len(oos)

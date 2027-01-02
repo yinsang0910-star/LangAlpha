@@ -91,7 +91,9 @@ class PaperSummaryOut(BaseModel):
     mean_net_return: float
     total_return: float
     max_drawdown: float
-    expectancy: float
+    expectancy: float | None
+    return_basis: str
+    groups: list[dict[str, Any]]
     open_count: int
 
 

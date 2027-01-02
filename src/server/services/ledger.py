@@ -323,15 +323,11 @@ def reconcile_account(
     total_assets = _dec(funds.get("total_assets"))
 
     # 1. Same-snapshot consistency (only where the owner configured tolerances).
-    positions_mv = sum(
-        (_dec(p.get("market_val")) or Decimal("0") for p in positions),
-        Decimal("0"),
-    )
     position_currencies = sorted(
         {str(c) for p in positions if (c := p.get("currency"))}
     )
     snapshot_currency = funds.get("currency")
-    cross_currency = snapshot_currency is not None and any(
+    cross_currency = len(position_currencies) > 1 or bool(snapshot_currency) and any(
         c != snapshot_currency for c in position_currencies
     )
     coverage = (funds.get("raw") or {}).get("market_coverage", {})
@@ -360,6 +356,10 @@ def reconcile_account(
         and rel_tol is not None
         and reported_mv is not None
     ):
+        positions_mv = sum(
+            (_dec(p.get("market_val")) or Decimal("0") for p in positions),
+            Decimal("0"),
+        )
         diff = positions_mv - reported_mv
         limit = abs_tol + rel_tol * abs(reported_mv)
         if abs(diff) > limit:

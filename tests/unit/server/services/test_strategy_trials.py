@@ -330,6 +330,7 @@ async def test_load_gate_config_reads_private_asset_and_newer_wins(monkeypatch):
         # and an older layer that fails validation (confidence > 1) is skipped.
         return [
             {
+                "asset_id": "a", "version": {"version_no": 2},
                 "structured": {
                     "L4": {"max_parallel_positions": 7},
                     "L1": {"confidence": 0.9},
@@ -344,7 +345,12 @@ async def test_load_gate_config_reads_private_asset_and_newer_wins(monkeypatch):
         ]
 
     monkeypatch.setattr("src.server.services.private_assets.active_policies", active)
+    record = AsyncMock()
+    monkeypatch.setattr("src.server.services.private_assets.record_usage", record)
     overrides = await service.load_gate_config(OWNER)
+    record.assert_awaited_once_with(
+        OWNER, "a", version_no=2, used_by="validation:gates"
+    )
     # newer asset wins per key; unknown layer keys are dropped; invalid layers skip
     assert overrides == {"L4": {"max_parallel_positions": 7}, "L1": {"confidence": 0.9}}
     from src.packs.finance.validation import merge_config

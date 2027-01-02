@@ -17,6 +17,7 @@ from html import escape
 
 from src.config.product import get_product
 from src.server.services.headless_browser import (
+    on_browser_loop,
     BrowserError,
     BrowserSandboxUnavailable,
     BrowserUnavailable,
@@ -257,6 +258,7 @@ def _footer_template(branding: bool, page_numbers: bool, date_str: str) -> str:
     )
 
 
+@on_browser_loop
 async def render_workspace_pdf(
     internal_url: str,
     *,

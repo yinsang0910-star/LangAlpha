@@ -1093,3 +1093,59 @@ async def test_legacy_closes_do_not_count_for_review_or_l4(monkeypatch, db):
         {"paper_trade": "2"},
         {"paper_trade": "3"},
     ]
+
+
+def test_paper_summary_separates_amounts():
+    rows = [
+        dict(currency=c, market=m, entry_price=100, qty=2, net_return=r)
+        for c, m, r in [("USD", "US", 0.1), ("HKD", "HK", -0.1)]
+    ]
+    summary = service.compute_summary(rows)
+    assert summary["return_basis"] == "sequential_compounded"
+    assert summary["total_return"] == pytest.approx(-0.01)
+    assert summary["expectancy"] is None
+    assert {g["currency"]: g["expectancy"] for g in summary["groups"]} == {
+        "USD": 20,
+        "HKD": -20,
+    }
+
+
+@pytest.mark.asyncio
+async def test_linked_sample_uses_exit_time_and_version():
+    from unittest.mock import AsyncMock
+
+    db = AsyncMock()
+    db.latest_for_strategy_trial.return_value = dict(
+        id="p",
+        strategy_trial_id="s",
+        params=dict(linked_at=NOW.isoformat(), strategy_version="v"),
+    )
+    db.list_positions.return_value = []
+    db.list_trades.return_value = [
+        dict(exit_time=at, version=v, net_return=0.1)
+        for at, v in [(T0, "v"), (NOW, "v"), (NOW, "old")]
+    ]
+    for version, expected in [("v", [0.1]), ("new", [])]:
+        sample = await service.linked_candidate(
+            OWNER, "s", version=version, db_module=db
+        )
+        assert sample["closed_trades"] == sample["oos_returns"] == expected
+
+
+@pytest.mark.asyncio
+async def test_state_change_locks_trial_before_checking_open_quantity(monkeypatch):
+    from unittest.mock import MagicMock
+    from src.server.database import paper_trials as store
+
+    pool = MagicMock()
+    conn = pool.return_value.__aenter__.return_value
+    conn.transaction = MagicMock()
+    conn.cursor = MagicMock()
+    cur = conn.cursor.return_value.__aenter__.return_value
+    cur.fetchone.side_effect = [{"state": "running"}, {"exists": 1}]
+    monkeypatch.setattr(store, "get_db_connection", pool)
+    with pytest.raises(ValueError, match="close open positions first"):
+        await store.set_state(OWNER, "t", "completed", at=NOW, ended_at=NOW)
+    lock, check = cur.execute.await_args_list
+    assert "FOR UPDATE" in lock.args[0]
+    assert "status='open'" in check.args[0] and "qty > 0" in check.args[0]

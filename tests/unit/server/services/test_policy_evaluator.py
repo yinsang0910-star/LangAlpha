@@ -221,8 +221,8 @@ async def test_point_in_time_controls_which_policies_apply(fake):
     )
     assert (await evaluate("a", {"symbol": "PIT"}, now, USER)).verdict == "allow"
     past = await evaluate("a", {"symbol": "PIT"}, now - timedelta(days=5), USER)
-    assert past.verdict == "deny"
-    assert past.matched[0].reason == "expired window"
+    # The expired rule was approved after the replay date.
+    assert past.verdict == "allow" and not past.matched
     future = await evaluate("a", {"symbol": "PIT"}, now + timedelta(days=2), USER)
     assert future.verdict == "deny"
     assert [m.reason for m in future.matched] == ["future window"]

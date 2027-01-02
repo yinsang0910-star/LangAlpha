@@ -612,3 +612,19 @@ def test_multi_market_requires_complete_currency_limits(key):
     for invalid in (1, {"HK": 1}):
         with pytest.raises(service.RotationInvalid, match=key):
             service.validate_config({**CONFIG, "universe": {**universe, key: invalid}})
+
+
+@pytest.mark.asyncio
+async def test_config_records_adopted_version_even_if_usage_store_fails(
+    monkeypatch, caplog
+):
+    asset = {"asset_id": "a", "version": {"version_no": 2, "structured": CONFIG}}
+    monkeypatch.setattr(
+        "src.server.services.private_assets.active_policies",
+        AsyncMock(return_value=[asset]),
+    )
+    record = AsyncMock(side_effect=RuntimeError("offline"))
+    monkeypatch.setattr("src.server.services.private_assets.record_usage", record)
+    assert await service.load_rotation_config(OWNER) == service.validate_config(CONFIG)
+    record.assert_awaited_once_with(OWNER, "a", version_no=2, used_by="rotation:config")
+    assert "Failed to record asset usage" in caplog.text

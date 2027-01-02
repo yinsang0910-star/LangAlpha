@@ -258,6 +258,8 @@ A sandbox made by an older version keeps the environment it was created with, si
 
 </details>
 
+For manual database upgrades, run `alembic upgrade head` and then `python -m src.packs.migrate upgrade`. Alembic alone leaves the independent finance pack migration chain unchanged.
+
 ## Harness design
 
 **What context reaches the model, in what form, and what it can act on define the harness.**

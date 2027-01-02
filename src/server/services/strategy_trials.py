@@ -211,12 +211,13 @@ async def load_gate_config(
     owner_id: str, *, as_of: datetime | None = None
 ) -> dict[str, dict[str, Any]]:
     """Gate threshold overrides from the owner's active private assets."""
-    from src.server.services import private_assets
+    from src.server.services import policy_evaluator, private_assets
 
     assets = await private_assets.active_policies(
         owner_id, as_of=as_of, scope=GATE_POLICY_SCOPE
     )
     overrides: dict[str, dict[str, Any]] = {}
+    adopted = {}
     for asset in reversed(assets):
         structured = asset.get("structured")
         if not isinstance(structured, dict):
@@ -225,7 +226,14 @@ async def load_gate_config(
             if not isinstance(values, Mapping):
                 raise TrialInvalid(f"invalid gate configuration: {layer}")
             overrides.setdefault(layer, {}).update(values)
+            for key in values:
+                adopted[layer, key] = asset
     merge_config(overrides)
+    seen = set()
+    for asset in adopted.values():
+        await policy_evaluator.record_asset_use(
+            owner_id, asset, "validation:gates", seen
+        )
     return overrides
 
 
@@ -811,8 +819,9 @@ async def run_trial(
         if paper is None and as_of is None:
             from src.server.services import paper_trials
 
-            paper = await paper_trials.linked_candidate(owner_id, tid)
+            paper = await paper_trials.linked_candidate(owner_id, tid, version=key)
         if paper:
+            candidate["version"] = key
             candidate["paper"] = dict(paper)
         gate_config = (
             config if config is not None else await load_gate_config(owner_id, as_of=at)

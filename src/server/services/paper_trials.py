@@ -261,6 +261,23 @@ def compute_summary(
     trades: Sequence[Mapping[str, Any]], open_count: int = 0
 ) -> dict[str, Any]:
     """Summary over closed trades (in chronological order) and open count."""
+    groups = {}
+    for trade in trades:
+        key = (trade.get("currency"), trade.get("market"))
+        groups.setdefault(key, []).append(trade)
+    result = _closed_summary(trades, amounts=len(groups) <= 1)
+    result.update(
+        open_count=int(open_count),
+        return_basis="sequential_compounded",
+        groups=[
+            dict(currency=currency, market=market, **_closed_summary(rows))
+            for (currency, market), rows in groups.items()
+        ],
+    )
+    return result
+
+
+def _closed_summary(trades, *, amounts=True):
     returns = [float(t["net_return"]) for t in trades]
     closed_count = len(returns)
     if closed_count == 0:
@@ -271,7 +288,6 @@ def compute_summary(
             "total_return": 0.0,
             "max_drawdown": 0.0,
             "expectancy": 0.0,
-            "open_count": int(open_count),
         }
     equity = 1.0
     peak = 1.0
@@ -282,6 +298,8 @@ def compute_summary(
         peak = max(peak, equity)
         if peak > 0:
             max_dd = max(max_dd, 1.0 - equity / peak)
+        if not amounts:
+            continue
         notional = float(trade.get("entry_price") or 0.0) * float(
             trade.get("qty") or 0.0
         )
@@ -295,8 +313,7 @@ def compute_summary(
         "mean_net_return": statistics.fmean(returns),
         "total_return": equity - 1.0,
         "max_drawdown": max_dd,
-        "expectancy": statistics.fmean(pnls),
-        "open_count": int(open_count),
+        "expectancy": statistics.fmean(pnls) if amounts else None,
     }
 
 
@@ -532,13 +549,16 @@ async def set_state(
             raise PaperTrialInvalid("completed paper trial cannot be reopened")
         return trial
     now = _now()
-    row = await db.set_state(
-        owner_id,
-        trial["id"],
-        state,
-        at=now,
-        ended_at=now if state == "completed" else None,
-    )
+    try:
+        row = await db.set_state(
+            owner_id,
+            trial["id"],
+            state,
+            at=now,
+            ended_at=now if state == "completed" else None,
+        )
+    except ValueError as exc:
+        raise PaperTrialInvalid(str(exc)) from exc
     if row is None:
         raise PaperTrialNotFound()
     return row
@@ -586,6 +606,7 @@ async def linked_candidate(
     owner_id: str,
     strategy_trial_id: str,
     *,
+    version: str | None = None,
     db_module: Any | None = None,
 ) -> dict[str, Any] | None:
     """L4 paper payload of the newest paper trial linked to a strategy trial.
@@ -601,7 +622,10 @@ async def linked_candidate(
         owner_id, trial["id"], status="open"
     )
     trades = await db.list_trades(owner_id, trial["id"])
-    return build_candidate(positions, trades)
+    from src.packs.finance.validation.gates import linked_closes
+
+    link = {**(trial.get("params") or {}), **trial}
+    return build_candidate(positions, linked_closes(trades, link, version))
 
 
 async def review_due(owner_id, trial, db):

@@ -352,6 +352,7 @@ def test_write_timeout_is_outcome_unknown_and_never_retried():
             90000001, "SIMULATE", "US", code="US.AAPL", trd_side="BUY", qty=1, price=1
         )
     assert (err.value.code, err.value.retryable) == ("outcome_unknown", False)
+    assert err.value.requested_at <= err.value.as_dict()["returned_at"]
     assert sleeps == []
     assert [c[0] for c in calls].count("place_order") == 1
     assert [c[0] for c in calls].count("init") == 1
@@ -440,6 +441,7 @@ def test_place_order_rounds_price_passes_env_and_forwards_idempotency_key():
         idempotency_key="key-123",
     )
     assert result["orders"] == [{"order_id": "9001"}]
+    assert result["requested_at"] <= result["returned_at"]
     assert result["price"] == 100.13
     assert result["requested_price"] == 100.128
     assert result["idempotency_key"] == "key-123"
@@ -522,6 +524,12 @@ def test_modify_and_cancel_use_modify_order_ops():
     assert modified["idempotency_key"] == "k2"
     cancelled = api.cancel_order(
         1, "SIMULATE", "US", order_id="55", idempotency_key="k3"
+    )
+    assert (
+        modified["requested_at"]
+        <= modified["returned_at"]
+        <= cancelled["requested_at"]
+        <= cancelled["returned_at"]
     )
     assert cancelled["op"] == "CANCEL"
     assert cancelled["idempotency_key"] == "k3"
