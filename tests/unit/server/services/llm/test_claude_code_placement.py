@@ -117,10 +117,12 @@ async def test_an_answer_kept_with_a_field_no_longer_known_still_reads():
 
 @pytest.mark.asyncio
 async def test_a_backend_turn_is_refused_where_an_organizations_policy_is_installed_on_the_server(tmp_path, monkeypatch):
-    managed = tmp_path / "claude-code"
+    managed = tmp_path / "ClaudeCode"
     (managed / "managed-settings.d").mkdir(parents=True)
     monkeypatch.setattr(claude_code_managed, "CLAUDE_CODE_MANAGED_DIR_LINUX", str(managed))
     monkeypatch.setattr(claude_code_managed, "CLAUDE_CODE_MANAGED_DIR_MAC", str(managed))
+    # Windows reads the policy under %ProgramData%\ClaudeCode; point it here too.
+    monkeypatch.setenv("ProgramData", str(tmp_path))
     await _admit(HOSTED, backend=True, saved="sk-ant-oat01-saved")
     (managed / "managed-settings.d" / "10-org.json").write_text("{}")
     with pytest.raises(HTTPException) as refused:

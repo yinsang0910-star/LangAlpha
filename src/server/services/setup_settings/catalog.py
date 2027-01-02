@@ -24,6 +24,9 @@ SANDBOX_NAMESPACES = {
 
 FMP_KEY = "FMP_API_KEY"
 MONID_KEY = "MONID_API_KEY"
+#: OpenCode Go's gateway key: its manifest models run on this deployment key
+#: in standalone mode, the same key the Models settings store for BYOK.
+OPENCODE_KEY = "OPENCODE_API_KEY"
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,7 @@ def key_specs() -> tuple[KeySpec, ...]:
     return (
         KeySpec(name=FMP_KEY, group="data", provider="fmp"),
         KeySpec(name=MONID_KEY, group="data", provider="monid"),
+        KeySpec(name=OPENCODE_KEY, group="model", provider="opencode-go"),
         *web,
         *sandbox,
     )

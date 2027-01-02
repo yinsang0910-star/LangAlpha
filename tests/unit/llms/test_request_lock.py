@@ -41,7 +41,7 @@ MANIFEST = Path(__file__).resolve().parents[3] / "src" / "llms" / "manifest" / "
 #: Credentials, headers that name the machine's Python or SDK build or the decoders it has installed, and
 #: a session header, which outside a thread is a new id per client.
 _DROPPED_HEADERS = ("authorization", "x-api-key", "api-key", "x-goog-api-key", "x-goog-api-client", "user-agent",
-                    "content-length", "accept-encoding", "x-stainless-", "x-session-affinity")
+                    "content-length", "accept-encoding", "x-stainless-", "x-session-affinity", "x-opencode-session")
 #: Query parameters that carry a credential.
 _CREDENTIAL_PARAMS = ("key", "api_key", "apikey", "access_token")
 #: Endpoint overrides the provider SDKs and ``src/llms`` read from the environment; a capture

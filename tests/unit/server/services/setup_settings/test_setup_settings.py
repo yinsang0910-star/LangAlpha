@@ -52,7 +52,8 @@ class TestAllowlist:
             if spec.get("env_key")
         }
         assert key_names() == web | {
-            "FMP_API_KEY", "MONID_API_KEY", "DAYTONA_API_KEY", "E2B_API_KEY",
+            "FMP_API_KEY", "MONID_API_KEY", "OPENCODE_API_KEY",
+            "DAYTONA_API_KEY", "E2B_API_KEY",
         }
 
     def test_a_fetch_only_provider_is_not_listed_as_search(self):
@@ -61,6 +62,7 @@ class TestAllowlist:
         assert groups["firecrawl"] == "fetch"
         assert groups["fmp"] == "data"
         assert groups["monid"] == "data"
+        assert groups["opencode-go"] == "model"
         assert groups["e2b"] == "sandbox"
 
 
@@ -569,3 +571,31 @@ class TestMonidKeyProbe:
         assert request.method == "GET"
         assert str(request.url).endswith("/v1/auth/whoami")
         assert request.headers["authorization"] == "Bearer mk-test"
+
+class TestOpenCodeGoKeyProbe:
+    """The OpenCode Go key is checked against the gateway's model list."""
+
+    def test_models_list_answers_for_the_key(self):
+        import httpx
+
+        from src.server.services.setup_settings import key_test
+
+        seen: list = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json={"object": "list", "data": []})
+
+        real = httpx.AsyncClient
+        with patch.object(
+            key_test.httpx,
+            "AsyncClient",
+            lambda **kw: real(transport=httpx.MockTransport(handler), **kw),
+        ):
+            result = asyncio.run(key_test.try_key("OPENCODE_API_KEY", " oc-test "))
+
+        assert result == {"ok": True}
+        (request,) = seen
+        assert request.method == "GET"
+        assert str(request.url) == "https://opencode.ai/inference/go/v1/models"
+        assert request.headers["authorization"] == "Bearer oc-test"

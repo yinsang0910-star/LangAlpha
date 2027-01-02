@@ -893,6 +893,120 @@
           "unit": "per_1m_tokens"
         }
       }
+    ],
+    "opencode-go": [
+      {
+        "id": "glm-5.3",
+        "name": "GLM-5.3",
+        "is_reasoning": true,
+        "description": "GLM-5.3 on the OpenCode Go gateway (Chat Completions route)",
+        "context_window": 1000000,
+        "max_output": 131072,
+        "pricing": {
+          "input": 1.4,
+          "cached_input": 0.26,
+          "output": 4.4,
+          "unit": "per_1m_tokens"
+        }
+      },
+      {
+        "id": "deepseek-v4.1-flash",
+        "name": "DeepSeek-V4.1-Flash",
+        "is_reasoning": true,
+        "description": "DeepSeek V4.1 Flash on the OpenCode Go gateway (Chat Completions route)",
+        "context_window": 1000000,
+        "max_output": 384000,
+        "pricing": {
+          "input": 0.15,
+          "cached_input": 0.003,
+          "output": 0.6,
+          "unit": "per_1m_tokens"
+        }
+      },
+      {
+        "id": "kimi-k3.1-pro",
+        "name": "Kimi K3.1 Pro",
+        "is_reasoning": true,
+        "description": "Kimi K3.1 Pro on the OpenCode Go gateway (Chat Completions route)",
+        "context_window": 1048576,
+        "max_output": 1048576,
+        "pricing": {
+          "input": 2.0,
+          "cached_input": 0.2,
+          "output": 10.0,
+          "unit": "per_1m_tokens"
+        }
+      },
+      {
+        "id": "minimax-m4",
+        "name": "MiniMax M4",
+        "is_reasoning": true,
+        "description": "MiniMax M4 on the OpenCode Go gateway (Chat Completions route)",
+        "context_window": 1000000,
+        "max_output": 262144,
+        "pricing": {
+          "input": 0.8,
+          "cached_input": 0.05,
+          "output": 3.1,
+          "unit": "per_1m_tokens"
+        }
+      },
+      {
+        "id": "gpt-6-luna",
+        "name": "GPT-6 Luna",
+        "is_reasoning": true,
+        "description": "GPT-6 Luna on the OpenCode Go gateway (Responses route)",
+        "context_window": 1050000,
+        "max_output": 128000,
+        "pricing": {
+          "input": 0.1,
+          "cached_input": 0.01,
+          "output": 0.5,
+          "unit": "per_1m_tokens"
+        }
+      },
+      {
+        "id": "grok-4.7",
+        "name": "Grok 4.7",
+        "is_reasoning": true,
+        "description": "Grok 4.7 on the OpenCode Go gateway (Responses route)",
+        "context_window": 500000,
+        "max_output": 500000,
+        "pricing": {
+          "input": 2.0,
+          "cached_input": 0.5,
+          "output": 6.0,
+          "unit": "per_1m_tokens"
+        }
+      },
+      {
+        "id": "qwen4-max",
+        "name": "Qwen4 Max",
+        "is_reasoning": true,
+        "description": "Qwen4 Max on the OpenCode Go gateway (Anthropic route)",
+        "context_window": 1000000,
+        "max_output": 262144,
+        "pricing": {
+          "input": 1.5,
+          "cached_input": 0.075,
+          "output": 4.5,
+          "unit": "per_1m_tokens"
+        }
+      },
+      {
+        "id": "claude-haiku-5-5",
+        "name": "Claude Haiku 5.5",
+        "is_reasoning": true,
+        "description": "Claude Haiku 5.5 on the OpenCode Go gateway (Anthropic route)",
+        "context_window": 1000000,
+        "max_output": 128000,
+        "pricing": {
+          "input": 0.1,
+          "cached_input": 0.01,
+          "output": 0.5,
+          "unit": "per_1m_tokens"
+        }
+      }
     ]
   },
   "provider_config": {
@@ -1121,6 +1235,7 @@
       },
       "env_key": "OPENCODE_API_KEY",
       "access_type": "coding_plan",
+      "byok_eligible": true,
       "display_name": "OpenCode Go",
       "category": "inference",
       "operator_channel": null,

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -22,6 +24,8 @@ SCRIPTS = (
     "run-autopilot.vbs",
     "run-ledger-sync.cmd",
     "run-ledger-sync.vbs",
+    "run-prune-runs.cmd",
+    "run-prune-runs.vbs",
     "install-aodink-tasks.ps1",
     "README.md",
 )
@@ -112,16 +116,19 @@ def test_install_registers_both_sessions_and_ledger_sync_hidden():
         "Aodink-Autopilot-HK",
         "Aodink-Autopilot-US",
         "Aodink-Ledger-Sync",
+        "Aodink-Prune-Runs",
     ):
         assert name in text
     assert "09:25" in text and "21:25" in text and "17:10" in text
+    assert "-DaysOfWeek Sunday" in text and "04:10" in text
+    assert "run-prune-runs.vbs" in text
     assert "New-TimeSpan -Hours 7 -Minutes 40" in text
     assert "//B" in text and "//Nologo" in text and "wscript.exe" in text
     assert "-DryRun" in text
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Script Host")
-@pytest.mark.parametrize("launcher", ["run-autopilot", "run-ledger-sync"])
+@pytest.mark.parametrize("launcher", ["run-autopilot", "run-ledger-sync", "run-prune-runs"])
 def test_vbs_forwards_arguments(tmp_path, launcher):
     folder = tmp_path / "scheduled task"
     folder.mkdir()
@@ -144,6 +151,8 @@ def test_cmd_and_vbs_files_use_crlf_line_endings():
         "run-autopilot.vbs",
         "run-ledger-sync.cmd",
         "run-ledger-sync.vbs",
+        "run-prune-runs.cmd",
+        "run-prune-runs.vbs",
         "start-services.vbs",
     ):
         raw = (WINDOWS / name).read_bytes()
@@ -220,3 +229,164 @@ def test_windows_wrappers_accept_help_free_unknown_option_error():
     )
     assert done.returncode == 2
     assert "unknown option" in done.stdout + done.stderr
+
+def test_logs_rotate_instead_of_growing_without_bound():
+    for name in ("run-autopilot.cmd", "run-ledger-sync.cmd", "run-prune-runs.cmd"):
+        text = _read(name)
+        assert "LOG_MAX_BYTES=8388608" in text, name
+        assert 'call :rotate_log "%LOG%"' in text, name
+        assert "move /Y" in text and ".1" in text, name
+    start = _read("start-aodink.ps1")
+    assert "function Rotate-Log" in start and "$MaxBytes = 8388608" in start
+    for log in (
+        "backend.log",
+        "backend.err.log",
+        "frontend.log",
+        "frontend.err.log",
+        "postgres.log",
+        "redis-stdout.log",
+        "futu-adapter.log",
+        "futu-adapter.err.log",
+    ):
+        assert f"Rotate-Log (Join-Path $Logs '{log}')" in start, log
+    assert "Rotate-Log $ProgressLog" in start
+
+
+def test_prune_wrapper_and_weekly_hidden_task():
+    cmd = _read("run-prune-runs.cmd")
+    assert "prune_old_runs.py" in cmd
+    assert "--owner-id" in cmd and "--days" in cmd and "--dry-run" in cmd
+    assert "autopilot-failures.log" in cmd
+    vbs = _read("run-prune-runs.vbs")
+    assert "wscript.exe //B //Nologo" in vbs or "run-prune-runs.vbs" in vbs
+    assert "shell.Run(cmd, 0, True)" in vbs and "WScript.Quit rc" in vbs
+    install = _read("install-aodink-tasks.ps1")
+    assert "Aodink-Prune-Runs" in install and "run-prune-runs.vbs" in install
+    readme = _read("README.md")
+    assert "prune_old_runs.py" in readme and "Aodink-Prune-Runs" in readme
+    assert "retention" in readme
+
+
+def test_futu_adapter_is_optional_and_never_gets_its_token_on_the_command_line():
+    start = _read("start-aodink.ps1")
+    assert "FUTU_OPEND_ADAPTER_TOKEN" in start
+    assert "futu_opend_adapter" in start and "futu-adapter.log" in start
+    adapter_line = next(
+        line for line in start.splitlines() if "-m src.server.futu_opend_adapter" in line
+    )
+    assert "TOKEN" not in adapter_line and "$adapterToken" not in adapter_line
+    stop = _read("stop-aodink.ps1")
+    assert "FUTU_OPEND_ADAPTER_TOKEN" in stop and "'futu'" in stop
+    assert "futu_opend_adapter" in stop
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell and process command lines are Windows-only")
+def test_stop_ownership_filter_recognises_the_futu_adapter_only_in_this_repo(tmp_path):
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    assert powershell, "PowerShell is required on Windows"
+    script = WINDOWS / "stop-aodink.ps1"
+    exe = Path(sys.executable)
+    repo = exe.parents[2] if exe.parent.name.lower() == "scripts" else exe.parent
+    wait = "import sys; sys.stdin.read()"
+
+    def verify(pid, role, repo=repo):
+        done = subprocess.run(
+            [
+                powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                "-Repo", str(repo), "-Root", str(tmp_path / "native"),
+                "-VerifyPid", str(pid), "-VerifyRole", role,
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        return done.returncode, done.stdout.strip()
+
+    def child_pids(pid):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            done = subprocess.run(
+                [
+                    powershell, "-NoProfile", "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}').ProcessId",
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            found = [int(x) for x in done.stdout.split() if x.isdigit()]
+            if found:
+                return found
+            time.sleep(0.1)
+        return []
+
+    # A minimal blocking stub module under tmp_path, loaded by cwd so it binds
+    # no port and touches no OpenD; cwd puts it ahead of any PYTHONPATH copy.
+    stub = tmp_path / "stub"
+    (stub / "src" / "server").mkdir(parents=True)
+    (stub / "src" / "__init__.py").write_text("", encoding="utf-8")
+    (stub / "src" / "server" / "__init__.py").write_text("", encoding="utf-8")
+    module = stub / "src" / "server" / "futu_opend_adapter.py"
+
+    def launch(argv, *, env=None):
+        return subprocess.Popen(
+            argv, cwd=str(stub), stdin=subprocess.PIPE, env=env
+        )
+
+    # Positive: the real launch shape, without -c: this repo's venv python,
+    # -X utf8, and -m src.server.futu_opend_adapter.
+    module.write_text(wait + "\n", encoding="utf-8")
+    with launch([str(exe), "-X", "utf8", "-m", "src.server.futu_opend_adapter"]) as owned:
+        assert verify(owned.pid, "futu", repo) == (0, "AODINK_PROCESS")
+        assert verify(owned.pid, "backend", repo) == (1, "NOT_AODINK_PROCESS")
+        # Windows' venv launcher starts a base interpreter that owns the
+        # socket; it is accepted only through its venv parent's own launch.
+        for child in child_pids(owned.pid):
+            assert verify(child, "futu", repo) == (0, "AODINK_PROCESS")
+
+    pythonw = exe.with_name("pythonw.exe")
+    if pythonw.exists():
+        with launch([str(pythonw), "-X", "utf8", "-m", "src.server.futu_opend_adapter"]) as ownedw:
+            assert verify(ownedw.pid, "futu", repo) == (0, "AODINK_PROCESS")
+            for child in child_pids(ownedw.pid):
+                assert verify(child, "futu", repo) == (0, "AODINK_PROCESS")
+
+    # -c is never accepted, even with the module text after it.
+    with launch([str(exe), "-c", wait, "-X", "utf8", "-m", "src.server.futu_opend_adapter"]) as sneaky:
+        assert verify(sneaky.pid, "futu", repo) == (1, "NOT_AODINK_PROCESS")
+        for child in child_pids(sneaky.pid):
+            assert verify(child, "futu", repo) == (1, "NOT_AODINK_PROCESS")
+
+    # Parent-chain negative: the stub adapter starts a child that itself runs
+    # only -c wait; not running the module is refused whoever its parent is.
+    spawn_code = (
+        "import os, subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE)\n"
+        "open(os.environ['STUB_CHILD_PID_FILE'], 'w').write(str(child.pid))\n"
+        "try:\n"
+        "    sys.stdin.read()\n"
+        "finally:\n"
+        "    child.stdin.close()\n"
+    )
+    module.write_text(spawn_code, encoding="utf-8")
+    pid_file = tmp_path / "futu-child.pid"
+    with launch(
+        [str(exe), "-X", "utf8", "-m", "src.server.futu_opend_adapter"],
+        env={**os.environ, "STUB_CHILD_PID_FILE": str(pid_file)},
+    ) as parent:
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert pid_file.exists(), "stub adapter did not report its child"
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        assert verify(child_pid, "futu", repo) == (1, "NOT_AODINK_PROCESS")
+        assert verify(parent.pid, "futu", repo) == (0, "AODINK_PROCESS")
+
+    # Another project's Python naming the repo and the module is never ours.
+    base = Path(getattr(sys, "_base_executable", sys.executable))
+    with launch(
+        [str(base), "-c", wait, "--repo", str(repo), "-m", "src.server.futu_opend_adapter"]
+    ) as foreign:
+        assert verify(foreign.pid, "futu", repo) == (1, "NOT_AODINK_PROCESS")
+    with launch(
+        [str(base), "-c", wait, f"{repo}\\tool.py", "-m", "src.server.futu_opend_adapter"]
+    ) as foreign_script:
+        assert verify(foreign_script.pid, "futu", repo) == (1, "NOT_AODINK_PROCESS")
+    with launch([str(base), "-X", "utf8", "-m", "src.server.futu_opend_adapter"]) as foreign_module:
+        assert verify(foreign_module.pid, "futu", repo) == (1, "NOT_AODINK_PROCESS")

@@ -95,6 +95,73 @@ function Test-PathMention([string]$Text, [string]$Path) {
     return $Text -match $pattern
 }
 
+function Get-FutuArgTokens([string]$Line) {
+    # Tokenize a Windows command line on double quotes and whitespace; the
+    # tokens are compared by position, not by a substring of the whole line.
+    $tokens = New-Object System.Collections.Generic.List[string]
+    $current = ''
+    $inQuote = $false
+    $started = $false
+    foreach ($ch in $Line.ToCharArray()) {
+        if ($ch -eq '"') { $inQuote = -not $inQuote; $started = $true; continue }
+        if (-not $inQuote -and [char]::IsWhiteSpace($ch)) {
+            if ($started) { $tokens.Add($current); $current = ''; $started = $false }
+            continue
+        }
+        $current += $ch
+        $started = $true
+    }
+    if ($started) { $tokens.Add($current) }
+    return $tokens.ToArray()
+}
+
+function Test-FutuModuleTokens([string[]]$Tokens, [int]$Start) {
+    # Scan Python interpreter options by position until -m, and accept only
+    # the exact adapter module. -c or any script/positional is a refusal.
+    $i = $Start
+    while ($i -lt $Tokens.Count) {
+        $token = [string]$Tokens[$i]
+        if ($token -eq '-m') {
+            return ($i + 1 -lt $Tokens.Count) -and ($Tokens[$i + 1] -ceq 'src.server.futu_opend_adapter')
+        }
+        if ($token -eq '-c' -or $token -match '^-c.+') { return $false }
+        if ($token -match '^(-X|-W|--check-hash-based-pycs)$') {
+            if ($i + 1 -ge $Tokens.Count) { return $false }
+            $i += 2
+            continue
+        }
+        if ($token -match '^-X.+$' -or $token -match '^-W.+$' -or $token -match '^--check-hash-based-pycs=.+$') {
+            $i += 1
+            continue
+        }
+        if ($token -match '^-[BEqsSOIvduP]+$') {
+            $i += 1
+            continue
+        }
+        return $false
+    }
+    return $false
+}
+
+function Test-FutuModuleArgs([string]$ArgLine, [string]$VenvPy, [string]$VenvPyW) {
+    # The adapter launch this repo starts: its own venv python (or pythonw)
+    # followed by interpreter options and exactly -m src.server.futu_opend_adapter.
+    $tokens = @(Get-FutuArgTokens $ArgLine)
+    if ($tokens.Count -lt 1) { return $false }
+    $base = $VenvPy
+    for ($depth = 0; $depth -lt 3; $depth++) { $base = [IO.Path]::GetDirectoryName($base) }
+    $raw = [string]$tokens[0]
+    if (-not [IO.Path]::IsPathRooted($raw)) { $raw = Join-Path $base $raw }
+    try { $exePath = [IO.Path]::GetFullPath($raw.Replace('/', '\')) } catch { return $false }
+    if (-not ($exePath -ieq $VenvPy -or $exePath -ieq $VenvPyW)) { return $false }
+    return (Test-FutuModuleTokens $tokens 1)
+}
+
+function Get-NormalizedExePath([string]$Path) {
+    if (-not $Path) { return '' }
+    try { return [IO.Path]::GetFullPath($Path.Replace('/', '\')) } catch { return '' }
+}
+
 function Test-AodinkProcess([int]$ProcessId, [string]$Role) {
     $proc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
     if (-not $proc) { return $false }
@@ -121,6 +188,30 @@ function Test-AodinkProcess([int]$ProcessId, [string]$Role) {
         'redis' {
             $owned = (Test-PathMention $cmd $Root) -or (Test-PathMention $exe $Root)
             return $owned -and (($cmd -match 'redis-server') -or ($exe -match 'redis-server'))
+        }
+        'futu' {
+            $venvPy = [IO.Path]::GetFullPath((Join-Path $Repo '.venv\Scripts\python.exe'))
+            $venvPyW = [IO.Path]::GetFullPath((Join-Path $Repo '.venv\Scripts\pythonw.exe'))
+            # The listener itself must be running the adapter module: its own
+            # command line is parsed by position, never by substring.
+            $ownTokens = @(Get-FutuArgTokens $cmd)
+            $ownModule = ($ownTokens.Count -gt 1) -and (Test-FutuModuleTokens $ownTokens 1)
+            $selfNorm = Get-NormalizedExePath $exe
+            $selfVenv = ($selfNorm -ieq $venvPy) -or ($selfNorm -ieq $venvPyW)
+            if ($selfVenv -and (Test-FutuModuleArgs $cmd $venvPy $venvPyW)) { return $true }
+            # A listener whose own executable is not our venv python must still
+            # run the module (token 0 there is the base interpreter the venv
+            # launcher started); only then may a real venv parent confirm it.
+            if (-not $ownModule) { return $false }
+            foreach ($parentId in Get-ProcessParents $ProcessId) {
+                $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction SilentlyContinue
+                if (-not $parent) { continue }
+                $parentNorm = Get-NormalizedExePath ([string]$parent.ExecutablePath)
+                if (($parentNorm -ieq $venvPy) -or ($parentNorm -ieq $venvPyW)) {
+                    if (Test-FutuModuleArgs ([string]$parent.CommandLine) $venvPy $venvPyW) { return $true }
+                }
+            }
+            return $false
         }
         default { return $false }
     }
@@ -174,6 +265,21 @@ if ($VerifyPid -gt 0) {
     if (Test-AodinkProcess $VerifyPid $VerifyRole) { Write-Output 'AODINK_PROCESS'; exit 0 }
     Write-Output 'NOT_AODINK_PROCESS'
     exit 1
+}
+
+# 5) Futu OpenD adapter (optional): stopped only when .env holds its token.
+$adapterToken = if ($DotEnv.ContainsKey('FUTU_OPEND_ADAPTER_TOKEN') -and $DotEnv['FUTU_OPEND_ADAPTER_TOKEN']) { $DotEnv['FUTU_OPEND_ADAPTER_TOKEN'] } else { '' }
+if ($adapterToken) {
+    $adapterListen = if ($DotEnv.ContainsKey('FUTU_OPEND_ADAPTER_LISTEN') -and $DotEnv['FUTU_OPEND_ADAPTER_LISTEN']) { $DotEnv['FUTU_OPEND_ADAPTER_LISTEN'] } else { '127.0.0.1:7783' }
+    $FutuPort = 7783
+    if ($adapterListen -match ':(\d+)$') { $FutuPort = [int]$Matches[1] }
+    if (Test-Listening $FutuPort) {
+        Stop-Port $FutuPort 'futu-adapter' (Join-Path $Root 'futu-adapter.pid') 'futu'
+    } else {
+        Write-Host "[futu-adapter] not running on port $FutuPort"
+    }
+} else {
+    Write-Host '[futu-adapter] not managed (FUTU_OPEND_ADAPTER_TOKEN unset)'
 }
 
 # 4) Frontend

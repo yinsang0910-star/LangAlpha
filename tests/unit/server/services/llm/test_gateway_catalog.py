@@ -116,7 +116,19 @@ class TestBuildResult:
     def test_an_unreachable_list_falls_back_to_the_catalogs(self, mc, catalog):
         result = pm.build_result(GATEWAY, pm.OPENAI, None, mc, reason=pm.UNREACHABLE, catalog=catalog)
         assert result["status"] == "fallback"
-        assert {m["id"] for m in result["others"]} == set(SECTION["models"])
+        # The gateway's manifest rows are ready; only the catalog's other models stand in.
+        assert set(result["ready"]) == {
+            "glm-5.3-go",
+            "deepseek-v4.1-flash-go",
+            "kimi-k3.1-pro-go",
+            "minimax-m4-go",
+            "gpt-6-luna-go",
+            "grok-4.7-go",
+            "qwen4-max-go",
+            "claude-haiku-5-5-go",
+        }
+        assert {m["id"] for m in result["others"]} == set(SECTION["models"]) - {"glm-5.3"}
+        assert {m["id"] for m in result["others"]} == {"vendor-claude", "vendor-gpt", "vendor-gemini"}
 
 
 class TestCallEndpoint:
@@ -199,9 +211,9 @@ def test_the_chat_route_keeps_a_models_reasoning_to_send_back():
     assert isinstance(llm, ChatZai) and llm.preserve_reasoning
 
 
-def test_a_deployment_key_connects_no_gateway_and_lists_it_once_not_each_api(monkeypatch):
-    # A turn takes a deployment key for a manifest model only, and a gateway's
-    # are all picks, so its key alone would list it connected and fail on use.
+def test_a_deployment_key_lists_a_gateway_once_and_connects_its_manifest_rows(monkeypatch):
+    # A gateway's routes are one connection: one row, never one per API. Its
+    # deployment key connects it through the manifest rows it ships (OpenCode Go).
     import src.server.app.api_keys as api_keys
 
     # Standalone, where a deployment key is the user's to run turns on.
@@ -213,11 +225,11 @@ def test_a_deployment_key_connects_no_gateway_and_lists_it_once_not_each_api(mon
     monkeypatch.setattr(api_keys, "_BYOK_PROVIDERS_CACHE", None)
     providers = api_keys._format_response(False, {}, {}, [])["providers"]
     rows = [r for r in providers if r["provider"].startswith(GATEWAY)]
-    assert [(r["provider"], r["has_key"], r["masked_key"]) for r in rows] == [(GATEWAY, False, None)]
+    assert [(r["provider"], r["has_key"], r["masked_key"]) for r in rows] == [(GATEWAY, True, "(server)")]
     masked = {r["provider"]: r["masked_key"] for r in providers}
     # A provider whose own manifest rows run on its key still lists it; a plan
     # offering its brand's rows does not, since those read the brand's key.
-    assert masked["deepseek"] == masked["moonshot-coding"] == "(server)"
+    assert masked["deepseek"] == masked["moonshot-coding"] == masked[GATEWAY] == "(server)"
     assert masked["z-ai-coding"] is None
     # Nor does a key go under one of its APIs, where no row would show it.
     assert GATEWAY in api_keys._get_allowed_providers([])
