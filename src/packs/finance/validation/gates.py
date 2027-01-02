@@ -903,6 +903,21 @@ def _gate_l3(
 # --------------------------------------------------------------------------- L4
 
 
+def linked_closes(rows, params, version):
+    """The trial carries the strategy version. Trades only carry their exit time."""
+    expected = params.get("strategy_version")
+    if expected is not None and version is not None and expected != version:
+        return []
+    cutoff = _parse_time(params.get("linked_at"))
+    if cutoff is None:
+        return rows
+    return [
+        row
+        for row in rows
+        if (exit_time := _parse_time(row.get("exit_time"))) and exit_time >= cutoff
+    ]
+
+
 def _gate_l4(candidate: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, Any]:
     reasons: list[str] = []
     gaps: dict[str, dict[str, Any]] = {}

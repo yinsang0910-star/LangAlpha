@@ -19,13 +19,18 @@ _SOURCE_PATH = os.pathsep.join([str(REPO_ROOT / "src"), str(REPO_ROOT)])
 
 
 def _run(script: str, cwd: Path = REPO_ROOT) -> dict:
-    env = {**os.environ, "PYTHON_DOTENV_DISABLED": "1", "PYTHONPATH": _SOURCE_PATH}
+    env = {
+        **os.environ,
+        "PYTHON_DOTENV_DISABLED": "1",
+        "PYTHONPATH": _SOURCE_PATH,
+        "PYTHONIOENCODING": "utf-8",
+    }
     done = subprocess.run(
         [sys.executable, "-W", "always::DeprecationWarning", "-c", script],
         cwd=cwd,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8", errors="replace",
         timeout=300,
     )
     assert done.returncode == 0, done.stderr[-4000:]
@@ -176,13 +181,18 @@ def test_a_module_runs_with_dash_m_under_the_old_name():
         "mounts": [],
         "denied": [],
     }
-    env = {**os.environ, "PYTHON_DOTENV_DISABLED": "1", "PYTHONPATH": _SOURCE_PATH}
+    env = {
+        **os.environ,
+        "PYTHON_DOTENV_DISABLED": "1",
+        "PYTHONPATH": _SOURCE_PATH,
+        "PYTHONIOENCODING": "utf-8",
+    }
     done = subprocess.run(
         [sys.executable, "-m", "ptc_agent.core.sandbox.glob_runtime", json.dumps(args)],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8", errors="replace",
         timeout=300,
     )
     assert done.returncode == 0, done.stderr[-4000:]

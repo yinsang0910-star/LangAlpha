@@ -47,7 +47,9 @@ import shlex
 import shutil
 import sys
 import tempfile
+import threading
 import time
+from functools import wraps
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -745,13 +747,53 @@ def _browser_alive(browser) -> bool:
         return False
 
 
+_driver_loop = None
+_driver_thread = None
+
+
+def on_browser_loop(func):
+    """Keep Playwright and every operation on its handles on the same loop."""
+
+    @wraps(func)
+    async def dispatch(*args, **kwargs):
+        from src.server.services.async_process import needs_thread
+
+        global _driver_loop, _driver_thread
+        if not needs_thread():
+            return await func(*args, **kwargs)
+        if _driver_loop is None:
+            loop = asyncio.WindowsProactorEventLoopPolicy().new_event_loop()
+            _driver_thread = threading.Thread(
+                target=loop.run_forever, name="playwright", daemon=True
+            )
+            _driver_thread.start()
+            _driver_loop = loop
+        return await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(func(*args, **kwargs), _driver_loop)
+        )
+
+    return dispatch
+
+
 async def close_browser() -> None:
     """Close the cached headless Chromium and stop its Playwright driver.
 
     Called from the application lifespan on shutdown so an idle render browser
     doesn't outlive the server. No-op when nothing was ever launched.
     """
-    global _idle_watch
+    global _idle_watch, _driver_loop, _driver_thread
+    if _driver_loop is not None and asyncio.get_running_loop() is not _driver_loop:
+        loop, thread = _driver_loop, _driver_thread
+        try:
+            await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(close_browser(), loop)
+            )
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            await asyncio.to_thread(thread.join)
+            loop.close()
+            _driver_loop = _driver_thread = None
+        return
     watch, _idle_watch = _idle_watch, None
     if watch is not None and watch is not asyncio.current_task():
         watch.cancel()
@@ -999,6 +1041,7 @@ async def _start_chromium(playwright_error: type, async_playwright: Any, mode: s
             raise _launch_failure(exc, sandboxed) from exc
 
 
+@on_browser_loop
 async def get_browser():
     """Return the singleton headless Chromium, launching it once.
 

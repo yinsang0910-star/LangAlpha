@@ -233,7 +233,7 @@ async def test_active_policies_returns_only_in_force_constraints_with_new_kinds(
         effective_to=now - timedelta(days=1),
     )
 
-    active = await service.active_policies(USER, as_of=now)
+    active = await service.active_policies(USER, as_of=datetime.now(UTC))
     kinds = {a["kind"] for a in active}
     assert kinds == {"constraint", "framework"}
     assert policy["asset_id"] in {a["asset_id"] for a in active}

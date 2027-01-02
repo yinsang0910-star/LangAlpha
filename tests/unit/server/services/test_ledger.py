@@ -1140,3 +1140,16 @@ async def test_failed_market_keeps_last_success_with_original_time():
     )
     rows = await db.list_snapshot_positions(OWNER, result["accounts"][0]["snapshot_id"])
     assert [(r["code"], r["as_of"]) for r in rows] == [("HK.A", NOW)]
+
+
+def test_missing_snapshot_currency_does_not_mix_positions():
+    rows = [
+        service.normalize_position(pos(code, 1, 50, currency=currency), NOW)
+        for code, currency in [("US.A", "USD"), ("HK.1", "HKD")]
+    ]
+    snapshot = service.normalize_funds(funds(10, 20, 30))
+    snapshot["currency"] = None
+    findings = service.reconcile_account(
+        1, "SIMULATE", snapshot, rows, [], None, [], tolerances=TOL
+    )
+    assert [f["kind"] for f in findings] == ["cross_currency_positions"]

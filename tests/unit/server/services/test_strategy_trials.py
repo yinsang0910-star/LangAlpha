@@ -330,6 +330,7 @@ async def test_load_gate_config_reads_private_asset_and_newer_wins(monkeypatch):
         # and an older layer that fails validation (confidence > 1) is skipped.
         return [
             {
+                "asset_id": "a", "version": {"version_no": 2},
                 "structured": {
                     "L4": {"max_parallel_positions": 7},
                     "L1": {"confidence": 0.9},
@@ -344,7 +345,12 @@ async def test_load_gate_config_reads_private_asset_and_newer_wins(monkeypatch):
         ]
 
     monkeypatch.setattr("src.server.services.private_assets.active_policies", active)
+    record = AsyncMock()
+    monkeypatch.setattr("src.server.services.private_assets.record_usage", record)
     overrides = await service.load_gate_config(OWNER)
+    record.assert_awaited_once_with(
+        OWNER, "a", version_no=2, used_by="validation:gates"
+    )
     # newer asset wins per key; unknown layer keys are dropped; invalid layers skip
     assert overrides == {"L4": {"max_parallel_positions": 7}, "L1": {"confidence": 0.9}}
     from src.packs.finance.validation import merge_config
@@ -957,9 +963,21 @@ async def test_sweep_proposal_dedup_and_paper_db(monkeypatch, no_policies):
         lambda: MagicMock(__aenter__=AsyncMock(return_value=conn)),
     )
     proposal = AsyncMock()
-    paper = AsyncMock(return_value={"id": "paper"})
+    from src.server.services import paper_trials
+    from tests.unit.server.services.test_paper_trials import FakePaperDb
+
+    paper_db = FakePaperDb()
+    create_paper = paper_trials.create_trial
+
+    async def store_paper(owner, fields, *, db_module, strategy_version):
+        assert db_module is db
+        paper_db.strategy_trial_owners[fields["strategy_trial_id"]] = owner
+        return await create_paper(
+            owner, fields, db_module=paper_db, strategy_version=strategy_version
+        )
+
     monkeypatch.setattr("src.server.services.private_assets.create_proposal", proposal)
-    monkeypatch.setattr("src.server.services.paper_trials.create_trial", paper)
+    monkeypatch.setattr("src.server.services.paper_trials.create_trial", store_paper)
     evaluate = service.evaluate_layers
     monkeypatch.setattr(
         service,
@@ -983,8 +1001,12 @@ async def test_sweep_proposal_dedup_and_paper_db(monkeypatch, no_policies):
             paper_account_id=123,
         )
         passed = [r for r in rows if r["verdict"]["passed"]]
-        assert passed and all(r["paper_trial_id"] == "paper" for r in passed)
-    assert paper.await_args.kwargs["db_module"] is db
+        assert passed
+        for run in passed:
+            paper = paper_db.trials[run["paper_trial_id"]]
+            assert paper["strategy_trial_id"] == run["trial_id"]
+            assert paper["params"]["strategy_version"] == run["metrics"]["version"]
+            assert paper["params"]["linked_at"] == paper["started_at"].isoformat()
     assert proposal.await_count == len(passed)
     assert proposal.await_args.kwargs["kind"] == "strategy_version"
     assert proposal.await_args.kwargs["created_by"] == "system"

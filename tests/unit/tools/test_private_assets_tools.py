@@ -89,11 +89,11 @@ async def test_search_and_get_only_return_active_versions_in_force(fake):
     assert "evidence:" in hit and "note-1" in hit
     assert "Never move a stop" in hit
 
-    # PIT: before the effective window the asset is not returned, after it is.
+    # Backdating the effective date never backdates approval.
     assert "No approved private asset" in await search_private_assets.ainvoke(
         {"query": "stop wider", "as_of": before.isoformat()}, config=_config()
     )
-    assert f"[asset:{asset_id} v2]" in await search_private_assets.ainvoke(
+    assert "No approved private asset" in await search_private_assets.ainvoke(
         {"query": "stop wider", "as_of": started.isoformat()}, config=_config()
     )
     # Kind and scope filters.

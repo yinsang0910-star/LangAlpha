@@ -477,3 +477,26 @@ async def test_a_noexec_temp_folder_launches_without_the_wrapper_and_says_why(
     # Decided once per process: the next launch does not try again.
     assert await hb._oom_first() is None
     hb._headless_shell.assert_awaited_once()
+
+
+@pytest.mark.skipif(hb.sys.platform != "win32", reason="Windows Selector loop")
+def test_windows_selector_starts_and_stops_playwright(_no_browser):
+    from playwright.async_api import async_playwright
+
+    @hb.on_browser_loop
+    async def start():
+        assert isinstance(asyncio.get_running_loop(), asyncio.ProactorEventLoop)
+        hb._playwright = await async_playwright().start()
+        return hb._playwright.chromium.name
+
+    async def check():
+        try:
+            assert await start() == "chromium"
+            thread = hb._driver_thread
+        finally:
+            await hb.close_browser()
+        assert not thread.is_alive() and hb._playwright is None
+        assert isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
+
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(check())

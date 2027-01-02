@@ -742,3 +742,16 @@ def test_drawdown_ignores_later_points_on_same_trading_day():
         ],
     )
     assert outcome["block_opens"] == []
+
+
+@pytest.mark.asyncio
+async def test_bad_limit_does_not_hide_valid_limit(monkeypatch, caplog):
+    async def active(*args, **kwargs):
+        return [
+            {"structured": {"stop_loss_pct": 5}},
+            {"structured": {"stop_loss_pct": 0.1}},
+        ]
+
+    monkeypatch.setattr(private_assets, "active_policies", active)
+    assert await risk.load_risk_config(OWNER) == {"stop_loss_pct": 0.1}
+    assert "invalid risk:limits" in caplog.text

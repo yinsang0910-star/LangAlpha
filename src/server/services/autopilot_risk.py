@@ -38,6 +38,7 @@ Data sources / 数据来源:
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time
@@ -118,8 +119,8 @@ async def load_risk_config(
 ) -> dict[str, Any] | None:
     """The owner's active risk limits asset, or ``None`` when none is set.
 
-    ``active_policies`` returns newest effective first; the first non-empty
-    ``structured`` object is the config and must validate in full.
+    ``active_policies`` returns newest effective first; the first valid non-empty
+    ``structured`` object supplies the limits.
     """
     from src.server.services import private_assets
 
@@ -133,16 +134,26 @@ async def load_risk_config(
     assets = await private_assets.active_policies(
         owner_id, as_of=effective, scope=RISK_SCOPE
     )
+    invalid = None
     for asset in assets:
         structured = asset.get("structured")
-        if not isinstance(structured, Mapping):
-            structured = (asset.get("version") or {}).get("structured")
-        if isinstance(structured, Mapping) and structured:
-            config = validate_config(structured)
+        if structured is None and isinstance(asset.get("version"), Mapping):
+            structured = asset["version"].get("structured")
+        if structured:
+            try:
+                config = validate_config(structured)
+            except RiskInvalid as exc:
+                logging.getLogger(__name__).warning(
+                    "Skipping invalid risk:limits: %s", exc
+                )
+                invalid = exc
+                continue
             await policy_evaluator.record_asset_use(
                 owner_id, asset, "risk:limits", set()
             )
             return config
+    if invalid:
+        raise invalid
     return None
 
 

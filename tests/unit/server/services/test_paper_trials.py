@@ -52,8 +52,10 @@ class FakePaperDb:
             return None
         return row
 
-    async def strategy_trial_owner(self, strategy_trial_id: str) -> str | None:
-        return self.strategy_trial_owners.get(strategy_trial_id)
+    async def strategy_link(self, strategy_trial_id: str) -> dict | None:
+        if owner := self.strategy_trial_owners.get(strategy_trial_id):
+            return dict(owner_id=owner, strategy_version=None)
+        return None
 
     async def create_trial(self, owner_id: str, conn=None, **fields) -> dict:
         row = {
@@ -790,6 +792,7 @@ async def test_gates_l4_real_default_thresholds_pass_and_fail(db):
 
 @pytest.mark.asyncio
 async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
+    monkeypatch.setattr(service, "_db", lambda: db)
     strategy_db = FakeStrategyDb()
     strategy_trial = await trials_service.create_trial(
         OWNER,
@@ -819,16 +822,43 @@ async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
         },
         db_module=strategy_db,
     )
-    db.strategy_trial_owners[strategy_trial["id"]] = OWNER
+    first = await trials_service.run_trial(
+        OWNER,
+        strategy_trial["id"],
+        bars_provider=bars_provider,
+        config=LOOSE_CONFIG,
+        db_module=strategy_db,
+    )
+    assert first["status"] == "completed", first
+    version = first["metrics"]["version"]
+
+    async def strategy_link(trial_id):
+        assert trial_id == strategy_trial["id"]
+        return dict(owner_id=OWNER, strategy_version=version)
+
+    monkeypatch.setattr(db, "strategy_link", strategy_link)
     paper = await service.create_trial(
         OWNER,
         trial_in(strategy_trial_id=strategy_trial["id"]),
         db_module=db,
     )
+    linked_at = paper["started_at"]
+    assert paper["params"]["linked_at"] == linked_at.isoformat()
+    assert paper["params"]["strategy_version"] == version
+    old = await service.record_open(OWNER, paper["id"], open_in(), db_module=db)
+    await service.record_close(
+        OWNER,
+        paper["id"],
+        old["id"],
+        {"exit_price": 90, "exit_time": linked_at - timedelta(seconds=1)},
+        db_module=db,
+    )
     opened = await service.record_open(
         OWNER,
         paper["id"],
-        open_in(symbol="CLOSED.HK", qty=1, entry_price=100.0, fees=0.0, stop_price=None),
+        open_in(
+            symbol="CLOSED.HK", qty=1, entry_price=100.0, fees=0.0, stop_price=None
+        ),
         db_module=db,
     )
     await service.record_close(
@@ -837,7 +867,7 @@ async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
         opened["id"],
         {
             "exit_price": 101.0,
-            "exit_time": T0 + timedelta(days=1),
+            "exit_time": linked_at,
         },
         db_module=db,
     )
@@ -847,7 +877,6 @@ async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
         open_in(symbol="OPEN.HK", qty=1, entry_price=100.0, fees=0.0, stop_price=99.6),
         db_module=db,
     )
-    monkeypatch.setattr(service, "_db", lambda: db)
 
     run = await trials_service.run_trial(
         OWNER,
@@ -863,6 +892,11 @@ async def test_run_trial_reads_linked_paper_trial_for_l4(monkeypatch, db):
     assert l4["metrics"]["closed_trades"] == 1
     assert l4["metrics"]["open_positions"] == 1
     assert "L4" not in run["verdict"]["insufficient_layers"]
+
+    mismatch = await service.linked_candidate(
+        OWNER, strategy_trial["id"], version="other", db_module=db
+    )
+    assert mismatch["closed_trades"] == mismatch["oos_returns"] == []
 
     # An identical rerun cannot supply independent evidence for L2.
     second = await trials_service.run_trial(
@@ -1093,3 +1127,37 @@ async def test_legacy_closes_do_not_count_for_review_or_l4(monkeypatch, db):
         {"paper_trade": "2"},
         {"paper_trade": "3"},
     ]
+
+
+def test_paper_summary_separates_amounts():
+    rows = [
+        dict(currency=c, market=m, entry_price=100, qty=2, net_return=r)
+        for c, m, r in [("USD", "US", 0.1), ("HKD", "HK", -0.1)]
+    ]
+    summary = service.compute_summary(rows)
+    assert summary["return_basis"] == "sequential_compounded"
+    assert summary["total_return"] == pytest.approx(-0.01)
+    assert summary["expectancy"] is None
+    assert {g["currency"]: g["expectancy"] for g in summary["groups"]} == {
+        "USD": 20,
+        "HKD": -20,
+    }
+
+
+@pytest.mark.asyncio
+async def test_state_change_locks_trial_before_checking_open_quantity(monkeypatch):
+    from unittest.mock import MagicMock
+    from src.server.database import paper_trials as store
+
+    pool = MagicMock()
+    conn = pool.return_value.__aenter__.return_value
+    conn.transaction = MagicMock()
+    conn.cursor = MagicMock()
+    cur = conn.cursor.return_value.__aenter__.return_value
+    cur.fetchone.side_effect = [{"state": "running"}, {"exists": 1}]
+    monkeypatch.setattr(store, "get_db_connection", pool)
+    with pytest.raises(ValueError, match="close open positions first"):
+        await store.set_state(OWNER, "t", "completed", at=NOW, ended_at=NOW)
+    lock, check = cur.execute.await_args_list
+    assert "FOR UPDATE" in lock.args[0]
+    assert "status='open'" in check.args[0] and "qty > 0" in check.args[0]

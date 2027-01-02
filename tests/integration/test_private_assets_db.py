@@ -106,7 +106,6 @@ async def test_propose_approve_pit_scope_search_and_usage(seed_user):
     owner = seed_user["user_id"]
     now = _now()
     t0 = now - timedelta(days=10)
-    t1 = now - timedelta(days=1)
 
     candidate = await _propose(
         owner,
@@ -189,6 +188,7 @@ async def test_propose_approve_pit_scope_search_and_usage(seed_user):
     assert (await service.get_asset(owner, asset_id))["version"]["version_no"] == 2
     assert await service.search(owner, "cut") == []
 
+    t1 = datetime.now(UTC)
     approved = await _approve(owner, asset_id, t1)
     assert approved["version"]["version_no"] == 4
     assert approved["version"]["body"] == "<p>Cut at -10%.</p>"
@@ -203,13 +203,16 @@ async def test_propose_approve_pit_scope_search_and_usage(seed_user):
     assert versions[3]["status"] == "approved"
     assert versions[4]["status"] == "active"
 
-    # PIT reads select exactly one version at each instant.
-    old = await service.get_asset(owner, asset_id, as_of=t0 + timedelta(days=1))
-    assert old["version"]["version_no"] == 2
-    new = await service.get_asset(owner, asset_id, as_of=t1 + timedelta(days=1))
-    assert new["version"]["version_no"] == 4
-    listed = await service.list_assets(owner, as_of=t0 + timedelta(days=1))
-    assert [a["version"]["version_no"] for a in listed] == [2]
+    # Both approval and effective time must have been reached.
+    with pytest.raises(PrivateAssetError) as missing:
+        await service.get_asset(owner, asset_id, as_of=t0 + timedelta(days=1))
+    assert missing.value.code == "not_found"
+    for number in (2, 4):
+        when = versions[number]["approved_at"]
+        one = await service.get_asset(owner, asset_id, as_of=when)
+        assert one["version"]["version_no"] == number
+        listed = await service.list_assets(owner, as_of=when)
+        assert [a["version"]["version_no"] for a in listed] == [number]
 
     # A rejected revision leaves the active head in place.
     await service.create_proposal(
@@ -256,10 +259,12 @@ async def test_future_effective_rollback_and_backdated_approval(seed_user):
     await service.create_proposal(
         owner, created_by="owner", title="Timing", body="v2 text", asset_id=asset_id
     )
-    await _approve(owner, asset_id, future5)
-    assert (await service.get_asset(owner, asset_id, as_of=now))["version"][
-        "version_no"
-    ] == 2
+    scheduled = await _approve(owner, asset_id, future5)
+    assert (
+        await service.get_asset(
+            owner, asset_id, as_of=scheduled["version"]["approved_at"]
+        )
+    )["version"]["version_no"] == 2
 
     rolled = await service.rollback(
         owner, asset_id, to_version_no=2, approved_by=owner, effective_from=past1
@@ -273,9 +278,9 @@ async def test_future_effective_rollback_and_backdated_approval(seed_user):
     assert versions[4]["status"] == "superseded"
     assert versions[4]["effective_to"] == versions[4]["effective_from"] == future5
 
+    assert await service.list_assets(owner, as_of=past10 + timedelta(days=1)) == []
     for when, expected in (
-        (past10 + timedelta(days=1), 2),
-        (now, 5),
+        (rolled["version"]["approved_at"], 5),
         (future5 + timedelta(days=1), 5),
     ):
         one = await service.get_asset(owner, asset_id, as_of=when)
@@ -301,14 +306,21 @@ async def test_future_effective_rollback_and_backdated_approval(seed_user):
         == past5
     )
     for when in (past20 + timedelta(days=1), past5 + timedelta(days=1), now):
-        one = await service.get_asset(owner, other_id, as_of=when)
-        assert one["version"]["body"] == "new body"
-        mine = [
-            a
+        with pytest.raises(PrivateAssetError) as missing:
+            await service.get_asset(owner, other_id, as_of=when)
+        assert missing.value.code == "not_found"
+        assert all(
+            a["asset_id"] != other_id
             for a in await service.list_assets(owner, as_of=when)
-            if a["asset_id"] == other_id
-        ]
-        assert [a["version"]["version_no"] for a in mine] == [4]
+        )
+    when = other_versions[4]["approved_at"]
+    one = await service.get_asset(owner, other_id, as_of=when)
+    assert one["version"]["body"] == "new body"
+    assert [
+        a["version"]["version_no"]
+        for a in await service.list_assets(owner, as_of=when)
+        if a["asset_id"] == other_id
+    ] == [4]
 
 
 async def test_concurrent_approve_is_serialized_by_for_update(seed_user):
@@ -365,9 +377,9 @@ async def test_reject_expiry_naive_times_and_usage_rules(seed_user):
     assert await service.list_assets(owner) == []
     with pytest.raises(PrivateAssetError):
         await service.get_asset(owner, expiring_id)
-    assert (await service.get_asset(owner, expiring_id, as_of=now - timedelta(days=5)))[
-        "version"
-    ]["version_no"] == 2
+    with pytest.raises(PrivateAssetError) as missing:
+        await service.get_asset(owner, expiring_id, as_of=now - timedelta(days=5))
+    assert missing.value.code == "not_found"
 
     # Naive datetimes are read as UTC and persisted as aware UTC.
     naive = await _propose(owner, "Naive time", "body")
@@ -406,7 +418,8 @@ async def test_expanded_kinds_and_active_policies(seed_user):
     for asset in (constraint, policy, hypothesis, note):
         await _approve(owner, asset["asset_id"], started)
 
-    policies = await service.active_policies(owner, as_of=now)
+    assert await service.active_policies(owner, as_of=now) == []
+    policies = await service.active_policies(owner)
     assert {p["asset_id"] for p in policies} == {
         constraint["asset_id"],
         policy["asset_id"],
@@ -423,7 +436,8 @@ async def test_status_filter_lists_and_searches_candidates(seed_user):
     pending = await _propose(
         owner, "Pending universe", "<p>Buy only index funds.</p>"
     )
-    await _approve(owner, live["asset_id"], now - timedelta(days=1))
+    approved = await _approve(owner, live["asset_id"], now - timedelta(days=1))
+    now = approved["version"]["approved_at"]
 
     # Default listing and search stay active-only.
     assert [

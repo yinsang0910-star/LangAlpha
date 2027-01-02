@@ -68,12 +68,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from mcp_servers.futu_opend.adapter import (  # noqa: E402
     FutuAdapterError,
-    is_option,
     FutuOpenD,
+    is_option,
     OpenDConfig,
 )
 from scripts.ops._db import build_db_uri, point_app_pool_at  # noqa: E402
-from scripts.ops.aodink_market import fetch_daily_bars, fetch_snapshots  # noqa: E402
+from scripts.ops.aodink_market import ScreeningOpenD, fetch_daily_bars, fetch_snapshots  # noqa: E402
 from src.server.services.allocation import AllocationError  # noqa: E402
 from src.server.services.autopilot import AutopilotError  # noqa: E402
 from src.server.services.rotation import RotationError  # noqa: E402
@@ -218,6 +218,8 @@ async def _run_cycle(
                 ledger.order_market({"code": code}, code.split(".", 1)[0].upper())
                 for code in symbols
             )
+            if isinstance(cfg.get("universe"), dict):
+                markets.update(dict.fromkeys(cfg["universe"]))
             order_history = getattr(api, "order_history", None)
             lookback = (
                 as_of - timedelta(days=service.RECONCILE_LOOKBACK_DAYS)
@@ -277,19 +279,34 @@ async def _run_cycle(
             account_data = {"positions": position_rows}
             if reconciliation is None:
                 account_data["broker_orders"] = broker_rows
-            # Account holdings may include codes outside config.symbols; include
-            # them in market data so rotation can exit those positions too.
+        held = []
+        if place:
             for row in position_rows:
-                if not isinstance(row, dict):
-                    continue
-                code = str(row.get("code") or "").strip().upper()
-                if code and code not in symbols:
-                    symbols.append(code)
+                if isinstance(row, dict) and (
+                    code := str(row.get("code") or "").strip().upper()
+                ):
+                    held.append(code)
+        if cfg.get("universe"):
+            if not place:
+                held = list(cfg.get("holdings") or {})
+            screen = ScreeningOpenD(api.config) if type(api) is FutuOpenD else api
+            symbols, errors = await service.cycle_symbols(cfg, screen, held)
+            account_data["universe_errors"] = errors
+            if symbols:
+                cfg = dict(cfg, symbols=symbols)
+        else:
+            symbols = list(dict.fromkeys([*symbols, *held]))
         # The common stock projection drops broker contract sizes.
-        if any(is_option(code) for code in symbols):
-            raw = await asyncio.to_thread(api.market_snapshot, symbols)
+        options = any(is_option(code) for code in symbols)
+        snapshots = []
+        # OpenD accepts at most 400 codes per snapshot request.
+        for i in range(0, len(symbols), 400):
+            batch = symbols[i:i+400]
+            if not options:
+                snapshots.extend(await asyncio.to_thread(fetch_snapshots, batch, api))
+                continue
+            raw = await asyncio.to_thread(api.market_snapshot, batch)
             received = datetime.now(UTC)
-            snapshots = []
             for row in raw:
                 if not row.get("code"):
                     continue
@@ -303,12 +320,10 @@ async def _run_cycle(
                         "as_of": observed.isoformat() if observed else None,
                     }
                 )
-        else:
-            snapshots = await asyncio.to_thread(fetch_snapshots, symbols, api)
         decision_at = datetime.now(zone)
         bars = await asyncio.to_thread(
             fetch_daily_bars, symbols, cfg["days"], api, as_of=decision_at
-        )
+        ) if symbols else {}
         return await service.sync_cycle(
             owner_id,
             snapshots=snapshots,
@@ -488,6 +503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         RotationError,
         AllocationError,
         FutuAdapterError,
+    FutuOpenD,
         ValueError,
         OSError,
     ) as exc:

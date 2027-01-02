@@ -51,6 +51,7 @@ class FakeDb:
             v
             for v in self.versions[asset_id]
             if v["approved_at"] is not None
+            and v["approved_at"] <= as_of
             and v["status"] in ("active", "superseded", "expired")
             and v["effective_from"] is not None
             and v["effective_from"] <= as_of
@@ -618,18 +619,19 @@ async def test_a_new_version_supersedes_the_old_active_one(fake, app):
 
 @pytest.mark.asyncio
 async def test_point_in_time_reads_return_the_version_in_force_then(fake, app):
+    start = datetime.now(UTC) + timedelta(days=1)
     async with await _client(app) as client:
         asset_id = (
             await client.post(
                 "/api/v1/private-assets", json=_propose("Position cap", "Max 10%.")
             )
         ).json()["asset_id"]
-        before = T0 - timedelta(days=1)
+        before = start - timedelta(days=1)
         await client.post(
             f"/api/v1/private-assets/{asset_id}/approve",
-            json={"effective_from": T0.isoformat()},
+            json={"effective_from": start.isoformat()},
         )
-        later = T0 + timedelta(days=10)
+        later = start + timedelta(days=10)
         await client.post(
             f"/api/v1/private-assets/{asset_id}/proposals",
             json={"title": "Position cap", "body": "Max 5%."},
@@ -646,7 +648,7 @@ async def test_point_in_time_reads_return_the_version_in_force_then(fake, app):
             return r.json() if r.status_code == 200 else None
 
         assert await at(before) is None
-        old = await at(T0 + timedelta(days=5))
+        old = await at(start + timedelta(days=5))
         assert old["version"]["body"] == "Max 10%."
         assert old["version"]["version_no"] == 2
         new = await at(later + timedelta(days=1))
@@ -655,7 +657,7 @@ async def test_point_in_time_reads_return_the_version_in_force_then(fake, app):
         listed = (
             await client.get(
                 "/api/v1/private-assets",
-                params={"as_of": (T0 + timedelta(days=5)).isoformat()},
+                params={"as_of": (start + timedelta(days=5)).isoformat()},
             )
         ).json()["assets"]
         assert [a["version"]["body"] for a in listed] == ["Max 10%."]
@@ -670,13 +672,13 @@ async def test_point_in_time_reads_return_the_version_in_force_then(fake, app):
         await client.post(
             f"/api/v1/private-assets/{expiring}/approve",
             json={
-                "effective_from": T0.isoformat(),
-                "effective_to": (T0 + timedelta(days=30)).isoformat(),
+                "effective_from": start.isoformat(),
+                "effective_to": (start + timedelta(days=30)).isoformat(),
             },
         )
         gone = await client.get(
             f"/api/v1/private-assets/{expiring}",
-            params={"as_of": (T0 + timedelta(days=31)).isoformat()},
+            params={"as_of": (start + timedelta(days=31)).isoformat()},
         )
         assert gone.status_code == 404
 
@@ -894,10 +896,11 @@ async def test_future_effective_rollback_empties_the_superseded_window(fake, app
             )
             return r.json()["version"]["body"] if r.status_code == 200 else None
 
-        assert await at(past10 + timedelta(days=1)) == "v1 text"
+        assert await at(past10 + timedelta(days=1)) is None
+        now = datetime.now(UTC)
         assert await at(now) == "v1 text"
         assert await at(future5 + timedelta(days=1)) == "v1 text"
-        for when in (past10 + timedelta(days=1), now, future5 + timedelta(days=1)):
+        for when in (now, future5 + timedelta(days=1)):
             listed = (
                 await client.get(
                     "/api/v1/private-assets", params={"as_of": when.isoformat()}
@@ -938,17 +941,25 @@ async def test_backdated_approval_empties_earlier_version_window(fake, app):
         assert versions[2]["status"] == "superseded"
         assert datetime.fromisoformat(versions[2]["effective_to"]) == past5
         assert datetime.fromisoformat(versions[2]["effective_from"]) == past5
-        for when in (past20 + timedelta(days=1), past5 + timedelta(days=1), now):
+        approved_at = datetime.fromisoformat(versions[4]["approved_at"])
+        for when in (
+            past20 + timedelta(days=1),
+            past5 + timedelta(days=1),
+            approved_at,
+        ):
             one = await client.get(
                 f"/api/v1/private-assets/{asset_id}", params={"as_of": when.isoformat()}
             )
-            assert one.json()["version"]["body"] == "new body"
+            if when < approved_at:
+                assert one.status_code == 404
+            else:
+                assert one.json()["version"]["body"] == "new body"
             listed = (
                 await client.get(
                     "/api/v1/private-assets", params={"as_of": when.isoformat()}
                 )
             ).json()["assets"]
-            assert len(listed) == 1
+            assert len(listed) == int(when >= approved_at)
 
 
 @pytest.mark.asyncio

@@ -217,7 +217,7 @@ async def load_rotation_config(
     non-empty ``structured`` object is the configuration, and it must validate
     in full (no partial merge, no defaults).
     """
-    from src.server.services import private_assets
+    from src.server.services import policy_evaluator, private_assets
 
     effective = decision_time(as_of) if as_of is not None else None
     assets = await private_assets.active_policies(
@@ -228,7 +228,11 @@ async def load_rotation_config(
         if not isinstance(structured, dict):
             structured = (asset.get("version") or {}).get("structured")
         if isinstance(structured, dict) and structured:
-            return validate_config(structured)
+            config = validate_config(structured)
+            await policy_evaluator.record_asset_use(
+                owner_id, asset, "rotation:config", set()
+            )
+            return config
     raise RotationConfigMissing(
         "no active rotation config: approve a private asset with scope "
         f"{POLICY_SCOPE} whose structured object holds universe/factors/selection"

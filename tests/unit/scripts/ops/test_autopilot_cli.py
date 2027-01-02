@@ -138,6 +138,19 @@ async def test_cycle_includes_account_positions_in_market_data(monkeypatch):
     assert bars.call_args.args[0] == ["US.AAPL", "US.TSLA"]
     assert sync.await_args.kwargs["positions"] == api.positions.return_value
 
+    cfg["universe"] = {"US": {}}
+    api.stock_filter.return_value = [{"code": "US.NEW"}]
+    await aodink_autopilot._run_cycle("owner", place=True, adapter=api)
+    assert (
+        snaps.call_args.args[0]
+        == bars.call_args.args[0]
+        == ["US.NEW", "US.TSLA", "US.AAPL"]
+    )
+    api.stock_filter.side_effect = RuntimeError("offline")
+    await aodink_autopilot._run_cycle("owner", place=True, adapter=api)
+    assert sync.await_args.kwargs["universe_errors"] == {"US": "offline"}
+    assert snaps.call_args.args[0] == ["US.AAPL", "US.TSLA"]
+
 
 @pytest.mark.asyncio
 async def test_run_cycles_reconciles_once_then_runs_every_config(monkeypatch, capsys):

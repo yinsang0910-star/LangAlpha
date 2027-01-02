@@ -395,7 +395,7 @@ async def load_allocation_config(
     """
     owner = _validate_owner(owner_id)
     effective = _effective_as_of(as_of)
-    from src.server.services import private_assets
+    from src.server.services import policy_evaluator, private_assets
 
     assets = await private_assets.active_policies(
         owner, as_of=effective, scope=POLICY_SCOPE
@@ -405,7 +405,11 @@ async def load_allocation_config(
         if not isinstance(structured, dict):
             structured = (asset.get("version") or {}).get("structured")
         if isinstance(structured, dict) and structured:
-            return validate_config(structured)
+            config = validate_config(structured)
+            await policy_evaluator.record_asset_use(
+                owner, asset, "allocation:config", set()
+            )
+            return config
     raise AllocationConfigMissing(
         "no active allocation config: approve a private asset with scope "
         f"{POLICY_SCOPE} whose structured object holds reserve_pct, "

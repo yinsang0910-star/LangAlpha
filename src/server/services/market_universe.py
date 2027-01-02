@@ -17,6 +17,22 @@ def _filters(specs):
     return filters
 
 
+def stock_filter(api, market, screen):
+    codes = set()
+    options = dict(screen)
+    options.pop("account_id", None)
+    options["filter_list"] = _filters(options.get("filter_list"))
+    while True:
+        rows = api.stock_filter(market, **options)
+        codes.update(
+            r["code"] for r in rows if r["code"].startswith(market + ".")
+        )
+        if not rows or rows[-1].get("last_page", True):
+            break
+        options["begin"] = options.get("begin", 0) + len(rows)
+    return sorted(codes)
+
+
 def discover(api, screens, held):
     from scripts.ops.aodink_market import fetch_snapshots
 
@@ -26,17 +42,7 @@ def discover(api, screens, held):
         currency = {"HK": "HKD", "US": "USD"}[market]
         codes = {c for c in held if c.startswith(market + ".")}
         try:
-            options = dict(screen)
-            options.pop("account_id", None)
-            options["filter_list"] = _filters(options.get("filter_list"))
-            while True:
-                rows = api.stock_filter(market, **options)
-                codes.update(
-                    r["code"] for r in rows if r["code"].startswith(market + ".")
-                )
-                if not rows or rows[-1].get("last_page", True):
-                    break
-                options["begin"] = options.get("begin", 0) + len(rows)
+            codes.update(stock_filter(api, market, screen))
         except Exception as exc:
             errors[market] = f"stock_filter: {exc}"
         try:
